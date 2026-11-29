@@ -522,7 +522,7 @@ pub fn mountsList(mounts: []const u8, path: []const u8) bool {
 }
 
 pub fn isMountPoint(arena: Allocator, io: Io, path: []const u8) bool {
-    const text = Io.Dir.cwd().readFileAlloc(io, "/proc/self/mounts", arena, .limited(1 << 20)) catch return false;
+    const text = probe_mod.readStreaming(arena, io, "/proc/self/mounts", 1 << 20) catch return false;
     return mountsList(text, path);
 }
 

@@ -6,6 +6,8 @@
 # (first installable disk not on USB) or largest (biggest installable disk).
 disk = "largest"
 # Existing partitions instead: partitioning = "existing" and a [partitions] section.
+# Beside another system: partitioning = "free-space" adds one root partition in the unused space of a
+# GPT disk (UEFI only) and shares its EFI System Partition. [partitions] may then only name esp.
 partitioning = "auto"
 # auto (the default): install for the way the live system booted. bios: install for BIOS/legacy boot
 # even when the live system booted with UEFI. (There is no "uefi": a BIOS boot cannot make UEFI boot entries.)
@@ -17,6 +19,14 @@ partitioning = "auto"
 # REQUIRED for an autoinstall. Must name the disk the plan erases: its path, its
 # kernel name, or a /dev/disk/by-id/... link to it. A selector is not enough.
 confirm_erase = "/dev/nvme0n1"
+# Needed, besides the above, to erase or format an NTFS, ReFS or BitLocker volume, a Windows recovery
+# or dynamic-disk partition, or the partition with Windows Boot Manager. Without it the install is
+# refused. Back up first, and save the BitLocker recovery key somewhere else.
+#erase_windows = false
+# Needed for a BIOS install on chosen partitions when Windows or NTFS data stays on the disk that gets
+# the boot loader: its startup code is replaced, and a BIOS Windows may then not start. Separate from
+# erase_windows.
+#replace_windows_boot_code = false
 # reboot (default), poweroff or shell, after everything is unmounted.
 when_done = "reboot"
 
@@ -25,6 +35,10 @@ when_done = "reboot"
 #[partitions]
 #root = "nvme0n1p3"
 #esp = "nvme0n1p1"
+# true (the default) formats the root. false keeps its filesystem and files (ext2/3/4, btrfs or xfs;
+# not with systemd-boot): the system is copied over them, replacing files with the same names, and
+# root_fs is ignored. Refused if /home there has the live user's folder.
+#format_root = true
 #root_options = "defaults,noatime"
 #[[partitions.mount]]
 #device = "sda1"

@@ -1,0 +1,149 @@
+{
+ "firmware": "uefi",
+ "efivars_rw": true,
+ "secure_boot": false,
+ "is_live": true,
+ "live_medium_source": "/dev/sda1",
+ "rootfs_size": 3221225472,
+ "kernel": "vmlinuz-6.12.8",
+ "tools": [
+  "grub-install",
+  "update-grub",
+  "efibootmgr",
+  "bootctl",
+  "gen-systemd-boot"
+ ],
+ "paths": [
+  "/usr/lib/grub/x86_64-efi",
+  "/usr/lib/systemd/boot/efi"
+ ],
+ "lsblk": {
+  "blockdevices": [
+   {
+    "name": "nvme0n1",
+    "path": "/dev/nvme0n1",
+    "type": "disk",
+    "size": 256060514304,
+    "model": "Mini PC NVMe",
+    "tran": "nvme",
+    "ro": false,
+    "pttype": "gpt",
+    "mountpoints": [
+     null
+    ],
+    "children": [
+     {
+      "name": "nvme0n1p1",
+      "path": "/dev/nvme0n1p1",
+      "type": "part",
+      "size": 104857600,
+      "fstype": "vfat",
+      "label": null,
+      "uuid": "1A2B-3C4D",
+      "partuuid": "cccccccc-0000-0000-0000-000000000001",
+      "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+      "mountpoints": [
+       null
+      ],
+      "has_bootx64": true,
+      "has_windows_loader": true
+     },
+     {
+      "name": "nvme0n1p2",
+      "path": "/dev/nvme0n1p2",
+      "type": "part",
+      "size": 16777216,
+      "fstype": null,
+      "label": null,
+      "uuid": null,
+      "partuuid": "cccccccc-0000-0000-0000-000000000002",
+      "parttype": "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+      "mountpoints": [
+       null
+      ]
+     },
+     {
+      "name": "nvme0n1p3",
+      "path": "/dev/nvme0n1p3",
+      "type": "part",
+      "size": 128849018880,
+      "fstype": "ntfs",
+      "label": null,
+      "uuid": "0123456789ABCDEF",
+      "partuuid": "cccccccc-0000-0000-0000-000000000003",
+      "parttype": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+      "mountpoints": [
+       null
+      ]
+     },
+     {
+      "name": "nvme0n1p5",
+      "path": "/dev/nvme0n1p5",
+      "type": "part",
+      "size": 734003200,
+      "fstype": "ntfs",
+      "label": null,
+      "uuid": "FEDCBA9876543210",
+      "partuuid": "cccccccc-0000-0000-0000-000000000005",
+      "parttype": "de94bba4-06d1-4d40-a16a-bfd50179d6ac",
+      "mountpoints": [
+       null
+      ]
+     }
+    ]
+   },
+   {
+    "name": "sda",
+    "path": "/dev/sda",
+    "type": "disk",
+    "size": 16000000000,
+    "model": "USB stick",
+    "tran": "usb",
+    "ro": false,
+    "pttype": "dos",
+    "mountpoints": [
+     null
+    ],
+    "children": [
+     {
+      "name": "sda1",
+      "path": "/dev/sda1",
+      "type": "part",
+      "size": 15000000000,
+      "fstype": "iso9660",
+      "mountpoints": [
+       "/run/live/medium"
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "sfdisk": {
+  "nvme0n1": {
+   "label": "gpt",
+   "unit": "sectors",
+   "firstlba": 2048,
+   "lastlba": 500118158,
+   "sectorsize": 512,
+   "partitions": [
+    {
+     "start": 2048,
+     "size": 204800
+    },
+    {
+     "start": 206848,
+     "size": 32768
+    },
+    {
+     "start": 239616,
+     "size": 251658240
+    },
+    {
+     "start": 498683904,
+     "size": 1433600
+    }
+   ]
+  }
+ }
+}

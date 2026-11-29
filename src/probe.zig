@@ -7,6 +7,8 @@
 const std = @import("std");
 const fs_mod = @import("fs.zig");
 const bl_mod = @import("bootloader.zig");
+const windows = @import("windows.zig");
+const secure_boot_var = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = std.json;
@@ -33,6 +35,19 @@ pub const Partition = struct {
     /// Whether `\EFI\BOOT\BOOTX64.EFI` exists on this partition. Null when
     /// unknown (not an ESP, or not looked at); the plan then assumes it does.
     has_bootx64: ?bool = null,
+    /// Whether Windows Boot Manager is on this FAT partition. Null when not looked at.
+    has_windows_loader: ?bool = null,
+};
+
+/// An unused stretch of a GPT disk, 1 MiB aligned at both ends.
+pub const Free = struct {
+    start: u64,
+    sectors: u64,
+    sector_size: u64,
+
+    pub fn bytes(self: Free) u64 {
+        return self.sectors * self.sector_size;
+    }
 };
 
 /// One whole block device.
@@ -53,6 +68,8 @@ pub const Disk = struct {
     label: ?[]const u8 = null,
     mounted: bool = false,
     partitions: []const Partition = &.{},
+    /// The largest unused stretch of a GPT disk. Null: none, not GPT, or not looked at.
+    free: ?Free = null,
 
     /// Looks a partition up by kernel name or device path.
     pub fn findPartition(self: Disk, name_or_path: []const u8) ?Partition {
@@ -68,6 +85,8 @@ pub const Probe = struct {
     firmware: Firmware,
     /// `/sys/firmware/efi/efivars` is mounted read-write.
     efivars_rw: bool,
+    /// Secure Boot is on. Null: a BIOS boot, or it couldn't be read.
+    secure_boot: ?bool = null,
     /// `/run/live/medium/live/rootfs.sfs` exists.
     is_live: bool,
     /// Device mounted at `/run/live/medium`, e.g. "/dev/sr0" or "/dev/sdb1".
@@ -767,6 +786,7 @@ fn parsePartition(arena: Allocator, obj: json.ObjectMap) !Partition {
         // A holder on top of the partition (LUKS, LVM, RAID, device-mapper) uses it, mounted or not.
         .mounted = hasMount(obj.get("mountpoints")) or hasMount(obj.get("mountpoint")) or hasChildren(obj),
         .has_bootx64 = if (obj.get("has_bootx64")) |v| flag(v) else null,
+        .has_windows_loader = if (obj.get("has_windows_loader")) |v| flag(v) else null,
     };
 }
 
@@ -815,6 +835,64 @@ pub fn parseLsblk(arena: Allocator, text: []const u8) ![]Disk {
     return disks.items;
 }
 
+/// The largest 1 MiB aligned stretch no partition covers, from `sfdisk --json DISK`.
+/// Null when there is none, or the output isn't a GPT table in sectors.
+pub fn largestFree(arena: Allocator, text: []const u8) Allocator.Error!?Free {
+    const root = json.parseFromSliceLeaky(json.Value, arena, text, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (root != .object) return null;
+    const table = root.object.get("partitiontable") orelse return null;
+    return freeIn(arena, table);
+}
+
+fn freeIn(arena: Allocator, table: json.Value) Allocator.Error!?Free {
+    if (table != .object) return null;
+    const t = table.object;
+    if (!std.mem.eql(u8, str(t.get("label")) orelse "", "gpt")) return null;
+    if (!std.mem.eql(u8, str(t.get("unit")) orelse "", "sectors")) return null;
+    const sector = if (t.get("sectorsize")) |v| num(v) else 512;
+    if (sector == 0 or sector > MiB or MiB % sector != 0) return null;
+    const first = num(t.get("firstlba"));
+    const last = num(t.get("lastlba"));
+    if (first == 0 or last <= first) return null;
+
+    const Used = struct { start: u64, end: u64 };
+    var used: std.ArrayList(Used) = .empty;
+    if (t.get("partitions")) |list| {
+        if (list != .array) return null;
+        for (list.array.items) |item| {
+            if (item != .object) return null;
+            const start = num(item.object.get("start"));
+            const size = num(item.object.get("size"));
+            // A partition we can't place makes every "free" stretch a guess.
+            if (start == 0 or size == 0) return null;
+            try used.append(arena, .{ .start = start, .end = std.math.add(u64, start, size) catch return null });
+        }
+    }
+    std.mem.sort(Used, used.items, {}, struct {
+        fn lt(_: void, a: Used, b: Used) bool {
+            return a.start < b.start;
+        }
+    }.lt);
+    // The end of the usable area, as one more "partition".
+    try used.append(arena, .{ .start = last +| 1, .end = last +| 1 });
+
+    const unit = MiB / sector;
+    var best: ?Free = null;
+    var at = first;
+    for (used.items) |u| {
+        const start = std.mem.alignForward(u64, at, unit);
+        const end = std.mem.alignBackward(u64, u.start, unit);
+        if (end > start and (best == null or end - start > best.?.sectors)) {
+            best = .{ .start = start, .sectors = end - start, .sector_size = sector };
+        }
+        at = @max(at, u.end);
+    }
+    return best;
+}
+
 /// Builds a Probe from a recorded fixture: a JSON object with the machine
 /// facts and an embedded `lsblk` object (tests/probes/*.json).
 pub fn fromFixture(arena: Allocator, text: []const u8) !Probe {
@@ -828,10 +906,11 @@ pub fn fromFixture(arena: Allocator, text: []const u8) !Probe {
         .firmware = if (std.mem.eql(u8, fw_text, "uefi")) .uefi else .bios,
         .efivars_rw = if (o.get("efivars_rw")) |v| flag(v) else false,
         .is_live = if (o.get("is_live")) |v| flag(v) else true,
+        .secure_boot = if (o.get("secure_boot")) |v| flag(v) else null,
         .live_medium_source = str(o.get("live_medium_source")),
         .rootfs_size = if (o.get("rootfs_size")) |v| num(v) else null,
         .kernel = str(o.get("kernel")),
-        .disks = try parseLsblk(arena, lsblk_text),
+        .disks = try fixtureFree(arena, o.get("sfdisk"), try parseLsblk(arena, lsblk_text)),
         .services = try fixtureServices(arena, o.get("services")),
         .selinux = if (o.get("selinux")) |v| flag(v) else false,
         .live_user = str(o.get("live_user")) orelse "rescue",
@@ -843,6 +922,16 @@ pub fn fromFixture(arena: Allocator, text: []const u8) !Probe {
         .kernel_builtin = try fixtureStrings(arena, o.get("kernel_builtin")),
         .paths = try fixtureStrings(arena, o.get("paths")),
     };
+}
+
+/// `"sfdisk": {"sda": {...the partitiontable object...}}` in a fixture.
+fn fixtureFree(arena: Allocator, v: ?json.Value, disks: []Disk) Allocator.Error![]const Disk {
+    const val = v orelse return disks;
+    if (val != .object) return disks;
+    for (disks) |*d| if (val.object.get(d.name)) |t| {
+        d.free = try freeIn(arena, t);
+    };
+    return disks;
 }
 
 fn fixtureStrings(arena: Allocator, v: ?json.Value) ![]const []const u8 {
@@ -890,8 +979,18 @@ fn fixtureServices(arena: Allocator, v: ?json.Value) ![]const Service {
 
 const lsblk_columns = "NAME,PATH,TYPE,SIZE,MODEL,TRAN,RO,PTTYPE,FSTYPE,LABEL,UUID,PARTUUID,PARTTYPE,MOUNTPOINTS";
 
+/// Reads a whole file from the start to the end, never by position. `readFileAlloc` reads by
+/// position, and for some /proc files (mounts, swaps) that returns nothing and no error.
+pub fn readStreaming(arena: Allocator, io: Io, path: []const u8, limit: usize) ![]u8 {
+    var file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    return reader.interface.allocRemaining(arena, .limited(limit));
+}
+
 fn readSmall(arena: Allocator, io: Io, path: []const u8) ?[]u8 {
-    return Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch null;
+    return readStreaming(arena, io, path, 1 << 20) catch null;
 }
 
 /// Where the initrd mounts the system image, unchanged by the live session (docs/ISO-REQUIREMENTS.md).
@@ -976,11 +1075,12 @@ pub fn live(arena: Allocator, io: Io) !Probe {
     return .{
         .firmware = firmware,
         .efivars_rw = efivars_rw,
+        .secure_boot = if (readSmall(arena, io, secure_boot_var)) |t| windows.secureBootValue(t) else null,
         .is_live = is_live,
         .live_medium_source = medium,
         .rootfs_size = rootfs_size,
         .kernel = kernel,
-        .disks = try checkEsps(arena, io, firmware, try fillMissingIds(arena, io, try parseLsblk(arena, lsblk.stdout))),
+        .disks = try findFree(arena, io, try checkEsps(arena, io, try fillMissingIds(arena, io, try parseLsblk(arena, lsblk.stdout)))),
         .live_user = liveUser(arena, io, image),
         .accounts = try readAccounts(arena, io, image),
         .services = services,
@@ -1010,14 +1110,25 @@ fn fillMissingIds(arena: Allocator, io: Io, disks: []const Disk) ![]const Disk {
     return out;
 }
 
+/// Asks `sfdisk` where each GPT disk has room.
+fn findFree(arena: Allocator, io: Io, disks: []const Disk) ![]const Disk {
+    const out = try arena.dupe(Disk, disks);
+    for (out) |*disk| {
+        if (!std.mem.eql(u8, disk.kind, "disk") or !std.mem.eql(u8, disk.table orelse "", "gpt")) continue;
+        const r = std.process.run(arena, io, .{ .argv = &.{ "sfdisk", "--json", disk.path } }) catch continue;
+        if (r.term.success()) disk.free = try largestFree(arena, r.stdout);
+    }
+    return out;
+}
+
 /// Where a FAT partition is mounted read-only to look at it.
 const esp_check_dir = "/run/dkrescue-install/espcheck";
 
-/// On UEFI, looks on each unmounted FAT partition for `EFI/BOOT/BOOTX64.EFI` (SPEC.md 5.6).
+/// Looks on each unmounted FAT partition for `EFI/BOOT/BOOTX64.EFI` (SPEC.md 5.6) and for
+/// Windows Boot Manager. On both firmware types: a BIOS boot can still erase a UEFI Windows.
 /// One that can't be mounted (no root, a damaged filesystem) stays unknown, and the plan then
 /// assumes the file is there.
-fn checkEsps(arena: Allocator, io: Io, firmware: Firmware, disks: []const Disk) ![]const Disk {
-    if (firmware != .uefi) return disks;
+fn checkEsps(arena: Allocator, io: Io, disks: []const Disk) ![]const Disk {
     const out = try arena.dupe(Disk, disks);
     for (out) |*disk| {
         const parts = try arena.dupe(Partition, disk.partitions);
@@ -1028,6 +1139,7 @@ fn checkEsps(arena: Allocator, io: Io, firmware: Firmware, disks: []const Disk) 
             const m = std.process.run(arena, io, .{ .argv = &.{ "mount", "-t", "vfat", "-o", "ro", part.path, esp_check_dir } }) catch continue;
             if (!m.term.success()) continue;
             part.has_bootx64 = hasFileCaseless(io, esp_check_dir, &.{ "EFI", "BOOT", "BOOTX64.EFI" });
+            part.has_windows_loader = hasFileCaseless(io, esp_check_dir, &.{ "EFI", "Microsoft", "Boot", "bootmgfw.efi" });
             const u = std.process.run(arena, io, .{ .argv = &.{ "umount", esp_check_dir } }) catch return out;
             // Mounting over a mount that stayed would show the wrong partition.
             if (!u.term.success()) return out;
@@ -1238,6 +1350,13 @@ test "a service whose dependency is not in the image is detected" {
     try std.testing.expect(missingDependency("depends-on = dbus\nwaits-for: cupsd\nafter: nothing\n", &svcs) == null);
 }
 
+test "files in /proc are read whole" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const mounts = readSmall(st.allocator(), std.testing.io, "/proc/self/mounts").?;
+    try std.testing.expect(std.mem.indexOf(u8, mounts, " /proc ") != null);
+}
+
 test "builtinSymbols finds =y, not =m or unset" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1349,4 +1468,26 @@ test "a zone must be a file in the image's zoneinfo, when it has one" {
     try std.testing.expect(zoneUsable(arena, io, root, "Europe/Berlin"));
     try std.testing.expect(!zoneUsable(arena, io, root, "Europe/Nowhere"));
     try std.testing.expect(!zoneUsable(arena, io, root, "Europe"));
+}
+
+test "the largest free stretch of a GPT disk, aligned, whatever the table's order" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    // As `sfdisk --json` prints a Windows layout with room before the recovery partition.
+    const t =
+        \\{"partitiontable": {"label": "gpt", "unit": "sectors", "firstlba": 2048, "lastlba": 41943006, "sectorsize": 512,
+        \\ "partitions": [{"start": 33554432, "size": 1433600}, {"start": 2048, "size": 204800},
+        \\                {"start": 206848, "size": 32768}, {"start": 239616, "size": 12582913}]}}
+    ;
+    const f = (try largestFree(a, t)).?;
+    try std.testing.expectEqual(@as(u64, 12824576), f.start); // the next MiB after an odd end
+    try std.testing.expectEqual(@as(u64, 33554432 - 12824576), f.sectors);
+    // A full disk, an MBR disk and a partition without a place give nothing.
+    try std.testing.expect(try largestFree(a, "{\"partitiontable\": {\"label\": \"gpt\", \"unit\": \"sectors\", \"firstlba\": 2048, \"lastlba\": 4095, \"partitions\": [{\"start\": 2048, \"size\": 2048}]}}") == null);
+    try std.testing.expect(try largestFree(a, "{\"partitiontable\": {\"label\": \"dos\", \"unit\": \"sectors\"}}") == null);
+    try std.testing.expect(try largestFree(a, "{\"partitiontable\": {\"label\": \"gpt\", \"unit\": \"sectors\", \"firstlba\": 2048, \"lastlba\": 999999, \"partitions\": [{\"size\": 2048}]}}") == null);
+    // 4096-byte sectors: aligned to 256 of them.
+    const big = (try largestFree(a, "{\"partitiontable\": {\"label\": \"gpt\", \"unit\": \"sectors\", \"firstlba\": 6, \"lastlba\": 100000, \"sectorsize\": 4096}}")).?;
+    try std.testing.expectEqual(@as(u64, 256), big.start);
 }

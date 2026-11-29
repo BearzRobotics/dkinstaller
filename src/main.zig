@@ -164,7 +164,7 @@ pub fn main(init: std.process.Init) !u8 {
     var auto_flag = false;
     var mounted_for_answers = false;
     if (auto_mode) {
-        const cmdline = Io.Dir.cwd().readFileAlloc(io, cmdline_path, arena, .limited(64 * 1024)) catch "";
+        const cmdline = dk.probe.readStreaming(arena, io, cmdline_path, 64 * 1024) catch "";
         const cl = dk.auto.parseCmdline(cmdline);
         auto_flag = cl.auto;
         if (!cl.auto) {
@@ -195,6 +195,8 @@ pub fn main(init: std.process.Init) !u8 {
             try err.print("can't read {s}: {s}\n", .{ ans_path, @errorName(e) });
             if (!auto_mode) return 1;
             try err.writeAll(auto_fallback);
+            // Let go of a medium mounted to read the file, so the screens see its disk as free.
+            if (mounted_for_answers) _ = std.process.run(arena, io, .{ .argv = &.{ "umount", dk.auto.mount_point } }) catch {};
             answers_path = null;
             erase_disk = null;
             break :read;
@@ -207,6 +209,8 @@ pub fn main(init: std.process.Init) !u8 {
                 try err.print("{s}: {s}\n", .{ ans_path, diag.message });
             if (!auto_mode) return 1;
             try err.writeAll(auto_fallback);
+            // Let go of a medium mounted to read the file, so the screens see its disk as free.
+            if (mounted_for_answers) _ = std.process.run(arena, io, .{ .argv = &.{ "umount", dk.auto.mount_point } }) catch {};
             answers_path = null;
             erase_disk = null;
             break :read;
@@ -324,6 +328,11 @@ pub fn main(init: std.process.Init) !u8 {
                 return 1;
             },
         };
+        // No screen will show it when the answers file confirms the install.
+        if (erase_disk != null and plan.windows_kept.len > 0) {
+            for (dk.windows.keep_advice) |line| try err.print("{s}\n", .{line});
+            try err.flush();
+        }
         if (executing and erase_disk == null) {
             // Before the confirmation, not after it (SPEC.md 5.1).
             var lacking = false;

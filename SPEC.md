@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.8). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.1). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -36,13 +36,30 @@ halfway, the log shows exactly where, and the rest can be finished by hand.
 
 ### Non-goals (v1)
 
-- Installing alongside another operating system in free space
-  (**post-v1**: "use free space", and adding Windows to the boot menu).
+- Shrinking or moving another system's partitions to make room (free-space
+  installing, 5.3.6, uses only space that is already unused).
 - Encrypted root, LVM or RAID as the install target.
 - A graphical installer.
 - Network installs. The install is offline: the system comes from the live medium, and extra packages (5.8) from the live medium or a mounted package repository (a disc or USB stick). Nothing is downloaded. (WiFi and DHCP settings written to the new system, 5.9, are configuration, not a download.)
 
 ## 3. Constraints
+
+- **Windows is protected.** Before planning anything, the installer looks for NTFS, ReFS and BitLocker
+  volumes, Windows recovery and dynamic-disk partitions, and Windows Boot Manager on FAT partitions
+  (mounted read-only, on UEFI and BIOS). NTFS is not mounted, so an NTFS data disk counts too; a
+  Microsoft reserved partition alone does not. A plan that erases or formats any of these needs the
+  phrase `erase windows`, typed before the disk's name, or `[install] erase_windows = true` in an
+  answers file (also needed with `--yes-really-erase` and autoinstall). `cfdisk` is not covered: its
+  screen warns first. A BIOS install on chosen partitions that would keep any of them on the disk
+  getting the boot loader (which replaces that disk's startup code) is refused unless the phrase
+  `replace boot code` is typed, or `[install] replace_windows_boot_code = true` is set. When any of these stays on the computer, a screen before the final
+  confirmation explains Fast Startup, the clock, the BitLocker recovery key and backups (unattended
+  installs print it). With Secure Boot on, the checks screen says the installed system won't start.
+- **GRUB** enables os-prober (`GRUB_DISABLE_OS_PROBER=false`) and gets the live system's `/run/udev`,
+  read-only, while it is set up. os-prober looks at other partitions.
+- **Beside Windows** (5.3.6, since 0.0.9): neither the install nor either boot menu entry has been
+  tested with a real Windows.
+
 
 DKRescue's CONSTRAINTS.md applies, and these follow from it:
 
@@ -146,7 +163,7 @@ free space for the installed system to use, rounded up to a whole GiB.
 
 ### 5.3 Partitioning
 
-Three choices:
+Four choices (the fourth is 5.3.6):
 
 - **Erase the disk and partition it automatically** (5.3.1)
 - **Partition by hand with `cfdisk`** (5.3.2)
@@ -191,8 +208,16 @@ answers.
   filesystem, label) and asks which is **root**, and, on UEFI, which is
   the **EFI System Partition**. The ESP is preselected if exactly one
   partition has the EFI System type.
-- For each partition chosen, it asks whether to format it. Root is always
-  formatted, and the screen says so. Not formatting an existing ESP is the
+- For each partition chosen, it asks whether to format it. A root that holds
+  ext2, ext3, ext4, btrfs or XFS may be kept, files and all, and keeping is
+  preselected; the summary warns that the system is copied over what is there.
+  Otherwise it is formatted, and the filesystem is asked for only then (not
+  before the partition is chosen). In an answers file formatting stays the
+  default (`format_root = false` keeps). A kept root is refused with
+  systemd-boot (it moves `/boot` to the ESP), and, unless `/home` is separate,
+  checked read-only for the live user's folder (which the install would delete)
+  and, when an SSH key is set up, the new user's `.ssh`. Free space and XFS
+  features GRUB can't read are not checked. Not formatting an existing ESP is the
   default, so other systems' bootloaders on it are kept. An unformatted ESP
   must already hold a FAT filesystem.
 - **Checks,** with the reason shown when one fails:
@@ -307,6 +332,23 @@ beforehand. Answers file: `[partitions] root_options` and
   on other disks. With no typed confirmation (autoinstall,
   `--yes-really-erase`), formatting on another disk is refused.
 
+#### 5.3.6 Unused space (0.0.9)
+
+**Install into the unused space** adds one root partition to the disk and changes
+nothing else in the table. For a computer that keeps Windows. Answers file:
+`partitioning = "free-space"`, with `[partitions] esp` as the only partition key.
+
+- UEFI and GPT only. The disk's EFI System Partition (FAT, at least 100 MiB) is
+  shared and never formatted. With several, the one holding Windows Boot Manager
+  is used; if that does not decide it, the choice is refused.
+- The new partition takes the largest 1 MiB aligned unused stretch
+  (`sfdisk --json`), which must be at least the minimum root size (8 GiB when
+  `rootfs.size` is unknown). It gets the lowest free number. Nothing is shrunk.
+- The table is dumped into the log first, then `sfdisk --append --wipe never
+  --wipe-partitions always`, which refuses a partition overlapping another.
+- systemd-boot needs an ESP of at least 256 MiB, because it keeps kernels there.
+- The advice screen for kept Windows (section 3) applies.
+
 ### 5.4 System settings
 
 One screen per item, each with a sensible default:
@@ -369,7 +411,11 @@ area below a progress list. The steps, in order:
    linked from `/etc/dinit.d/boot.d/keymap`, because lfs-dinit
    (dkrescue-12.3) has none. `/etc/machine-id` is removed if present; the first
    boot creates one.
-6. **Users:** `chpasswd -R <target>` for root; `useradd -R <target> -m -G
+6. **Users** (`/proc` is mounted in the target around `useradd`: the image's
+   libacl needs it to copy a file's permissions, and without it `useradd -m`
+   copies nothing after the first file and still exits 0; unless the home
+   directory may be a kept one, every file of `/etc/skel` is then compared with
+   the new home, and a difference is a warning): `chpasswd -R <target>` for root; `useradd -R <target> -m -G
    wheel,video,render -s /bin/bash <name>` and `chpasswd -R` for the user;
    `userdel -R <target> -r <live user>`, run **before** `useradd`, removes the live disc's user (read
    from the live `/etc/passwd`: the first login with uid 1000-59999 and a
@@ -392,7 +438,8 @@ area below a progress list. The steps, in order:
      target's `/boot`.
    - **UEFI:** `dklilo install-uefi --yes <esp-mountpoint>` (dklilo takes the mounted ESP
      directory and finds the device itself) creates the boot entry. If the
-     ESP has no `\EFI\BOOT\BOOTX64.EFI` yet, `--removable` is run too, so
+     ESP has no `\EFI\BOOT\BOOTX64.EFI` yet, `--removable` is run too, first
+     (a boot entry the firmware then refuses is only a warning), so
      firmware that loses its boot entries still finds dklilo. An existing
      `BOOTX64.EFI` (another system's) is never replaced. To know, the probe
      mounts each unmounted FAT partition read-only; one it can't check counts
@@ -400,6 +447,11 @@ area below a progress list. The steps, in order:
      systemd-boot the file on a kept ESP is saved and put back, and with
      read-only efivars that combination is refused.
    - **BIOS:** `dklilo install-bios --yes <disk>`.
+   - **Windows** that stays gets `other = windows` in `dklilo.conf`: on UEFI when
+     Windows Boot Manager is on any disk; on BIOS when the target disk is MBR with
+     NTFS and no UEFI loader.
+   - **GRUB** follows the same order. On UEFI, where only a boot entry can be
+     added, it needs `efibootmgr` on the live disc, or the plan is refused.
    - `dklilo check <target>/boot/dklilo.conf` must pass.
 9. **Finish:** SELinux mode and labelling (5.8), then the log is copied to the
    target's `/var/log/dkrescue-install.log` (6.4, mode 0600), `sync`, unmount the ESP and root, and show "Installation

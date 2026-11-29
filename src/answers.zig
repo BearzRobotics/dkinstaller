@@ -4,7 +4,7 @@
 //! File format: TOML, one table per section. The complete, commented example is
 //! tests/auto/example.toml (also in docs/AUTOINSTALL.md). Sections:
 //!
-//!     [install]     disk, partitioning ("auto" or "existing"), firmware, root_fs, bootloader,
+//!     [install]     disk, partitioning ("auto", "free-space" or "existing"), firmware, root_fs, bootloader,
 //!                   confirm_erase, when_done
 //!     [partitions]  root, esp, bios_boot, format_esp, set_esp_type, set_bios_boot_type, root_options,
 //!                   and one [[partitions.mount]] (device, at, format, fs, options) per extra mount
@@ -31,8 +31,9 @@ const Allocator = std.mem.Allocator;
 
 pub const Mount = mounts_mod.Mount;
 
-/// How the disk is partitioned (manual `cfdisk` ends up as `existing`).
-pub const Partitioning = enum { auto, existing };
+/// How the disk is partitioned (manual `cfdisk` ends up as `existing`). `free-space` makes one
+/// new root partition where the disk has room and leaves every other partition alone.
+pub const Partitioning = enum { auto, @"free-space", existing };
 
 /// Which kind of boot the new system is installed for: the one the live system
 /// booted with, or BIOS whatever that was (a machine that can boot both ways).
@@ -211,7 +212,10 @@ pub const Answers = struct {
     /// further partitions, on any disk, that the new system mounts.
     root_options: ?[]const u8 = null,
     mounts: []const mounts_mod.Mount = &.{},
-    /// Format the (existing) ESP. Root is always formatted.
+    /// Existing path: format the root. Off: its filesystem and files stay, the system is
+    /// copied over them, and `root_fs` is whatever the partition holds.
+    format_root: bool = true,
+    /// Format the (existing) ESP.
     format_esp: bool = false,
     /// Rewrite the partition type of the chosen ESP / BIOS boot partition.
     set_esp_type: bool = false,
@@ -224,6 +228,10 @@ pub const Answers = struct {
     keymap: ?[]const u8 = null,
     /// Autoinstall: the disk (path, kernel name or by-id link) the file allows to be erased.
     confirm_erase: ?[]const u8 = null,
+    /// Windows, BitLocker or NTFS volumes may be erased or formatted.
+    erase_windows: bool = false,
+    /// A BIOS boot loader may go on a disk that keeps Windows or NTFS data.
+    replace_windows_boot_code: bool = false,
     when_done: WhenDone = .reboot,
     /// Commands run with `sh -c` in the new system, after configuration (soft).
     post: []const []const u8 = &.{},
@@ -346,27 +354,30 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     };
 
     const install = try p.section(root, "install") orelse return fail(diag, "[install] is required");
-    try p.only(install, &.{ "disk", "partitioning", "firmware", "root_fs", "bootloader", "confirm_erase", "when_done" }, "install");
+    try p.only(install, &.{ "disk", "partitioning", "firmware", "root_fs", "bootloader", "confirm_erase", "erase_windows", "replace_windows_boot_code", "when_done" }, "install");
     a.disk = try p.str(install, "install", "disk") orelse return fail(diag, "[install] disk is required");
-    a.partitioning = try p.enumv(Partitioning, install, "install", "partitioning", "auto or existing") orelse
+    a.partitioning = try p.enumv(Partitioning, install, "install", "partitioning", "auto, free-space or existing") orelse
         return fail(diag, "[install] partitioning is required");
     if (try p.str(install, "install", "confirm_erase")) |v| {
         if (v.len == 0 or v[0] != '/' and !validIfaceName(v)) return fail(diag, "confirm_erase must be a device path or a kernel name");
         a.confirm_erase = v;
     }
+    if (try p.boolean(install, "install", "erase_windows")) |v| a.erase_windows = v;
+    if (try p.boolean(install, "install", "replace_windows_boot_code")) |v| a.replace_windows_boot_code = v;
     if (try p.enumv(WhenDone, install, "install", "when_done", "reboot, poweroff or shell")) |v| a.when_done = v;
     if (try p.enumv(FirmwareChoice, install, "install", "firmware", "auto or bios")) |v| a.firmware = v;
     if (try p.enumv(fs_mod.Fs, install, "install", "root_fs", "ext4, ext3, ext2, btrfs, xfs or zfs")) |v| a.root_fs = v;
     if (try p.enumv(bl_mod.Bootloader, install, "install", "bootloader", "dklilo, grub or systemd-boot")) |v| a.bootloader = v;
 
     if (try p.section(root, "partitions")) |t| {
-        try p.only(t, &.{ "root", "esp", "bios_boot", "format_esp", "set_esp_type", "set_bios_boot_type", "root_options", "mount" }, "partitions");
+        try p.only(t, &.{ "root", "esp", "bios_boot", "format_root", "format_esp", "set_esp_type", "set_bios_boot_type", "root_options", "mount" }, "partitions");
         a.root_options = try p.str(t, "partitions", "root_options");
         if (a.root_options) |o| if (mounts_mod.optionsError(o) != null) return fail(diag, "invalid root_options (comma-separated, no spaces)");
         a.mounts = try parseMounts(arena, &p, t);
         a.root = try p.str(t, "partitions", "root");
         a.esp = try p.str(t, "partitions", "esp");
         a.bios_boot = try p.str(t, "partitions", "bios_boot");
+        if (try p.boolean(t, "partitions", "format_root")) |v| a.format_root = v;
         if (try p.boolean(t, "partitions", "format_esp")) |v| a.format_esp = v;
         if (try p.boolean(t, "partitions", "set_esp_type")) |v| a.set_esp_type = v;
         if (try p.boolean(t, "partitions", "set_bios_boot_type")) |v| a.set_bios_boot_type = v;
@@ -490,7 +501,9 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
         a.post = try p.strings(t, "post", "commands", nonEmpty, "empty command");
     }
 
-    if (a.partitioning == .auto and (a.mounts.len > 0 or a.root_options != null)) return fail(diag, "root_options and [[partitions.mount]] are only for partitioning = \"existing\"");
+    if (a.partitioning != .existing and (a.mounts.len > 0 or a.root_options != null)) return fail(diag, "root_options and [[partitions.mount]] are only for partitioning = \"existing\"");
+    if (a.partitioning == .@"free-space" and (a.root != null or !a.format_root or a.format_esp))
+        return fail(diag, "with partitioning = \"free-space\" only [partitions] esp can be set: the root is new, and the EFI System Partition is never formatted");
     if (a.partitioning == .existing and a.root == null) return fail(diag, "[partitions] root is required for existing partitioning");
     return a;
 }

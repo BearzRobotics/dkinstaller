@@ -301,7 +301,9 @@ pub const Screen = struct {
                 };
                 try w.writeAll(buf[0..n]);
             }
-            try w.writeAll("\x1b[0m\x1b[K");
+            try w.writeAll("\x1b[0m");
+            // After a full row the cursor is still on the last column: erasing would clear it.
+            if (last < row.len) try w.writeAll("\x1b[K");
             cur = null;
         }
         @memcpy(self.shown, self.cells);
@@ -397,6 +399,13 @@ pub const Terminal = struct {
         self.pending_len = 0;
         self.out.interface.writeAll("\x1b[?1049h\x1b[2J") catch {};
         self.out.interface.flush() catch {};
+    }
+
+    /// Throws away input that has arrived and not been read.
+    pub fn discardInput(self: *Terminal) void {
+        self.pending_len = 0;
+        const now = posix.tcgetattr(posix.STDIN_FILENO) catch return;
+        posix.tcsetattr(posix.STDIN_FILENO, .FLUSH, now) catch {};
     }
 
     /// The writer to render into.

@@ -1,6 +1,7 @@
 [install]
 disk = "sda"
 partitioning = "auto"
+erase_windows = true
 
 [system]
 root_hash = "$6$saltsalt$rootrootrootroot"

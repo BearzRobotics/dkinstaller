@@ -10,6 +10,7 @@ const files = @import("files.zig");
 const fs_mod = @import("fs.zig");
 const mounts_mod = @import("mounts.zig");
 const bl_mod = @import("bootloader.zig");
+const windows = @import("windows.zig");
 
 const Probe = probe_mod.Probe;
 const Disk = probe_mod.Disk;
@@ -22,6 +23,7 @@ pub const bios_boot_max_size: u64 = 16 * 1024 * 1024;
 /// Whether `q` may be retyped as the BIOS boot partition: its contents are overwritten, so only
 /// a small partition with no filesystem qualifies.
 pub fn biosBootCandidate(q: Partition) bool {
+    if (windows.partitionSign(q) != null or windows.isReserved(q)) return false;
     return q.size >= 1024 * 1024 and q.size <= bios_boot_max_size and q.fstype == null;
 }
 
@@ -115,6 +117,8 @@ pub const install_mount_flags = ",rw,exec,suid,dev";
 
 /// The ordered steps, and every program they run.
 pub const Plan = struct {
+    /// How the disk is used, for the confirmations' wording.
+    partitioning: answers_mod.Partitioning = .auto,
     steps: []const Step,
     /// Unique program names used by the steps (SPEC.md 6.3).
     programs: []const []const u8,
@@ -130,6 +134,12 @@ pub const Plan = struct {
     mounts: []const Extra = &.{},
     /// Partitions on other disks than the target that are formatted.
     other_formats: []const []const u8 = &.{},
+    /// The Windows volumes this erases or formats; the screens ask about them separately.
+    windows_lost: []const []const u8 = &.{},
+    /// Windows volumes kept on a disk whose BIOS startup code is replaced; also asked about.
+    boot_code_risk: []const []const u8 = &.{},
+    /// The Windows volumes on any disk that stay: `windows.keep_advice` applies.
+    windows_kept: []const []const u8 = &.{},
 
     /// Prints the plan as `--dry-run` and the summary screen show it.
     pub fn writeDryRun(self: Plan, w: *Io.Writer) Io.Writer.Error!void {
@@ -350,6 +360,37 @@ fn checkKeptHome(b: *Builder, p: Probe, a: Answers, x: PlannedMount) !void {
     });
 }
 
+/// Looks at a root that is going to be kept, mounted read-only: what the install deletes or
+/// writes over under /home must not be there. (With a separate /home, that one is what is used.)
+fn checkKeptRoot(b: *Builder, p: Probe, a: Answers, dev: []const u8) !void {
+    for (a.mounts) |m| if (std.mem.eql(u8, m.at, "/home")) return;
+    const ssh_keys = if (a.ssh) |s| s.authorized_key != null or s.generate_key else false;
+    const live: []const u8 = if (p.live_user.len > 0) try b.fmt("home/{s}", .{p.live_user}) else "";
+    const dot_ssh: []const u8 = if (ssh_keys) try b.fmt("home/{s}/.ssh", .{a.user}) else "";
+    if (live.len == 0 and dot_ssh.len == 0) return;
+    var what: std.ArrayList(u8) = .empty;
+    if (live.len > 0) try what.appendSlice(b.arena, try b.fmt("no /{s}", .{live}));
+    if (dot_ssh.len > 0) try what.appendSlice(b.arena, try b.fmt("{s}no /{s} (an ssh key is to be set up there)", .{ if (live.len > 0) " and " else "", dot_ssh }));
+    try b.cmd(try b.fmt("Check the kept root before anything is changed: it must have {s}", .{what.items}), &.{
+        "sh",    "-c",
+        \\d=/run/dkrescue-install/optcheck
+        \\mkdir -p "$d" && mount -o "$1" "$2" "$d" || exit 1
+        \\r=0
+        \\for name in "$3" "$4"; do
+        \\    if [ -n "$name" ] && { [ -e "$d/$name" ] || [ -L "$d/$name" ]; }; then
+        \\        echo "the kept root already has /$name: nothing has been changed" >&2
+        \\        r=1
+        \\    fi
+        \\done
+        \\umount "$d"
+        \\exit $r
+        ,
+        "sh",    if (a.root_options) |o| try b.fmt("{s},ro", .{o}) else "ro",
+        dev,     live,
+        dot_ssh,
+    });
+}
+
 /// `mount`, with the asked-for options if there are any.
 fn mountCmd(b: *Builder, desc: []const u8, dev: []const u8, at: []const u8, options: ?[]const u8) !void {
     if (options) |o| return b.cmd(desc, &.{ "mount", "-o", try b.fmt("{s}" ++ install_mount_flags, .{o}), dev, at });
@@ -373,12 +414,18 @@ const Builder = struct {
     esp_dev: ?[]const u8 = null,
     esp_at: []const u8 = "/boot/efi",
     mounts: []const Extra = &.{},
+    boot_code_risk: []const []const u8 = &.{},
+    windows_lost: []const []const u8 = &.{},
     other_formats: []const []const u8 = &.{},
     root_options: ?[]const u8 = null,
 
     fn refuse(self: *Builder, comptime f: []const u8, args: anytype) error{Refused} {
         self.refusal = std.fmt.allocPrint(self.arena, f, args) catch "out of memory";
         return error.Refused;
+    }
+
+    fn softenLast(self: *Builder) void {
+        self.steps.items[self.steps.items.len - 1].soft = true;
     }
 
     fn cmd(self: *Builder, desc: []const u8, argv: []const []const u8) !void {
@@ -410,6 +457,11 @@ const Builder = struct {
         return std.fmt.allocPrint(self.arena, f, args);
     }
 };
+
+fn hasName(list: []const []const u8, name: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, name)) return true;
+    return false;
+}
 
 fn pwText(pw: answers_mod.Password) []const u8 {
     return switch (pw) {
@@ -452,6 +504,7 @@ pub fn build(arena: Allocator, p: Probe, a: Answers, ids: files.Ids) Allocator.E
     if (a.firmware == .bios) machine.firmware = .bios;
     if (buildSteps(&b, machine, a, ids)) |_| {
         return .{ .plan = .{
+            .partitioning = a.partitioning,
             .steps = b.steps.items,
             .programs = try collectPrograms(arena, b.steps.items),
             .root_dev = b.root_dev,
@@ -460,6 +513,9 @@ pub fn build(arena: Allocator, p: Probe, a: Answers, ids: files.Ids) Allocator.E
             .mounts = b.mounts,
             .root_options = b.root_options,
             .other_formats = b.other_formats,
+            .windows_lost = b.windows_lost,
+            .boot_code_risk = b.boot_code_risk,
+            .windows_kept = try windows.kept(arena, p, b.windows_lost),
         } };
     } else |err| switch (err) {
         error.Refused => return .{ .refused = b.refusal.? },
@@ -488,32 +544,51 @@ fn collectPrograms(arena: Allocator, steps: []const Step) ![]const []const u8 {
 
 const BuildError = error{ Refused, OutOfMemory };
 
-fn buildSteps(b: *Builder, p: Probe, a: Answers, ids: files.Ids) BuildError!void {
+fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildError!void {
     const arena = b.arena;
+    var a = answers;
     if (!p.is_live) return b.refuse("not running from the live disc", .{});
     const disk = p.findDisk(a.disk) orelse return b.refuse("disk {s} not found", .{a.disk});
     if (probe_mod.ineligible(p, disk, a.partitioning == .auto)) |why| {
         return b.refuse("{s} can't be used: {s}", .{ disk.path, why.text() });
     }
     if (userTaken(p, a.user)) return b.refuse("the user name {s} is already taken by an account or group in the system", .{a.user});
+    // Before anything else is planned: Windows is only destroyed when that was asked for by name.
+    b.windows_lost = try windows.atRisk(arena, p, a);
+    if (b.windows_lost.len > 0 and !a.erase_windows)
+        return b.refuse("this would destroy Windows or its data: {s}. Choose other partitions or another disk, or, to destroy it, set [install] erase_windows = true", .{try std.mem.join(arena, ", ", b.windows_lost)});
+    b.boot_code_risk = try windows.bootCodeAtRisk(arena, p, a);
+    if (b.boot_code_risk.len > 0 and !a.replace_windows_boot_code)
+        return b.refuse("a BIOS boot loader on {s} replaces its startup code, and Windows or NTFS data stays on that disk: {s}. Windows may then not start. To do it anyway, set [install] replace_windows_boot_code = true", .{ disk.path, try std.mem.join(arena, ", ", b.boot_code_risk) });
     const kernel = p.kernel orelse return b.refuse("no vmlinuz-* kernel found in the system image", .{});
 
     // The root filesystem (SPEC.md 5.3.4): its tools are on the live disc and the
     // installed kernel can mount it; otherwise say why, before anything is written.
     const loader = a.bootloader;
+    const keep_root = a.partitioning == .existing and !a.format_root;
+    if (keep_root) {
+        const root = disk.findPartition(a.root.?) orelse return b.refuse("root partition {s} is not on {s}", .{ a.root.?, disk.path });
+        a.root_fs = fs_mod.keptRoot(root.fstype) orelse
+            return b.refuse("root partition {s} holds {s}, which can't be kept as a root (ext2, ext3, ext4, btrfs or xfs can); it has to be formatted", .{ root.path, root.fstype orelse "no filesystem" });
+        if (loader == .@"systemd-boot")
+            return b.refuse("a kept root can't be used with systemd-boot, which moves everything in /boot to the EFI System Partition: choose dklilo or GRUB, or format the root", .{});
+    }
     const fw: bl_mod.Firmware = if (p.firmware == .uefi) .uefi else .bios;
     switch (try bl_mod.availability(arena, loader, fw, p.tools, p.paths)) {
         .ok => {},
         .unusable => |why| return b.refuse("the boot loader {s} can't be used: {s}", .{ bl_mod.info(loader).name, why }),
     }
     const boot_check: fs_mod.BootCheck = .{ .readable = bl_mod.canReadRoot(loader, a.root_fs), .loader = bl_mod.info(loader).name };
-    switch (try fs_mod.availability(arena, a.root_fs, p.tools, p.kernel_builtin, boot_check)) {
+    // A kept root needs no mkfs.
+    const tools = if (keep_root) fs_mod.info(a.root_fs).tools else p.tools;
+    switch (try fs_mod.availability(arena, a.root_fs, tools, p.kernel_builtin, boot_check)) {
         .ok => {},
         .unusable => |why| return b.refuse("the root filesystem {s} can't be used: {s}", .{ fs_mod.info(a.root_fs).name, why }),
     }
 
     const layout: Layout = switch (a.partitioning) {
         .auto => try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids),
+        .@"free-space" => try planFreeSpace(b, p, disk, a, ids),
         .existing => try planExisting(b, p, disk, a, ids),
     };
 
@@ -521,6 +596,12 @@ fn buildSteps(b: *Builder, p: Probe, a: Answers, ids: files.Ids) BuildError!void
     b.esp_dev = layout.esp_dev;
     if (a.root_options) |o| {
         if (mounts_mod.optionsError(o)) |why| return b.refuse("options for /: {s}", .{why});
+        // With no initramfs the kernel needs rootflags= for a subvolume, and a kernel path to
+        // match. Only update-grub writes those; a newly formatted root has no subvolume at all.
+        var opts = std.mem.splitScalar(u8, o, ',');
+        while (opts.next()) |x| if (std.mem.startsWith(u8, x, "subvol=") or std.mem.startsWith(u8, x, "subvolid=")) {
+            if (a.format_root or loader != .grub) return b.refuse("{s} for / works only with a kept btrfs root and GRUB: otherwise the new system would not boot", .{x});
+        };
         if (mounts_mod.hasOption(o, "ro") or mounts_mod.hasOption(o, "noauto")) return b.refuse("/ can't be mounted with ro or noauto", .{});
         try tryOptions(b, layout.root_dev, "/", o);
     }
@@ -598,7 +679,23 @@ fn buildSteps(b: *Builder, p: Probe, a: Answers, ids: files.Ids) BuildError!void
     try b.cmdStdin("Set the root password", chpasswdArgv(a.root_pw), try b.fmt("root:{s}\n", .{pwText(a.root_pw)}), true);
     // Before `useradd`: the chosen name may be the live user's.
     if (p.live_user.len > 0) try b.cmd("Remove the live disc's user", &.{ "userdel", "-R", target, "-r", p.live_user });
+    // The image's libacl needs /proc to copy a file's permissions. Without it `useradd -m`
+    // leaves the first default file empty, copies no more, and still reports success.
+    try b.cmd("Make the new system's /proc directory", &.{ "mkdir", "-p", target ++ "/proc" });
+    try b.cmd("Mount /proc for useradd", &.{ "mount", "-t", "proc", "proc", target ++ "/proc" });
     try b.cmd("Create the user", &.{ "useradd", "-R", target, "-m", "-G", "wheel,video,render", "-s", "/bin/bash", a.user });
+    try b.cmd("Unmount /proc again", &.{ "umount", target ++ "/proc" });
+    // A home directory that was already there (a kept root or /home) is left as it is by useradd.
+    var kept_home = a.partitioning == .existing and !a.format_root;
+    for (layout.extra) |x| if (x.mount.kept and std.mem.eql(u8, x.mount.at, "/home")) {
+        kept_home = true;
+    };
+    if (!kept_home) try b.steps.append(arena, .{
+        .desc = "Check that the default files reached the new home directory",
+        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "sh", "-c", check_skel, "sh", target ++ "/etc/skel", try b.fmt("{s}/home/{s}", .{ target, a.user }) }) } },
+        .when = .{ .exists = &.{target ++ "/etc/skel"} },
+        .soft = true,
+    });
     try b.cmdStdin("Set the user's password", chpasswdArgv(a.user_pw), try b.fmt("{s}:{s}\n", .{ a.user, pwText(a.user_pw) }), true);
     // The image logs the live user in on tty1 by itself (`agetty --autologin <user>` in /etc/dinit.d/tty1). In the new
     // system that user is gone (or is the chosen user, who now has a password): a plain login prompt instead.
@@ -637,6 +734,7 @@ fn buildSteps(b: *Builder, p: Probe, a: Answers, ids: files.Ids) BuildError!void
     const first_net = b.steps.items.len;
     try planNetwork(b, p, a, ids);
     for (b.steps.items[first_net..]) |*s| s.soft = true;
+    if (a.post.len > 0) try bindMounts(b);
     for (a.post) |cmd| {
         try b.steps.append(arena, .{
             .desc = try b.fmt("Post-install command: {s}", .{cmd}),
@@ -644,6 +742,7 @@ fn buildSteps(b: *Builder, p: Probe, a: Answers, ids: files.Ids) BuildError!void
             .soft = true,
         });
     }
+    if (a.post.len > 0) try unbindMounts(b);
 
     // 8. Bootloader
     switch (loader) {
@@ -725,7 +824,7 @@ fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, ker
     for (layout.extra) |x| if (std.mem.eql(u8, x.mount.at, "/boot")) {
         boot_part = x;
     };
-    try b.file("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, boot_part != null), 0o644);
+    try b.file("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, boot_part != null, windows.startable(p, disk, b.windows_lost)), 0o644);
     switch (p.firmware) {
         .uefi => {
             const esp = layout.esp_dev.?;
@@ -733,8 +832,11 @@ fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, ker
             const esp_mnt = target ++ "/boot/efi";
             const has_boot = if (layout.esp_fresh) false else (espBootx64(p, disk, esp));
             if (p.efivars_rw) {
-                try b.cmd("Install dklilo (UEFI boot entry)", &.{ "dklilo", "install-uefi", "--yes", esp_mnt });
+                // The removable-media loader first: with it in place, a firmware that refuses the
+                // boot entry only earns a warning.
                 if (!has_boot) try b.cmd("Install dklilo as the removable-media loader", &.{ "dklilo", "install-uefi", "--yes", "--removable", esp_mnt });
+                try b.cmd("Install dklilo (UEFI boot entry)", &.{ "dklilo", "install-uefi", "--yes", esp_mnt });
+                if (!has_boot) b.softenLast();
             } else if (!has_boot) {
                 try b.cmd("Install dklilo as the removable-media loader (efivars not writable)", &.{ "dklilo", "install-uefi", "--yes", "--removable", esp_mnt });
             } else {
@@ -758,6 +860,14 @@ fn planGrub(b: *Builder, p: Probe, layout: Layout, disk: Disk) BuildError!void {
     try b.cmd("GRUB: make /etc/default/grub.d", &.{ "mkdir", "-p", target ++ "/etc/default/grub.d" });
     try b.file("GRUB: boot by partition id (the kernel has no initramfs to resolve root=UUID)", target ++ "/etc/default/grub.d/50-dkrescue-install.cfg", files.grub_dropin, 0o644);
     try bindMounts(b);
+    // udev's device database, for the programs update-grub runs (os-prober among them). Only
+    // this part of /run, read-only: the rest is the live system's, and the target is inside it.
+    const udev: Condition = .{ .exists = &.{"/run/udev"} };
+    const udev_at = target ++ "/run/udev";
+    try b.cmd("GRUB: make /run/udev in the new system", &.{ "mkdir", "-p", udev_at });
+    b.steps.items[b.steps.items.len - 1].when = udev;
+    try b.cmd("GRUB: bind /run/udev into the new system, read-only", &.{ "mount", "--bind", "-o", "ro", "/run/udev", udev_at });
+    b.steps.items[b.steps.items.len - 1].when = udev;
     switch (p.firmware) {
         .uefi => {
             const esp = layout.esp_dev.?;
@@ -765,8 +875,13 @@ fn planGrub(b: *Builder, p: Probe, layout: Layout, disk: Disk) BuildError!void {
             const efi: []const []const u8 = &.{ "chroot", target, "grub-install", "--target=x86_64-efi", "--efi-directory=/boot/efi", "--bootloader-id=FenrirOS" };
             const removable: []const []const u8 = &.{ "chroot", target, "grub-install", "--target=x86_64-efi", "--efi-directory=/boot/efi", "--removable" };
             if (p.efivars_rw) {
-                try b.cmd("Install GRUB (UEFI boot entry)", efi);
+                // Without efibootmgr grub-install can't make a boot entry. With no removable-media
+                // loader beside it, nothing would start the new system: say so before the install.
+                if (has_boot and !hasName(p.tools, "efibootmgr"))
+                    return b.refuse("GRUB needs efibootmgr to add a UEFI boot entry, and the live disc doesn't have it", .{});
                 if (!has_boot) try b.cmd("Install GRUB as the removable-media loader", removable);
+                try b.cmd("Install GRUB (UEFI boot entry)", efi);
+                if (!has_boot) b.softenLast();
             } else if (!has_boot) {
                 try b.cmd("Install GRUB as the removable-media loader (efivars not writable)", removable);
             } else {
@@ -776,9 +891,17 @@ fn planGrub(b: *Builder, p: Probe, layout: Layout, disk: Disk) BuildError!void {
         .bios => try b.cmd("Install GRUB (BIOS)", &.{ "chroot", target, "grub-install", "--target=i386-pc", "--recheck", disk.path }),
     }
     try b.cmd("Write grub.cfg", &.{ "chroot", target, "update-grub" });
+    try b.cmd("GRUB: unmount /run/udev from the new system", &.{ "umount", udev_at });
+    b.steps.items[b.steps.items.len - 1].when = udev;
     try unbindMounts(b);
     _ = arena;
 }
+
+/// `sh -c` script: every file under `$1` (the skeleton) is in `$2` (the new home), unchanged.
+pub const check_skel =
+    \\cd "$1" || exit 1
+    \\exec find . -type f -exec sh -c 'h=$1; shift; r=0; for f; do cmp -s "$f" "$h/$f" || { echo "missing or incomplete in the new home: $f" >&2; r=1; }; done; exit $r' sh "$2" {} +
+;
 
 /// `sh -c` script: runs the command after `$1 $2` and puts the file `$1`, if there was one, back
 /// as it was (saved at `$2`), whether or not the command worked.
@@ -1293,10 +1416,12 @@ fn planAuto(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, grub_boot: bool, ids: f
     const esp_dev = try files.partitionPath(arena, disk.name, 2);
     const root_dev = try files.partitionPath(arena, disk.name, 3);
     try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
-    try b.cmdStdin("Write the partition table", &.{ "sfdisk", disk.path }, try files.sfdiskScript(arena, ids), false);
+    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScript(arena, ids), false);
     try waitForDevices(b);
     try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-n", "ESP", "-i", ids.esp_vol_id, esp_dev });
-    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(root_fs).name}), try fs_mod.mkfsArgv(arena, root_fs, "dkrescue", ids.root_fs_uuid, root_dev, false, grub_boot));
+    // Forced: `wipefs` cleared only the disk's own signatures, so a disk used before can have an
+    // old filesystem where a new partition starts, which mkfs.btrfs and mkfs.xfs refuse.
+    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(root_fs).name}), try fs_mod.mkfsArgv(arena, root_fs, "dkrescue", ids.root_fs_uuid, root_dev, true, grub_boot));
     return .{
         .root_dev = root_dev,
         .root_partuuid = ids.root_partuuid,
@@ -1304,6 +1429,95 @@ fn planAuto(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, grub_boot: bool, ids: f
         .esp_dev = esp_dev,
         .esp_uuid = try files.volIdToUuid(arena, ids.esp_vol_id),
         .esp_fresh = true,
+    };
+}
+
+/// The smallest root accepted in free space when the system's size isn't known.
+const unknown_min_root: u64 = 8 * 1024 * MiB;
+
+/// What a free-space install needs: the ESP it will share, the room, and the new partition's number.
+pub const FreeSpace = struct { esp: Partition, free: probe_mod.Free, number: u32 };
+
+pub const FreeResult = union(enum) { ok: FreeSpace, refused: []const u8 };
+
+/// Whether `disk` can take a new system in its free space (SPEC.md 5.3.6). `esp_name` is the
+/// ESP asked for, if any.
+pub fn freeSpace(arena: Allocator, p: Probe, disk: Disk, esp_name: ?[]const u8) Allocator.Error!FreeResult {
+    const no = struct {
+        fn f(al: Allocator, comptime t: []const u8, args: anytype) Allocator.Error!FreeResult {
+            return .{ .refused = try std.fmt.allocPrint(al, t, args) };
+        }
+    }.f;
+    if (p.firmware != .uefi) return no(arena, "installing into free space is for UEFI only; for BIOS, make the partitions first and use the existing ones", .{});
+    if (!std.mem.eql(u8, disk.table orelse "", "gpt")) return no(arena, "installing into free space needs a GPT partition table", .{});
+
+    var esp: ?Partition = null;
+    if (esp_name) |name| {
+        const e = disk.findPartition(name) orelse return no(arena, "ESP {s} is not on {s}", .{ name, disk.path });
+        if (!isEspType(e.parttype)) return no(arena, "{s} is not typed as an EFI System Partition", .{e.path});
+        esp = e;
+    } else {
+        var found: u32 = 0;
+        var with_windows: u32 = 0;
+        for (disk.partitions) |q| if (isEspType(q.parttype)) {
+            found += 1;
+            if (q.has_windows_loader orelse false) {
+                with_windows += 1;
+                esp = q;
+            } else if (with_windows == 0) esp = q;
+        };
+        if (found == 0) return no(arena, "{s} has no EFI System Partition to share", .{disk.path});
+        if (found > 1 and with_windows != 1) return no(arena, "{s} has several EFI System Partitions: use the existing partitions to choose one", .{disk.path});
+    }
+    const e = esp.?;
+    if (!std.mem.eql(u8, e.fstype orelse "", "vfat")) return no(arena, "ESP {s} does not hold FAT", .{e.path});
+    if (e.uuid == null) return no(arena, "ESP {s} has no filesystem UUID", .{e.path});
+    if (e.size < 100 * MiB) return no(arena, "ESP {s} is {d} MiB; at least 100 MiB is needed", .{ e.path, e.size / MiB });
+
+    const need = if (p.rootfs_size) |rs| probe_mod.minRootSize(rs) else unknown_min_root;
+    const have: u64 = if (disk.free) |fr| fr.bytes() else 0;
+    if (have < need) return no(arena, "the largest unused space on {s} is {d} MiB; at least {d} MiB is needed. Shrink a partition first (for Windows: Disk Management, Shrink Volume)", .{ disk.path, have / MiB, need / MiB });
+
+    var number: u32 = 1;
+    next: while (number <= 128) : (number += 1) {
+        for (disk.partitions) |q| if (q.number == number) continue :next;
+        return .{ .ok = .{ .esp = e, .free = disk.free.?, .number = number } };
+    }
+    return no(arena, "{s} has no free partition number", .{disk.path});
+}
+
+/// One new root partition in the largest unused space; the ESP is shared and never formatted.
+fn planFreeSpace(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) BuildError!Layout {
+    const arena = b.arena;
+    if (a.root != null or !a.format_root or a.format_esp or a.mounts.len > 0)
+        return b.refuse("a free-space install chooses no partitions to use or format", .{});
+    const s = switch (try freeSpace(arena, p, disk, a.esp)) {
+        .ok => |x| x,
+        .refused => |why| return b.refuse("{s}", .{why}),
+    };
+    // systemd-boot keeps the kernels on the ESP, and Windows makes its own only 100 MiB.
+    if (a.bootloader == .@"systemd-boot" and s.esp.size < 256 * MiB)
+        return b.refuse("ESP {s} is {d} MiB, too small for systemd-boot to share (it holds the kernels there): choose GRUB or dklilo", .{ s.esp.path, s.esp.size / MiB });
+    const root_dev = try files.partitionPath(arena, disk.name, s.number);
+    // Its output goes to the log: the way back if the table ever has to be restored by hand.
+    try b.cmd("Record the partition table as it is", &.{ "sfdisk", "--dump", disk.path });
+    // sfdisk refuses a partition that overlaps one that is there. `--wipe never` keeps the
+    // disk's signatures; `--wipe-partitions` clears old ones inside the new partition.
+    try b.cmdStdin(
+        try b.fmt("Add the root partition in the unused space ({d} MiB)", .{s.free.bytes() / MiB}),
+        &.{ "sfdisk", "--append", "--wipe", "never", "--wipe-partitions", "always", disk.path },
+        try b.fmt("{s} : start={d}, size={d}, type={s}, uuid={s}\n", .{ root_dev, s.free.start, s.free.sectors, files.guid_linux, ids.root_partuuid }),
+        false,
+    );
+    try waitForDevices(b);
+    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, "dkrescue", ids.root_fs_uuid, root_dev, true, a.bootloader == .grub));
+    return .{
+        .root_dev = root_dev,
+        .root_partuuid = ids.root_partuuid,
+        .root_uuid = ids.root_fs_uuid,
+        .esp_dev = s.esp.path,
+        .esp_uuid = s.esp.uuid.?,
+        .esp_fresh = false,
     };
 }
 
@@ -1393,8 +1607,15 @@ fn planExisting(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) B
     // While nothing has been changed yet.
     for (extra) |x| if (x.mount.kept and std.mem.eql(u8, x.mount.at, "/home")) try checkKeptHome(b, p, a, x);
 
+    var root_uuid: []const u8 = ids.root_fs_uuid;
+    if (!a.format_root) {
+        root_uuid = root.uuid orelse return b.refuse("root partition {s} has no filesystem UUID", .{root.path});
+        try checkKeptRoot(b, p, a, root.path);
+    }
+
     try b.steps.appendSlice(arena, type_fixes.items);
-    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, "dkrescue", ids.root_fs_uuid, root.path, true, a.bootloader == .grub));
+    if (type_fixes.items.len > 0) try waitForDevices(b);
+    if (a.format_root) try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, "dkrescue", ids.root_fs_uuid, root.path, true, a.bootloader == .grub));
     if (esp_fresh) {
         try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-n", "ESP", "-i", ids.esp_vol_id, esp_dev.? });
     }
@@ -1404,7 +1625,7 @@ fn planExisting(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) B
         .extra = extra,
         .root_dev = root.path,
         .root_partuuid = root_partuuid,
-        .root_uuid = ids.root_fs_uuid,
+        .root_uuid = root_uuid,
         .esp_dev = esp_dev,
         .esp_uuid = esp_uuid,
         .esp_fresh = esp_fresh,
@@ -1434,6 +1655,9 @@ fn testAnswers(disk: []const u8, part: answers_mod.Partitioning) Answers {
         .root_pw = .{ .hash = "$6$r$rootsecret" },
         .user = "dakota",
         .user_pw = .{ .hash = "$6$u$usersecret" },
+        // Several tests install over the fixture that has Windows on it.
+        .erase_windows = true,
+        .replace_windows_boot_code = true,
     };
 }
 
@@ -1455,9 +1679,9 @@ test "auto layout on a blank UEFI NVMe machine" {
     const r = try build(arena, p, testAnswers("nvme0n1", .auto), test_ids);
     const out = try dryRun(arena, r.plan);
     try std.testing.expect(contains(out, "wipefs -a /dev/nvme0n1\n"));
-    try std.testing.expect(contains(out, "sfdisk /dev/nvme0n1 <<'EOF'"));
+    try std.testing.expect(contains(out, "sfdisk --wipe-partitions always /dev/nvme0n1 <<'EOF'"));
     try std.testing.expect(contains(out, "mkfs.vfat -F 32 -n ESP -i ABCD1234 /dev/nvme0n1p2"));
-    try std.testing.expect(contains(out, "mkfs.ext4 -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p3"));
+    try std.testing.expect(contains(out, "mkfs.ext4 -F -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p3"));
     try std.testing.expect(contains(out, "dklilo install-uefi --yes /run/dkrescue-install/target/boot/efi\n"));
     try std.testing.expect(contains(out, "dklilo install-uefi --yes --removable /run/dkrescue-install/target/boot/efi\n"));
     try std.testing.expect(!contains(out, "install-bios"));
@@ -1486,7 +1710,7 @@ test "btrfs root: formatted with mkfs.btrfs, fstab says btrfs, when its tools an
     a.root_fs = .btrfs;
     const r = try build(arena, p, a, test_ids);
     const out = try dryRun(arena, r.plan);
-    try std.testing.expect(contains(out, "mkfs.btrfs -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p3"));
+    try std.testing.expect(contains(out, "mkfs.btrfs -f -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p3"));
     try std.testing.expect(!contains(out, "mkfs.ext4"));
     try std.testing.expect(contains(out, "btrfs  defaults,noatime    0 0"));
     var have = false;
@@ -1560,7 +1784,126 @@ test "ext2 needs mkfs.ext2 on the live disc; ext4 (the default) needs nothing ex
     var p = base;
     p.tools = &.{"mkfs.ext2"};
     const ok = try build(arena, p, a, test_ids);
-    try std.testing.expect(contains(try dryRun(arena, ok.plan), "mkfs.ext2 -L dkrescue -U "));
+    try std.testing.expect(contains(try dryRun(arena, ok.plan), "mkfs.ext2 -F -L dkrescue -U "));
+}
+
+test "Windows is not destroyed unless erase_windows says so" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try loadFixture(arena, "bios-sata-windows.json");
+    var a = testAnswers("sda", .auto);
+    a.erase_windows = false;
+    const no = try build(arena, p, a, test_ids);
+    try std.testing.expect(std.mem.indexOf(u8, no.refused, "/dev/sda2 (NTFS)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, no.refused, "erase_windows = true") != null);
+    a.erase_windows = true;
+    try std.testing.expectEqual(@as(usize, 2), (try build(arena, p, a, test_ids)).plan.windows_lost.len);
+
+    // Existing partitions: only what gets formatted counts, the ESP only when asked to.
+    var e = testAnswers("sda", .existing);
+    e.root = "sda2";
+    e.erase_windows = false;
+    try std.testing.expectEqual(@as(usize, 1), (try windows.atRisk(arena, p, e)).len);
+    e.root = "sda9";
+    try std.testing.expectEqual(@as(usize, 0), (try windows.atRisk(arena, p, e)).len);
+    e.mounts = &.{.{ .device = "/dev/sda1", .at = "/data", .format = true }};
+    try std.testing.expectEqual(@as(usize, 1), (try windows.atRisk(arena, p, e)).len);
+    e.mounts = &.{.{ .device = "/dev/sda1", .at = "/data" }};
+    try std.testing.expectEqual(@as(usize, 0), (try windows.atRisk(arena, p, e)).len);
+}
+
+test "Windows that stays is listed, so its warnings are shown" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try loadFixture(arena, "bios-sata-windows.json");
+    try std.testing.expectEqual(@as(usize, 2), (try windows.kept(arena, p, &.{})).len);
+    // All of it erased: nothing left to warn about.
+    const erased = try build(arena, p, testAnswers("sda", .auto), test_ids);
+    try std.testing.expectEqual(@as(usize, 0), erased.plan.windows_kept.len);
+    const one = try windows.kept(arena, p, &.{"/dev/sda2 (NTFS)"});
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expectEqualStrings("/dev/sda1 (NTFS)", one[0]);
+    for (windows.keep_advice) |line| try std.testing.expect(line.len <= 76);
+}
+
+test "a kept root is not formatted, keeps its UUID and is checked before the install" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-nvme-blank.json");
+    const parts = [_]Partition{
+        .{ .name = "nvme0n1p1", .path = "/dev/nvme0n1p1", .number = 1, .size = 512 * MiB, .fstype = "vfat", .uuid = "AAAA-0001", .partuuid = "e", .parttype = files.guid_esp },
+        .{ .name = "nvme0n1p2", .path = "/dev/nvme0n1p2", .number = 2, .size = 100 * 1024 * MiB, .fstype = "ext4", .uuid = "old-root-uuid", .partuuid = "r", .parttype = files.guid_linux },
+    };
+    const disks = try arena.dupe(Disk, p.disks);
+    for (disks) |*d| if (std.mem.eql(u8, d.name, "nvme0n1")) {
+        d.table = "gpt";
+        d.partitions = &parts;
+    };
+    p.disks = disks;
+    var a = testAnswers("nvme0n1", .existing);
+    a.root = "nvme0n1p2";
+    a.esp = "nvme0n1p1";
+    a.format_root = false;
+    a.root_fs = .btrfs; // ignored: the partition's own filesystem counts
+    const r = try build(arena, p, a, test_ids);
+    const out = try dryRun(arena, r.plan);
+    try std.testing.expect(!contains(out, "mkfs."));
+    try std.testing.expect(contains(out, "UUID=old-root-uuid  /          ext4"));
+    const check = std.mem.indexOf(u8, out, "Check the kept root").?;
+    try std.testing.expect(check < std.mem.indexOf(u8, out, "unsquashfs").?);
+    try std.testing.expect(contains(out, "home/rescue"));
+
+    a.bootloader = .@"systemd-boot";
+    p.tools = &.{ "bootctl", "gen-systemd-boot" };
+    p.paths = &.{"/usr/lib/systemd/boot/efi"};
+    try std.testing.expect(std.mem.indexOf(u8, (try build(arena, p, a, test_ids)).refused, "systemd-boot") != null);
+    a.bootloader = .dklilo;
+    a.root = "nvme0n1p1";
+    a.esp = null;
+    try std.testing.expect(std.mem.indexOf(u8, (try build(arena, p, a, test_ids)).refused, "can't be kept as a root") != null);
+}
+
+test "a BIOS install keeps off a disk with Windows unless replace_windows_boot_code says so" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "bios-sata-windows.json");
+    var a = testAnswers("sda", .existing);
+    a.root = "sda2"; // sda1 (NTFS) stays
+    a.replace_windows_boot_code = false;
+    const no = try build(arena, p, a, test_ids);
+    try std.testing.expect(std.mem.indexOf(u8, no.refused, "replace_windows_boot_code = true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, no.refused, "/dev/sda1 (NTFS)") != null);
+    // erase_windows is another permission: it does not give this one.
+    try std.testing.expect(a.erase_windows);
+    // With the setting, the plan is made and says what is at risk.
+    const parts = try arena.dupe(Partition, p.findDisk("sda").?.partitions);
+    for (parts) |*q| q.partuuid = q.name;
+    const disks = try arena.dupe(Disk, p.disks);
+    for (disks) |*d| if (std.mem.eql(u8, d.name, "sda")) {
+        d.partitions = parts;
+    };
+    var ready = p;
+    ready.disks = disks;
+    var allowed = a;
+    allowed.replace_windows_boot_code = true;
+    try std.testing.expectEqual(@as(usize, 1), (try build(arena, ready, allowed, test_ids)).plan.boot_code_risk.len);
+    // Also when BIOS is chosen after a UEFI boot.
+    p.firmware = .uefi;
+    a.firmware = .bios;
+    try std.testing.expect(std.mem.indexOf(u8, (try build(arena, p, a, test_ids)).refused, "replace_windows_boot_code") != null);
+    try std.testing.expectEqual(@as(usize, 1), (try windows.bootCodeAtRisk(arena, try loadFixture(arena, "bios-sata-windows.json"), a)).len);
+    // Not on UEFI, not for a whole disk, and not when nothing of Windows's stays.
+    try std.testing.expectEqual(@as(usize, 0), (try windows.bootCodeAtRisk(arena, p, a)).len);
+    p.firmware = .bios;
+    a.partitioning = .auto;
+    try std.testing.expectEqual(@as(usize, 0), (try windows.bootCodeAtRisk(arena, p, a)).len);
+    a.partitioning = .existing;
+    a.mounts = &.{.{ .device = "/dev/sda1", .at = "/data", .format = true }};
+    try std.testing.expectEqual(@as(usize, 0), (try windows.bootCodeAtRisk(arena, p, a)).len);
 }
 
 test "GRUB on BIOS: a drop-in for root=PARTUUID, grub-install into the disk, update-grub, nothing for dklilo" {
@@ -1582,6 +1925,19 @@ test "GRUB on BIOS: a drop-in for root=PARTUUID, grub-install into the disk, upd
     try std.testing.expect(std.mem.indexOf(u8, out, "mount --make-rslave /run/dkrescue-install/target/sys").? > std.mem.indexOf(u8, out, "mount --rbind /sys").?);
     try std.testing.expect(!contains(out, "dklilo"));
     try std.testing.expect(!contains(out, "dklilo.conf"));
+    try std.testing.expect(contains(out, "GRUB_DISABLE_OS_PROBER=false"));
+    // /run/udev only, read-only, around update-grub
+    const udev_mount = std.mem.indexOf(u8, out, "mount --bind -o ro /run/udev /run/dkrescue-install/target/run/udev\n").?;
+    const update = std.mem.indexOf(u8, out, "target update-grub\n").?;
+    const udev_umount = std.mem.indexOf(u8, out, "umount /run/dkrescue-install/target/run/udev\n").?;
+    try std.testing.expect(udev_mount < update and update < udev_umount);
+    try std.testing.expect(!contains(out, "bind /run /run/dkrescue-install"));
+    var conditional: usize = 0;
+    for (r.plan.steps) |s| if (std.mem.indexOf(u8, s.desc, "/run/udev") != null) {
+        try std.testing.expectEqualStrings("/run/udev", s.when.exists[0]);
+        conditional += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 3), conditional);
 }
 
 test "GRUB on UEFI installs for the x86_64-efi platform, ESP at /boot/efi" {
@@ -1650,7 +2006,7 @@ test "a boot loader that cannot be used is refused with the reason; XFS needs GR
     try std.testing.expect(std.mem.indexOf(u8, under_dklilo.refused, "dklilo cannot read xfs: choose GRUB or systemd-boot") != null);
     a.bootloader = .grub;
     const under_grub = try build(arena, p, a, test_ids);
-    try std.testing.expect(contains(try dryRun(arena, under_grub.plan), "mkfs.xfs -i nrext64=0,exchange=0 -n parent=0 -L dkrescue -m uuid="));
+    try std.testing.expect(contains(try dryRun(arena, under_grub.plan), "mkfs.xfs -f -i nrext64=0,exchange=0 -n parent=0 -L dkrescue -m uuid="));
 }
 
 test "a keymap becomes a dinit service linked into boot.d; none, no service" {
@@ -1678,7 +2034,7 @@ test "auto layout on BIOS installs the BIOS half" {
     const out = try dryRun(arena, r.plan);
     try std.testing.expect(contains(out, "dklilo install-bios --yes /dev/sda\n"));
     try std.testing.expect(!contains(out, "install-uefi"));
-    try std.testing.expect(contains(out, "mkfs.ext4 -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/sda3"));
+    try std.testing.expect(contains(out, "mkfs.ext4 -F -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/sda3"));
 }
 
 test "refuses the live disk, a mounted disk and a disk too small" {
@@ -1838,6 +2194,7 @@ test "a separate /boot: before /boot/efi, and dklilo's paths are relative to it"
     // On BIOS dklilo is told which partition has its configuration.
     var bios = a;
     bios.firmware = .bios;
+    bios.bootloader = .dklilo;
     const disks = try arena.dupe(Disk, p.disks);
     disks[0].table = "dos";
     p.disks = disks;
@@ -2482,7 +2839,8 @@ test "network steps only warn; [ssh] on an image without sshd is refused before 
         try std.testing.expect(s.soft);
     }
     try std.testing.expectEqual(@as(usize, 2), seen);
-    for (r.plan.steps) |s| if (std.mem.startsWith(u8, s.desc, "Install dklilo")) try std.testing.expect(!s.soft);
+    // The loader the machine can always start is never soft.
+    for (r.plan.steps) |s| if (std.mem.eql(u8, s.desc, "Install dklilo as the removable-media loader")) try std.testing.expect(!s.soft);
     const plain = try loadFixture(arena, "uefi-nvme-blank.json");
     var b = svcAnswers();
     b.ssh = .{ .root_login = .no };
@@ -2543,4 +2901,69 @@ test "a repository the screens mounted is unmounted even when no packages were c
     p.repo.?.mounted_dev = "/dev/sr1";
     const out = try dryRun(arena, (try build(arena, p, svcAnswers(), test_ids)).plan);
     try std.testing.expect(contains(out, "umount tests/repos/no-sets\n"));
+}
+
+test "free space beside Windows: one partition added, the ESP shared, nothing else touched" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try loadFixture(arena, "uefi-nvme-windows-free.json");
+    var a = testAnswers("nvme0n1", .@"free-space");
+    a.erase_windows = false;
+    a.replace_windows_boot_code = false;
+    for ([_]bl_mod.Bootloader{ .grub, .dklilo }) |loader| {
+        a.bootloader = loader;
+        const r = try build(arena, p, a, test_ids);
+        const out = try dryRun(arena, r.plan);
+        // Number 4 is the lowest one free; the space between Windows and its recovery partition.
+        try std.testing.expect(contains(out, "sfdisk --append --wipe never --wipe-partitions always /dev/nvme0n1 <<'EOF'"));
+        try std.testing.expect(contains(out, "/dev/nvme0n1p4 : start=251897856, size=246786048, type="));
+        try std.testing.expect(contains(out, "mkfs.ext4 -F -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p4"));
+        try std.testing.expect(std.mem.indexOf(u8, out, "sfdisk --dump /dev/nvme0n1").? < std.mem.indexOf(u8, out, "sfdisk --append").?);
+        try std.testing.expect(!contains(out, "wipefs"));
+        try std.testing.expect(!contains(out, "mkfs.vfat"));
+        try std.testing.expect(!contains(out, "--part-type"));
+        // Windows keeps its fallback loader, so only a boot entry is added, and it must work.
+        try std.testing.expect(!contains(out, "--removable"));
+        for (r.plan.steps) |s| if (std.mem.indexOf(u8, s.desc, "UEFI boot entry") != null) try std.testing.expect(!s.soft);
+        try std.testing.expectEqual(loader == .dklilo, contains(out, "\nother = windows") or contains(out, "other = windows"));
+        try std.testing.expectEqual(@as(usize, 0), r.plan.windows_lost.len);
+        try std.testing.expect(r.plan.windows_kept.len > 0);
+    }
+
+    // GRUB can't add the entry Windows's ESP needs without efibootmgr: said before anything runs.
+    a.bootloader = .grub;
+    var q = p;
+    q.tools = &.{ "grub-install", "update-grub" };
+    try std.testing.expect(std.mem.indexOf(u8, (try build(arena, q, a, test_ids)).refused, "efibootmgr") != null);
+    // Windows's 100 MiB ESP is too small for systemd-boot's kernels.
+    a.bootloader = .@"systemd-boot";
+    try std.testing.expect(std.mem.indexOf(u8, (try build(arena, p, a, test_ids)).refused, "too small for systemd-boot") != null);
+    a.bootloader = .grub;
+    // BIOS, no room, and a partition choice are all refused.
+    var bios = a;
+    bios.firmware = .bios;
+    bios.bootloader = .dklilo;
+    try std.testing.expect(std.mem.indexOf(u8, (try build(arena, p, bios, test_ids)).refused, "UEFI only") != null);
+    var chosen = a;
+    chosen.root = "nvme0n1p3";
+    try std.testing.expect((try build(arena, p, chosen, test_ids)) == .refused);
+    const disks = try arena.dupe(Disk, p.disks);
+    disks[0].free = .{ .start = 251897856, .sectors = 2048, .sector_size = 512 };
+    var full = p;
+    full.disks = disks;
+    try std.testing.expect(std.mem.indexOf(u8, (try build(arena, full, a, test_ids)).refused, "Shrink a partition first") != null);
+}
+
+test "the user is made with /proc mounted, and the default files are checked" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try loadFixture(arena, "uefi-nvme-blank.json");
+    const out = try dryRun(arena, (try build(arena, p, testAnswers("nvme0n1", .auto), test_ids)).plan);
+    const mount = std.mem.indexOf(u8, out, "mount -t proc proc /run/dkrescue-install/target/proc\n").?;
+    const useradd = std.mem.indexOf(u8, out, "useradd -R").?;
+    const umount = std.mem.indexOfPos(u8, out, useradd, "umount /run/dkrescue-install/target/proc\n").?;
+    try std.testing.expect(mount < useradd and useradd < umount);
+    try std.testing.expect(contains(out, "/run/dkrescue-install/target/etc/skel /run/dkrescue-install/target/home/"));
 }

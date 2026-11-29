@@ -95,6 +95,8 @@ pub const grub_dropin =
     \\# root=UUID=... into a device, so the kernel is given root=PARTUUID=... instead.
     \\GRUB_DISABLE_LINUX_UUID=true
     \\GRUB_DISABLE_LINUX_PARTUUID=false
+    \\# Let update-grub run os-prober, which adds other installed systems to the menu.
+    \\GRUB_DISABLE_OS_PROBER=false
     \\
 ;
 
@@ -153,8 +155,9 @@ pub fn keymapService(arena: Allocator, keymap: []const u8) ![]u8 {
 /// the file name found under `/boot`.
 /// `separate_boot`: /boot is its own partition. Paths are relative to the filesystem the file is
 /// on, so there the kernel is at the top.
-pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u8, separate_boot: bool) ![]u8 {
-    return std.fmt.allocPrint(arena,
+/// `windows`: add an entry that starts Windows. dklilo finds it itself.
+pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u8, separate_boot: bool, windows: bool) ![]u8 {
+    const linux = try std.fmt.allocPrint(arena,
         \\timeout = 50
         \\default = dkrescue
         \\
@@ -169,6 +172,14 @@ pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u
         \\    append = "ro nomodeset"
         \\
     , .{ .k = kernel, .r = root_partuuid, .d = if (separate_boot) "" else "/boot" });
+    if (!windows) return linux;
+    return std.mem.concat(arena, u8, &.{
+        linux,
+        \\
+        \\other = windows
+        \\    label = Windows
+        \\
+    });
 }
 
 /// The `sfdisk` script for the automatic layout (SPEC.md 5.3.1).
@@ -234,7 +245,9 @@ test "keymap service" {
 test "dklilo.conf" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const s = try dkliloConf(arena_state.allocator(), "vmlinuz-6.12", "abc", false);
+    const s = try dkliloConf(arena_state.allocator(), "vmlinuz-6.12", "abc", false, false);
+    try std.testing.expect(std.mem.indexOf(u8, s, "other") == null);
+    try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), "k", "abc", false, true), "\"ro nomodeset\"\n\nother = windows\n    label = Windows\n"));
     try std.testing.expect(std.mem.indexOf(u8, s, "image = /boot/vmlinuz-6.12") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "root = PARTUUID=abc") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "nomodeset") != null);

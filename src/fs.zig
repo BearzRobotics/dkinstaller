@@ -100,6 +100,15 @@ pub fn availability(arena: Allocator, fs: Fs, tools: []const []const u8, kernel_
     return .ok;
 }
 
+/// The filesystem of a root partition that can be kept, from what lsblk says it holds.
+pub fn keptRoot(fstype: ?[]const u8) ?Fs {
+    const fs = parse(fstype orelse return null) orelse return null;
+    return switch (fs) {
+        .ext4, .ext3, .ext2, .btrfs, .xfs => fs,
+        else => null,
+    };
+}
+
 /// The command that makes the filesystem on `dev`. `force`: overwrite what is
 /// there (an existing partition that held a filesystem). `grub_boot`: GRUB has
 /// to read `/boot` from it.

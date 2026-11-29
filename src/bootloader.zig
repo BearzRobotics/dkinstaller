@@ -59,7 +59,7 @@ pub fn info(b: Bootloader) Info {
 }
 
 /// The programs the probe looks for on the live disc, besides dklilo (a required program).
-pub const candidate_tools = [_][]const u8{ "grub-install", "update-grub", "bootctl", "gen-systemd-boot" };
+pub const candidate_tools = [_][]const u8{ "grub-install", "update-grub", "bootctl", "gen-systemd-boot", "efibootmgr" };
 
 /// The paths the probe looks for.
 pub const candidate_paths = [_][]const u8{ "/usr/lib/grub/i386-pc", "/usr/lib/grub/x86_64-efi", "/usr/lib/systemd/boot/efi" };
