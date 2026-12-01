@@ -706,6 +706,9 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         .soft = true,
     });
 
+    // The live disc's autoinstall service (and its boot.d link) has no business on an installed system.
+    try b.cmd("Remove the live disc's autoinstall service", &.{ "rm", "-f", target ++ "/etc/dinit.d/dkinstall-auto", target ++ "/etc/dinit.d/boot.d/dkinstall-auto", target ++ "/usr/lib/dinit.d/dkinstall-auto" });
+
     try planGreetd(b);
 
     // The log of the `filesystems` service is opened before it mounts anything: with a separate /var or /var/log it
@@ -1688,6 +1691,7 @@ test "auto layout on a blank UEFI NVMe machine" {
     try std.testing.expect(contains(out, "root = PARTUUID=aaaaaaaa-0000-0000-0000-000000000003"));
     try std.testing.expect(contains(out, "UUID=ABCD-1234  /boot/efi"));
     try std.testing.expect(contains(out, "sed -i 's| --autologin rescue | |' /run/dkrescue-install/target/etc/dinit.d/tty1"));
+    try std.testing.expect(contains(out, "rm -f /run/dkrescue-install/target/etc/dinit.d/dkinstall-auto /run/dkrescue-install/target/etc/dinit.d/boot.d/dkinstall-auto"));
     // Passwords never appear.
     try std.testing.expect(!contains(out, "rootsecret"));
     try std.testing.expect(!contains(out, "usersecret"));

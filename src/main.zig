@@ -368,6 +368,14 @@ pub fn main(init: std.process.Init) !u8 {
         break :blk done.plan;
     };
 
+    // The answers are parsed and the plan built: let go of the medium read for them,
+    // so it isn't left mounted (and its directory left behind) during and after the install.
+    if (mounted_for_answers) {
+        _ = std.process.run(arena, io, .{ .argv = &.{ "umount", dk.auto.mount_point } }) catch {};
+        Io.Dir.cwd().deleteDir(io, dk.auto.mount_point) catch {};
+        mounted_for_answers = false;
+    }
+
     if (dry_run) {
         if (have_term) {
             terminal.deinit();
