@@ -453,6 +453,14 @@ const Builder = struct {
         });
     }
 
+    fn fileWhen(self: *Builder, desc: []const u8, path: []const u8, contents: []const u8, mode: u32, when: Condition) !void {
+        try self.steps.append(self.arena, .{
+            .desc = desc,
+            .action = .{ .write_file = .{ .path = path, .contents = contents, .mode = mode } },
+            .when = when,
+        });
+    }
+
     fn fmt(self: *Builder, comptime f: []const u8, args: anytype) ![]u8 {
         return std.fmt.allocPrint(self.arena, f, args);
     }
@@ -670,7 +678,10 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         try b.fmt("../usr/share/zoneinfo/{s}", .{a.timezone}), target ++ "/etc/localtime",
     });
     if (a.keymap) |km| {
-        try b.file("Write the console keymap service", target ++ "/etc/dinit.d/keymap", try files.keymapService(arena, km), 0o644);
+        // The Ctrl+AltGr+Fn map comes with kbd r15: named only when the image has it.
+        const fn_map = target ++ files.fn_map;
+        try b.fileWhen("Write the console keymap service (with the Ctrl+AltGr+Fn map)", target ++ "/etc/dinit.d/keymap", try files.keymapService(arena, km, true), 0o644, .{ .exists = &.{fn_map} });
+        try b.fileWhen("Write the console keymap service", target ++ "/etc/dinit.d/keymap", try files.keymapService(arena, km, false), 0o644, .{ .none_of = &.{fn_map} });
         try b.cmd("Start the keymap service at boot", &.{ "ln", "-sf", "../keymap", target ++ "/etc/dinit.d/boot.d/keymap" });
     }
     try b.cmd("Remove the machine id (first boot makes a new one)", &.{ "rm", "-f", target ++ "/etc/machine-id" });
@@ -710,6 +721,10 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try b.cmd("Remove the live disc's autoinstall service", &.{ "rm", "-f", target ++ "/etc/dinit.d/dkinstall-auto", target ++ "/etc/dinit.d/boot.d/dkinstall-auto", target ++ "/usr/lib/dinit.d/dkinstall-auto" });
 
     try planGreetd(b);
+
+    // After planGreetd, which may leave a plain issue text behind.
+    try b.fileWhen("Write /etc/issue (with the desktop's console)", target ++ "/etc/issue", files.issueText(true), 0o644, .{ .exists = &.{target ++ "/etc/greetd/config.toml"} });
+    try b.fileWhen("Write /etc/issue", target ++ "/etc/issue", files.issueText(false), 0o644, .{ .none_of = &.{target ++ "/etc/greetd/config.toml"} });
 
     // The log of the `filesystems` service is opened before it mounts anything: with a separate /var or /var/log it
     // would stay on the root, hidden under that mount. In /run (like rootrw's) it can be read when a mount fails.
@@ -827,7 +842,11 @@ fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, ker
     for (layout.extra) |x| if (std.mem.eql(u8, x.mount.at, "/boot")) {
         boot_part = x;
     };
-    try b.file("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, boot_part != null, windows.startable(p, disk, b.windows_lost)), 0o644);
+    // The microcode image is in /boot only when the live image carries cpu-microcode (x86_64).
+    const ucode = target ++ files.microcode_img;
+    const win = windows.startable(p, disk, b.windows_lost);
+    try b.fileWhen("Write dklilo.conf (with CPU microcode)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, boot_part != null, win, true), 0o644, .{ .exists = &.{ucode} });
+    try b.fileWhen("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, boot_part != null, win, false), 0o644, .{ .none_of = &.{ucode} });
     switch (p.firmware) {
         .uefi => {
             const esp = layout.esp_dev.?;
@@ -2022,6 +2041,10 @@ test "a keymap becomes a dinit service linked into boot.d; none, no service" {
     a.keymap = "de";
     const with = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
     try std.testing.expect(contains(with, "write /run/dkrescue-install/target/etc/dinit.d/keymap"));
+    try std.testing.expect(contains(with, "/usr/share/keymaps/fenriros/ctrl-altgr-fn.map"));
+    try std.testing.expect(contains(with, "write /run/dkrescue-install/target/boot/dklilo.conf"));
+    try std.testing.expect(contains(with, "initrd = /boot/microcode.img"));
+    try std.testing.expect(contains(with, "write /run/dkrescue-install/target/etc/issue"));
     try std.testing.expect(contains(with, "loadkeys -q de"));
     try std.testing.expect(contains(with, "ln -sf ../keymap /run/dkrescue-install/target/etc/dinit.d/boot.d/keymap"));
     a.keymap = null;

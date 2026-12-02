@@ -133,21 +133,34 @@ pub fn hosts(arena: Allocator, hostname: []const u8, domain: ?[]const u8) ![]u8 
 /// `/etc/sudoers.d/00-wheel`.
 pub const sudoers_wheel = "%wheel ALL=(ALL:ALL) ALL\n";
 
+/// kbd's Ctrl+AltGr+F1..F12 console switch (kbd r15). Loaded after the layout, which it only adds to; safe
+/// for AltGr layouts, unlike ralt-is-alt.map. The service names it only when it is on the system.
+pub const fn_map = "/usr/share/keymaps/fenriros/ctrl-altgr-fn.map";
+
 /// `/etc/dinit.d/keymap`: loads the console keymap at boot. lfs-dinit
 /// (dkrescue-12.3) loads none itself, so the installer adds this service;
 /// `boot.d/keymap` links to it. It is in `boot.d` (waits-for), so a failure
 /// here never stops the boot.
-pub fn keymapService(arena: Allocator, keymap: []const u8) ![]u8 {
+pub fn keymapService(arena: Allocator, keymap: []const u8, with_fn_map: bool) ![]u8 {
     return std.fmt.allocPrint(arena,
         \\# Loads the console keymap chosen at install time (dkrescue-install).
         \\
         \\type = scripted
-        \\command = /usr/bin/loadkeys -q {s}
+        \\command = /usr/bin/loadkeys -q {s}{s}
         \\restart = false
         \\
         \\depends-on: rcboot
         \\
-    , .{keymap});
+    , .{ keymap, if (with_fn_map) " " ++ fn_map else "" });
+}
+
+/// CPU microcode (the cpu-microcode package, x86_64), early-loaded ahead of any other initrd.
+pub const microcode_img = "/boot/microcode.img";
+
+/// `/etc/issue`; `desktop`: a graphical login is installed (console 7).
+pub fn issueText(desktop: bool) []const u8 {
+    const head = product_name ++ " \\r (\\l)\n\nSwitch text consoles with Ctrl+Alt+F1 to F6.";
+    return if (desktop) head ++ " If a desktop is installed it is on console 7 (Ctrl+Alt+F7).\n\n" else head ++ "\n\n";
 }
 
 /// What the installed system is called in the boot menu.
@@ -159,7 +172,7 @@ pub const product_name = "FenrirOS";
 /// `separate_boot`: /boot is its own partition. Paths are relative to the filesystem the file is
 /// on, so there the kernel is at the top.
 /// `windows`: add an entry that starts Windows. dklilo finds it itself.
-pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u8, separate_boot: bool, windows: bool) ![]u8 {
+pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u8, separate_boot: bool, windows: bool, microcode: bool) ![]u8 {
     const linux = try std.fmt.allocPrint(arena,
         \\timeout = 50
         \\default = {[n]s}
@@ -167,14 +180,14 @@ pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u
         \\image = {[d]s}/{[k]s}
         \\    label = {[n]s}
         \\    root = PARTUUID={[r]s}
-        \\    append = "ro quiet"
+        \\{[u]s}    append = "ro quiet"
         \\
         \\image = {[d]s}/{[k]s}
         \\    label = {[n]s} (safe mode)
         \\    root = PARTUUID={[r]s}
-        \\    append = "ro nomodeset"
+        \\{[u]s}    append = "ro nomodeset"
         \\
-    , .{ .n = product_name, .k = kernel, .r = root_partuuid, .d = if (separate_boot) "" else "/boot" });
+    , .{ .u = if (microcode) "    initrd = " ++ microcode_img ++ "\n" else "", .n = product_name, .k = kernel, .r = root_partuuid, .d = if (separate_boot) "" else "/boot" });
     if (!windows) return linux;
     return std.mem.concat(arena, u8, &.{
         linux,
@@ -240,20 +253,30 @@ test "sfdisk script and partition paths" {
 test "keymap service" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const t = try keymapService(arena.allocator(), "de");
+    const t = try keymapService(arena.allocator(), "de", false);
     try std.testing.expect(std.mem.indexOf(u8, t, "command = /usr/bin/loadkeys -q de\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "depends-on: rcboot") != null);
+    const m = try keymapService(arena.allocator(), "de", true);
+    try std.testing.expect(std.mem.indexOf(u8, m, "command = /usr/bin/loadkeys -q de /usr/share/keymaps/fenriros/ctrl-altgr-fn.map\n") != null);
+}
+
+test "issue text" {
+    try std.testing.expectEqualStrings("FenrirOS \\r (\\l)\n\nSwitch text consoles with Ctrl+Alt+F1 to F6.\n\n", issueText(false));
+    try std.testing.expect(std.mem.indexOf(u8, issueText(true), "console 7 (Ctrl+Alt+F7).\n\n") != null);
 }
 
 test "dklilo.conf" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const s = try dkliloConf(arena_state.allocator(), "vmlinuz-6.12", "abc", false, false);
+    const s = try dkliloConf(arena_state.allocator(), "vmlinuz-6.12", "abc", false, false, false);
     try std.testing.expect(std.mem.indexOf(u8, s, "other") == null);
     try std.testing.expect(std.mem.indexOf(u8, s, "default = FenrirOS\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "label = FenrirOS (safe mode)") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "label = dkrescue") == null);
-    try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), "k", "abc", false, true), "\"ro nomodeset\"\n\nother = windows\n    label = Windows\n"));
+    const mc = try dkliloConf(arena_state.allocator(), "k", "abc", false, false, true);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mc, "    initrd = /boot/microcode.img\n"));
+    try std.testing.expect(std.mem.indexOf(u8, s, "initrd") == null);
+    try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), "k", "abc", false, true, false), "\"ro nomodeset\"\n\nother = windows\n    label = Windows\n"));
     try std.testing.expect(std.mem.indexOf(u8, s, "image = /boot/vmlinuz-6.12") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "root = PARTUUID=abc") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "nomodeset") != null);
