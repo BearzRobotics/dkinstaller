@@ -111,19 +111,21 @@ pub fn keptRoot(fstype: ?[]const u8) ?Fs {
 
 /// The command that makes the filesystem on `dev`. `force`: overwrite what is
 /// there (an existing partition that held a filesystem). `grub_boot`: GRUB has
-/// to read `/boot` from it.
-pub fn mkfsArgv(arena: Allocator, fs: Fs, label: []const u8, uuid: []const u8, dev: []const u8, force: bool, grub_boot: bool) Allocator.Error![]const []const u8 {
+/// to read `/boot` from it. `label` null: no label (nothing refers to one).
+pub fn mkfsArgv(arena: Allocator, fs: Fs, label: ?[]const u8, uuid: []const u8, dev: []const u8, force: bool, grub_boot: bool) Allocator.Error![]const []const u8 {
     var a: std.ArrayList([]const u8) = .empty;
     switch (fs) {
         .ext4, .ext3, .ext2 => {
             try a.append(arena, try std.fmt.allocPrint(arena, "mkfs.{s}", .{info(fs).name}));
             if (force) try a.append(arena, "-F");
-            try a.appendSlice(arena, &.{ "-L", label, "-U", uuid, dev });
+            if (label) |l| try a.appendSlice(arena, &.{ "-L", l });
+            try a.appendSlice(arena, &.{ "-U", uuid, dev });
         },
         .btrfs => {
             try a.append(arena, "mkfs.btrfs");
             if (force) try a.append(arena, "-f");
-            try a.appendSlice(arena, &.{ "-L", label, "-U", uuid, dev });
+            if (label) |l| try a.appendSlice(arena, &.{ "-L", l });
+            try a.appendSlice(arena, &.{ "-U", uuid, dev });
         },
         .xfs => {
             try a.append(arena, "mkfs.xfs");
@@ -131,7 +133,8 @@ pub fn mkfsArgv(arena: Allocator, fs: Fs, label: []const u8, uuid: []const u8, d
             // GRUB 2.12 can't read XFS with these, which mkfs.xfs turns on by
             // default: grub-install fails with "unknown filesystem" after the erase.
             if (grub_boot) try a.appendSlice(arena, &.{ "-i", "nrext64=0,exchange=0", "-n", "parent=0" });
-            try a.appendSlice(arena, &.{ "-L", label, "-m", try std.fmt.allocPrint(arena, "uuid={s}", .{uuid}), dev });
+            if (label) |l| try a.appendSlice(arena, &.{ "-L", l });
+            try a.appendSlice(arena, &.{ "-m", try std.fmt.allocPrint(arena, "uuid={s}", .{uuid}), dev });
         },
         // Not selectable (availability): the pool is made by a later release.
         .zfs => try a.appendSlice(arena, &.{ "zpool", "create", dev }),
@@ -197,9 +200,9 @@ test "mkfs command lines" {
     var st = arenaTest();
     defer st.deinit();
     const a = st.allocator();
-    const e = try mkfsArgv(a, .ext4, "dkrescue", "u-u-i-d", "/dev/sda3", false, false);
+    const e = try mkfsArgv(a, .ext4, null, "u-u-i-d", "/dev/sda3", false, false);
     try std.testing.expectEqualSlices(u8, "mkfs.ext4", e[0]);
-    try std.testing.expectEqual(@as(usize, 6), e.len);
+    try std.testing.expectEqual(@as(usize, 4), e.len);
     const e2 = try mkfsArgv(a, .ext2, "x", "u", "/dev/sda3", true, false);
     try std.testing.expectEqualStrings("mkfs.ext2", e2[0]);
     try std.testing.expectEqualStrings("-F", e2[1]);

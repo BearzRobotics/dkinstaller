@@ -1421,10 +1421,10 @@ fn planAuto(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, grub_boot: bool, ids: f
     try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
     try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScript(arena, ids), false);
     try waitForDevices(b);
-    try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-n", "ESP", "-i", ids.esp_vol_id, esp_dev });
+    try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev });
     // Forced: `wipefs` cleared only the disk's own signatures, so a disk used before can have an
     // old filesystem where a new partition starts, which mkfs.btrfs and mkfs.xfs refuse.
-    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(root_fs).name}), try fs_mod.mkfsArgv(arena, root_fs, "dkrescue", ids.root_fs_uuid, root_dev, true, grub_boot));
+    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(root_fs).name}), try fs_mod.mkfsArgv(arena, root_fs, null, ids.root_fs_uuid, root_dev, true, grub_boot));
     return .{
         .root_dev = root_dev,
         .root_partuuid = ids.root_partuuid,
@@ -1513,7 +1513,7 @@ fn planFreeSpace(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) 
         false,
     );
     try waitForDevices(b);
-    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, "dkrescue", ids.root_fs_uuid, root_dev, true, a.bootloader == .grub));
+    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, null, ids.root_fs_uuid, root_dev, true, a.bootloader == .grub));
     return .{
         .root_dev = root_dev,
         .root_partuuid = ids.root_partuuid,
@@ -1618,9 +1618,9 @@ fn planExisting(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) B
 
     try b.steps.appendSlice(arena, type_fixes.items);
     if (type_fixes.items.len > 0) try waitForDevices(b);
-    if (a.format_root) try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, "dkrescue", ids.root_fs_uuid, root.path, true, a.bootloader == .grub));
+    if (a.format_root) try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, null, ids.root_fs_uuid, root.path, true, a.bootloader == .grub));
     if (esp_fresh) {
-        try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-n", "ESP", "-i", ids.esp_vol_id, esp_dev.? });
+        try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev.? });
     }
     for (extra) |x| if (x.format) |argv| try b.cmd(try b.fmt("Format {s} for {s} ({s})", .{ x.mount.dev, x.mount.at, x.fstab.fstype }), argv);
 
@@ -1683,8 +1683,8 @@ test "auto layout on a blank UEFI NVMe machine" {
     const out = try dryRun(arena, r.plan);
     try std.testing.expect(contains(out, "wipefs -a /dev/nvme0n1\n"));
     try std.testing.expect(contains(out, "sfdisk --wipe-partitions always /dev/nvme0n1 <<'EOF'"));
-    try std.testing.expect(contains(out, "mkfs.vfat -F 32 -n ESP -i ABCD1234 /dev/nvme0n1p2"));
-    try std.testing.expect(contains(out, "mkfs.ext4 -F -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p3"));
+    try std.testing.expect(contains(out, "mkfs.vfat -F 32 -i ABCD1234 /dev/nvme0n1p2"));
+    try std.testing.expect(contains(out, "mkfs.ext4 -F -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p3"));
     try std.testing.expect(contains(out, "dklilo install-uefi --yes /run/dkrescue-install/target/boot/efi\n"));
     try std.testing.expect(contains(out, "dklilo install-uefi --yes --removable /run/dkrescue-install/target/boot/efi\n"));
     try std.testing.expect(!contains(out, "install-bios"));
@@ -1714,7 +1714,7 @@ test "btrfs root: formatted with mkfs.btrfs, fstab says btrfs, when its tools an
     a.root_fs = .btrfs;
     const r = try build(arena, p, a, test_ids);
     const out = try dryRun(arena, r.plan);
-    try std.testing.expect(contains(out, "mkfs.btrfs -f -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p3"));
+    try std.testing.expect(contains(out, "mkfs.btrfs -f -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p3"));
     try std.testing.expect(!contains(out, "mkfs.ext4"));
     try std.testing.expect(contains(out, "btrfs  defaults,noatime    0 0"));
     var have = false;
@@ -1738,7 +1738,7 @@ test "btrfs on existing partitions is forced (-f), as ext4 is (-F)" {
     a.set_esp_type = true;
     const r = try build(arena, p, a, test_ids);
     switch (r) {
-        .plan => |pl| try std.testing.expect(contains(try dryRun(arena, pl), "mkfs.btrfs -f -L dkrescue")),
+        .plan => |pl| try std.testing.expect(contains(try dryRun(arena, pl), "mkfs.btrfs -f")),
         .refused => |why| {
             std.debug.print("refused: {s}\n", .{why});
             return error.TestUnexpectedResult;
@@ -1788,7 +1788,7 @@ test "ext2 needs mkfs.ext2 on the live disc; ext4 (the default) needs nothing ex
     var p = base;
     p.tools = &.{"mkfs.ext2"};
     const ok = try build(arena, p, a, test_ids);
-    try std.testing.expect(contains(try dryRun(arena, ok.plan), "mkfs.ext2 -F -L dkrescue -U "));
+    try std.testing.expect(contains(try dryRun(arena, ok.plan), "mkfs.ext2 -F -U "));
 }
 
 test "Windows is not destroyed unless erase_windows says so" {
@@ -2010,7 +2010,7 @@ test "a boot loader that cannot be used is refused with the reason; XFS needs GR
     try std.testing.expect(std.mem.indexOf(u8, under_dklilo.refused, "dklilo cannot read xfs: choose GRUB or systemd-boot") != null);
     a.bootloader = .grub;
     const under_grub = try build(arena, p, a, test_ids);
-    try std.testing.expect(contains(try dryRun(arena, under_grub.plan), "mkfs.xfs -f -i nrext64=0,exchange=0 -n parent=0 -L dkrescue -m uuid="));
+    try std.testing.expect(contains(try dryRun(arena, under_grub.plan), "mkfs.xfs -f -i nrext64=0,exchange=0 -n parent=0 -m uuid="));
 }
 
 test "a keymap becomes a dinit service linked into boot.d; none, no service" {
@@ -2038,7 +2038,7 @@ test "auto layout on BIOS installs the BIOS half" {
     const out = try dryRun(arena, r.plan);
     try std.testing.expect(contains(out, "dklilo install-bios --yes /dev/sda\n"));
     try std.testing.expect(!contains(out, "install-uefi"));
-    try std.testing.expect(contains(out, "mkfs.ext4 -F -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/sda3"));
+    try std.testing.expect(contains(out, "mkfs.ext4 -F -U 11111111-2222-3333-4444-555555555555 /dev/sda3"));
 }
 
 test "refuses the live disk, a mounted disk and a disk too small" {
@@ -2073,7 +2073,7 @@ test "existing partitions: wrong ESP type needs consent, then adds a part-type s
     const out = try dryRun(arena, r.plan);
     try std.testing.expect(contains(out, "sfdisk --part-type /dev/sda 1 c12a7328-f81f-11d2-ba4b-00a0c93ec93b"));
     // The unformatted ESP keeps its own UUID and gets no mkfs; root is forced.
-    try std.testing.expect(contains(out, "mkfs.ext4 -F -L dkrescue"));
+    try std.testing.expect(contains(out, "mkfs.ext4 -F -U "));
     try std.testing.expect(!contains(out, "mkfs.vfat"));
     try std.testing.expect(!contains(out, "wipefs"));
     try std.testing.expect(contains(out, "UUID=7E11-0A0A  /boot/efi"));
@@ -2922,7 +2922,7 @@ test "free space beside Windows: one partition added, the ESP shared, nothing el
         // Number 4 is the lowest one free; the space between Windows and its recovery partition.
         try std.testing.expect(contains(out, "sfdisk --append --wipe never --wipe-partitions always /dev/nvme0n1 <<'EOF'"));
         try std.testing.expect(contains(out, "/dev/nvme0n1p4 : start=251897856, size=246786048, type="));
-        try std.testing.expect(contains(out, "mkfs.ext4 -F -L dkrescue -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p4"));
+        try std.testing.expect(contains(out, "mkfs.ext4 -F -U 11111111-2222-3333-4444-555555555555 /dev/nvme0n1p4"));
         try std.testing.expect(std.mem.indexOf(u8, out, "sfdisk --dump /dev/nvme0n1").? < std.mem.indexOf(u8, out, "sfdisk --append").?);
         try std.testing.expect(!contains(out, "wipefs"));
         try std.testing.expect(!contains(out, "mkfs.vfat"));

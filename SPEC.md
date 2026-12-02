@@ -178,8 +178,8 @@ Always GPT:
 | # | Size | Type | Filesystem | Mounted at |
 |---|---|---|---|---|
 | 1 | 1 MiB | BIOS boot (`21686148-6449-6E6F-744E-656564454649`) | none | |
-| 2 | 512 MiB | EFI System | FAT32, label `ESP` | `/boot/efi` |
-| 3 | the rest | Linux filesystem | ext4, label `dkrescue` | `/` |
+| 2 | 512 MiB | EFI System | FAT32, no label | `/boot/efi` |
+| 3 | the rest | Linux filesystem | ext4, no label | `/` |
 
 Partition 1 is created on **both** firmware types: it's where dklilo's
 stage 2 lives on BIOS machines, and it costs 1 MiB. Partition 2 is likewise
@@ -272,8 +272,8 @@ and cannot be picked. A filesystem is available when all three checks pass:
 `mkfs.vfat` (the ESP, 5.3.1) and `mkfs.ext4` are required programs, on every
 live disc. No layout has a separate `/boot` partition.
 
-Formatting: `mkfs.ext{2,3,4} -L <label> -U <uuid>`, `mkfs.btrfs -f -L <label> -U
-<uuid>`, `mkfs.xfs -f -L <label> -m uuid=<uuid>`. When GRUB is the boot loader, XFS is made
+Formatting: `mkfs.ext{2,3,4} -U <uuid>`, `mkfs.btrfs -f -U
+<uuid>`, `mkfs.xfs -f -m uuid=<uuid>`. When GRUB is the boot loader, XFS is made
 with `-i nrext64=0,exchange=0 -n parent=0` (since 0.0.7): GRUB 2.12 cannot read
 XFS with those features, which `mkfs.xfs` 7.x turns on by default. The fstab line carries the type
 and `0 0` as the fsck pass for btrfs, XFS and ZFS (`1 1` for ext2/3/4). With ZFS
@@ -389,7 +389,7 @@ area below a progress list. The steps, in order:
 1. **Partition and format** (automatic layout): `wipefs -a`, `sfdisk`,
    `udevadm settle` (when udevadm exists: udev removes and re-adds the
    partition nodes after `sfdisk`, and `mkfs` right after could find
-   `/dev/vda2` missing, as seen in QEMU), `mkfs.vfat -F 32 -n ESP`,
+   `/dev/vda2` missing, as seen in QEMU), `mkfs.vfat -F 32`,
    `mkfs.ext4 -L dkrescue`.
 2. **Mount** root at `/run/dkrescue-install/target`, and the ESP at
    `target/boot/efi`.

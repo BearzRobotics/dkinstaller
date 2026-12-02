@@ -150,6 +150,9 @@ pub fn keymapService(arena: Allocator, keymap: []const u8) ![]u8 {
     , .{keymap});
 }
 
+/// What the installed system is called in the boot menu.
+pub const product_name = "FenrirOS";
+
 /// `/boot/dklilo.conf`, in dklilo's syntax (docs/dklilo.conf.5.md): `image`
 /// starts an entry, `label`, `root` and `append` belong to it. `kernel` is
 /// the file name found under `/boot`.
@@ -159,19 +162,19 @@ pub fn keymapService(arena: Allocator, keymap: []const u8) ![]u8 {
 pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u8, separate_boot: bool, windows: bool) ![]u8 {
     const linux = try std.fmt.allocPrint(arena,
         \\timeout = 50
-        \\default = dkrescue
+        \\default = {[n]s}
         \\
         \\image = {[d]s}/{[k]s}
-        \\    label = dkrescue
+        \\    label = {[n]s}
         \\    root = PARTUUID={[r]s}
         \\    append = "ro quiet"
         \\
         \\image = {[d]s}/{[k]s}
-        \\    label = dkrescue-safe
+        \\    label = {[n]s} (safe mode)
         \\    root = PARTUUID={[r]s}
         \\    append = "ro nomodeset"
         \\
-    , .{ .k = kernel, .r = root_partuuid, .d = if (separate_boot) "" else "/boot" });
+    , .{ .n = product_name, .k = kernel, .r = root_partuuid, .d = if (separate_boot) "" else "/boot" });
     if (!windows) return linux;
     return std.mem.concat(arena, u8, &.{
         linux,
@@ -247,6 +250,9 @@ test "dklilo.conf" {
     defer arena_state.deinit();
     const s = try dkliloConf(arena_state.allocator(), "vmlinuz-6.12", "abc", false, false);
     try std.testing.expect(std.mem.indexOf(u8, s, "other") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "default = FenrirOS\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "label = FenrirOS (safe mode)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "label = dkrescue") == null);
     try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), "k", "abc", false, true), "\"ro nomodeset\"\n\nother = windows\n    label = Windows\n"));
     try std.testing.expect(std.mem.indexOf(u8, s, "image = /boot/vmlinuz-6.12") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "root = PARTUUID=abc") != null);
