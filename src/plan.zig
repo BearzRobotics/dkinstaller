@@ -32,7 +32,11 @@ pub const target = "/run/dkrescue-install/target";
 /// The install log while installing (SPEC.md 6.4).
 pub const log_path = "/run/dkrescue-install/install.log";
 /// Where the log is copied to on the target before it is unmounted.
-pub const target_log = target ++ "/var/log/dkrescue-install.log";
+pub const target_log = target ++ "/var/log/fenriros-install.log";
+/// The summary screen as text, kept next to the log.
+pub const target_summary = target ++ "/var/log/fenriros-install-summary.txt";
+/// The description of the step that copies the log; the summary file is written just before it.
+pub const copy_log_desc = "Copy the install log to the new system";
 /// Where the system image lives on the live medium.
 pub const rootfs_sfs = "/run/live/medium/live/rootfs.sfs";
 
@@ -773,7 +777,9 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try planSelinux(b, a, layout.esp_dev != null, esp_at, b.mounts);
     // After everything that can warn, so the copy holds it. (The copy itself is not labelled
     // by the `setfiles` run above.)
-    try b.cmd("Copy the install log to the new system", &.{ "cp", log_path, target_log });
+    try b.cmd("Create /var/log on the new system", &.{ "mkdir", "-p", target ++ "/var/log" });
+    try b.cmd(copy_log_desc, &.{ "cp", log_path, target_log });
+    try b.cmd("Check the install log was kept on the new system", &.{ "test", "-s", target_log });
     try b.cmd("Flush to disk", &.{"sync"});
     if (layout.esp_dev != null) try b.cmd("Unmount the EFI System Partition", &.{ "umount", esp_mnt });
     var i = layout.extra.len;

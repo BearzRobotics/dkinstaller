@@ -454,7 +454,7 @@ area below a progress list. The steps, in order:
      added, it needs `efibootmgr` on the live disc, or the plan is refused.
    - `dklilo check <target>/boot/dklilo.conf` must pass.
 9. **Finish:** SELinux mode and labelling (5.8), then the log is copied to the
-   target's `/var/log/dkrescue-install.log` (6.4, mode 0600), `sync`, unmount the ESP and root, and show "Installation
+   target's `/var/log/fenriros-install.log` (6.4, mode 0600), `sync`, unmount the ESP and root, and show "Installation
    complete" with the choice to reboot or return to the live system.
 
 ### 5.7 When a step fails
@@ -684,7 +684,7 @@ missing one makes that filesystem unavailable instead of stopping the installer.
 
 Everything (each step, its command line, its output and exit code) goes to
 `/run/dkrescue-install/install.log` while installing, and is copied to the
-target's `/var/log/dkrescue-install.log` at the end. Both are mode 0600.
+target's `/var/log/fenriros-install.log` at the end. Both are mode 0600.
 Passwords never appear
 in the log or on screen: they're passed to `chpasswd` on its standard input.
 

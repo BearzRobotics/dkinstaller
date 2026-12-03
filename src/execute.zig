@@ -213,7 +213,7 @@ pub const Runner = struct {
         if (!root_mounted) return;
         const text = Io.Dir.cwd().readFileAlloc(self.io, log_path, self.gpa, .limited(64 << 20)) catch return;
         defer self.gpa.free(text);
-        const dest = plan_mod.target ++ "/var/log/dkrescue-install-failed.log";
+        const dest = plan_mod.target ++ "/var/log/fenriros-install-failed.log";
         Io.Dir.cwd().createDirPath(self.io, plan_mod.target ++ "/var/log") catch return;
         Io.Dir.cwd().writeFile(self.io, .{ .sub_path = dest, .data = text, .flags = .{ .permissions = .fromMode(0o600) } }) catch return;
         self.logPrint("\n== log copy kept at {s}\n", .{dest});
@@ -299,7 +299,7 @@ pub const Runner = struct {
     /// `info` comes from `describeRun`.
     pub fn header(self: *Runner, info: []const u8) void {
         var buf: [32]u8 = undefined;
-        self.logPrint("dkrescue-install log, {s}\n{s}\n", .{ self.stamp(&buf), info });
+        self.logPrint("FenrirOS install log, {s}\n{s}\n", .{ self.stamp(&buf), info });
         self.sync();
     }
 
@@ -808,7 +808,7 @@ test "the log holds file contents, the stdin script, and what was not run" {
     try testing.expectEqual(@as(usize, 3), o.failed.index);
     const logged = try tmp.dir.readFileAlloc(testing.io, "install.log", testing.allocator, .limited(100000));
     defer testing.allocator.free(logged);
-    try testing.expect(std.mem.startsWith(u8, logged, "dkrescue-install log, 20"));
+    try testing.expect(std.mem.startsWith(u8, logged, "FenrirOS install log, 20"));
     try testing.expect(std.mem.indexOf(u8, logged, "disk: /dev/test") != null);
     try testing.expect(std.mem.indexOf(u8, logged, "    | UUID=1 / ext4 defaults 1 1") != null);
     try testing.expect(std.mem.indexOf(u8, logged, "    | label: gpt") != null);

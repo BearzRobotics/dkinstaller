@@ -38,7 +38,7 @@ In this order, the first that exists wins:
 ## What it does
 
 No screens. Progress goes to the console, the log is
-`/run/dkrescue-install/install.log` (copied to `/var/log/dkrescue-install.log`
+`/run/dkrescue-install/install.log` (copied to `/var/log/fenriros-install.log`
 on the new system). Exit code 0 when the install worked, 1 when a step failed.
 Steps marked soft (SELinux, packages, network files, `[post]`) only warn.
 

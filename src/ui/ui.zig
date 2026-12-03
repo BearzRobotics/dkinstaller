@@ -1989,7 +1989,7 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
     a.erase_windows = (try windows.atRisk(ui.arena, p, a)).len > 0;
     a.replace_windows_boot_code = (try windows.bootCodeAtRisk(ui.arena, p, a)).len > 0;
     const result = try plan_mod.build(ui.arena, p, a, env.ids);
-    const plan = switch (result) {
+    var plan = switch (result) {
         .plan => |pl| pl,
         .refused => |why| {
             _ = try message(ui, "This can't be installed", &.{why}, danger, "Enter or Esc: back");
@@ -2018,7 +2018,7 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
             try lines.append(ui.arena, .{ .text = ui.fmt("Root {s} will be FORMATTED ({s}); everything on it is lost.", .{ d.root.?.path, fs_mod.info(d.root_fs).name }), .attr = danger });
         } else {
             for ([_][]const u8{
-                ui.fmt("Root {s} is NOT formatted. The system is copied over what is there:", .{d.root.?.path}),
+                ui.fmt("Root {s} is NOT BEING FORMATTED. Its filesystem and files stay, and the system is copied over them:", .{d.root.?.path}),
                 "  files with the same names are replaced, including settings in /etc.",
                 "  Leftover programs and libraries can break the new system.",
                 "  Old home folders may not belong to the new user's number.",
@@ -2030,7 +2030,7 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
             try lines.append(ui.arena, if (d.format_esp)
                 .{ .text = ui.fmt("ESP {s} will be FORMATTED (FAT32).", .{e.path}), .attr = danger }
             else
-                .{ .text = ui.fmt("ESP {s} is kept as it is.", .{e.path}) });
+                .{ .text = ui.fmt("ESP {s} is NOT BEING FORMATTED; it is kept as it is.", .{e.path}) });
         }
         if (d.set_esp_type) try lines.append(ui.arena, .{ .text = "The ESP's partition type will be changed.", .attr = warn });
         if (d.set_bios_boot_type) try lines.append(ui.arena, .{ .text = ui.fmt("{s} will become the BIOS boot partition; its contents are OVERWRITTEN.", .{d.bios_boot.?.path}), .attr = danger });
@@ -2038,7 +2038,7 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
         for (a.mounts) |m| try lines.append(ui.arena, if (m.format)
             .{ .text = ui.fmt("{s} will be FORMATTED ({s}) and mounted at {s}.", .{ m.device, fs_mod.info(m.fs).name, m.at }), .attr = danger }
         else
-            .{ .text = ui.fmt("{s} is kept and mounted at {s}.", .{ m.device, m.at }) });
+            .{ .text = ui.fmt("{s} is NOT BEING FORMATTED; it is kept as it is and mounted at {s}.", .{ m.device, m.at }) });
     }
     try lines.append(ui.arena, .{ .text = ui.fmt("Boot loader: {s}   Root filesystem: {s}", .{ bl_mod.info(d.bootloader).name, fs_mod.info(d.root_fs).name }) });
     try lines.append(ui.arena, .{ .text = ui.fmt("Hostname: {s}   User: {s}   Timezone: {s}   Keymap: {s}", .{ d.hostname, d.user, d.timezone, d.keymap }) });
@@ -2079,6 +2079,22 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
         .{ .text = "Firmware: BIOS (your choice; the live system booted with UEFI)", .attr = warn }
     else
         .{ .text = ui.fmt("Firmware: {s}", .{if (p.firmware == .uefi) "UEFI" else "BIOS"}) });
+    // The summary as shown, saved on the new system before the log is copied there.
+    {
+        var sw: Io.Writer.Allocating = .init(ui.arena);
+        for (lines.items) |l| try sw.writer.print("{s}\n", .{l.text});
+        const steps = try ui.arena.alloc(plan_mod.Step, plan.steps.len + 1);
+        var n: usize = 0;
+        for (plan.steps) |st| {
+            if (std.mem.eql(u8, st.desc, plan_mod.copy_log_desc)) {
+                steps[n] = .{ .desc = "Save the summary on the new system", .action = .{ .write_file = .{ .path = plan_mod.target_summary, .contents = sw.written(), .mode = 0o600 } }, .soft = true };
+                n += 1;
+            }
+            steps[n] = st;
+            n += 1;
+        }
+        plan.steps = steps[0..n];
+    }
     try lines.append(ui.arena, .{ .text = "" });
     try lines.append(ui.arena, .{ .text = "Commands that will run:", .attr = bold });
 
@@ -2317,10 +2333,10 @@ pub fn install(ui: *Ui, io: Io, plan: plan_mod.Plan, info: []const u8, stack: pr
         .ok => {
             while (true) {
                 const r = ui.frame("Installation complete", "R: reboot   L: live system   S: shell in the installed system");
-                _ = ui.screen.text(r.x, r.y, "DKRescue is installed.", good, @intCast(r.w));
-                _ = ui.screen.text(r.x, r.y + 2, ui.fmt("The log is at {s} on the new system.", .{plan_mod.target_log["/run/dkrescue-install/target".len..]}), normal, @intCast(r.w));
+                _ = ui.screen.text(r.x, r.y, "FenrirOS is installed.", good, @intCast(r.w));
+                _ = ui.screen.text(r.x, r.y + 2, "The install log and this summary were saved on the NEW system, in /var/log (fenriros-install.log, fenriros-install-summary.txt). Nothing needs copying off the live system first; read them after the reboot.", normal, @intCast(r.w));
                 _ = ui.screen.text(r.x, r.y + 3, "Remove the installation medium before the computer restarts.", normal, @intCast(r.w));
-                var wy = r.y + 5;
+                var wy = r.y + 6;
                 if (runner.notes.items.len > 0) {
                     _ = ui.screen.text(r.x, wy, "Key fingerprints:", bold, @intCast(r.w));
                     wy += 1;
