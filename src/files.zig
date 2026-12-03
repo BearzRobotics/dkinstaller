@@ -88,25 +88,26 @@ pub fn fstabWith(arena: Allocator, root_fs: fs_mod.Fs, root_uuid: []const u8, ro
     return out.items;
 }
 
-/// `/etc/default/grub.d/50-dkrescue-install.cfg`: the kernel has no initramfs, so it can only
-/// find the root by `root=/dev/...` or `root=PARTUUID=`; GRUB's default `root=UUID=` would not boot.
+/// `/etc/default/grub.d/50-dkrescue-install.cfg`: the root is given as `root=PARTUUID=` (which boots with
+/// or without an initramfs; `update-grub` adds `initrd.img-*` itself) and `rootwait` for slow disks.
 pub const grub_dropin =
-    \\# Written by dkrescue-install. The installed kernel has no initramfs, which is what turns a
-    \\# root=UUID=... into a device, so the kernel is given root=PARTUUID=... instead.
+    \\# Written by dkrescue-install. The kernel is given root=PARTUUID=..., which it resolves with or
+    \\# without an initramfs, and waits (rootwait) for a slow or USB disk to appear.
     \\GRUB_DISABLE_LINUX_UUID=true
     \\GRUB_DISABLE_LINUX_PARTUUID=false
+    \\GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX rootwait"
     \\# Let update-grub run os-prober, which adds other installed systems to the menu.
     \\GRUB_DISABLE_OS_PROBER=false
     \\
 ;
 
 /// `/etc/default/systemd-boot`: `gen-systemd-boot` writes root=UUID=...; a later root= on the
-/// command line wins, so the PARTUUID given here (which the kernel can resolve without an initramfs) is used.
+/// command line wins, so the PARTUUID given here (which works with or without an initramfs) is used.
 pub fn systemdBootDefaults(arena: Allocator, root_partuuid: []const u8) ![]u8 {
     return std.fmt.allocPrint(arena,
-        \\# Written by dkrescue-install. No initramfs: the kernel resolves root=PARTUUID, not root=UUID;
+        \\# Written by dkrescue-install. root=PARTUUID works with or without an initramfs;
         \\# the last root= on the command line is the one used.
-        \\SD_BOOT_CMDLINE="root=PARTUUID={s} quiet"
+        \\SD_BOOT_CMDLINE="root=PARTUUID={s} rootwait quiet"
         \\
     , .{root_partuuid});
 }
@@ -172,7 +173,9 @@ pub const product_name = "FenrirOS";
 /// `separate_boot`: /boot is its own partition. Paths are relative to the filesystem the file is
 /// on, so there the kernel is at the top.
 /// `windows`: add an entry that starts Windows. dklilo finds it itself.
-pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u8, separate_boot: bool, windows: bool, microcode: bool) ![]u8 {
+/// `initrd`: file name of the kernel's initramfs under `/boot` (`initrd.img-X`), when it has one.
+pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u8, separate_boot: bool, windows: bool, microcode: bool, initrd: ?[]const u8) ![]u8 {
+    const ird = if (initrd) |i| try std.fmt.allocPrint(arena, "    initrd = {s}/{s}\n", .{ if (separate_boot) "" else "/boot", i }) else "";
     const linux = try std.fmt.allocPrint(arena,
         \\timeout = 50
         \\default = {[n]s}
@@ -180,14 +183,14 @@ pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u
         \\image = {[d]s}/{[k]s}
         \\    label = {[n]s}
         \\    root = PARTUUID={[r]s}
-        \\{[u]s}    append = "ro quiet"
+        \\{[u]s}{[i]s}    append = "ro rootwait quiet"
         \\
         \\image = {[d]s}/{[k]s}
         \\    label = {[n]s} (safe mode)
         \\    root = PARTUUID={[r]s}
-        \\{[u]s}    append = "ro nomodeset"
+        \\{[u]s}{[i]s}    append = "ro rootwait nomodeset"
         \\
-    , .{ .u = if (microcode) "    initrd = " ++ microcode_img ++ "\n" else "", .n = product_name, .k = kernel, .r = root_partuuid, .d = if (separate_boot) "" else "/boot" });
+    , .{ .u = if (microcode) "    initrd = " ++ microcode_img ++ "\n" else "", .i = ird, .n = product_name, .k = kernel, .r = root_partuuid, .d = if (separate_boot) "" else "/boot" });
     if (!windows) return linux;
     return std.mem.concat(arena, u8, &.{
         linux,
@@ -268,15 +271,18 @@ test "issue text" {
 test "dklilo.conf" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const s = try dkliloConf(arena_state.allocator(), "vmlinuz-6.12", "abc", false, false, false);
+    const s = try dkliloConf(arena_state.allocator(), "vmlinuz-6.12", "abc", false, false, false, null);
     try std.testing.expect(std.mem.indexOf(u8, s, "other") == null);
     try std.testing.expect(std.mem.indexOf(u8, s, "default = FenrirOS\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "label = FenrirOS (safe mode)") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "label = dkrescue") == null);
-    const mc = try dkliloConf(arena_state.allocator(), "k", "abc", false, false, true);
+    const mc = try dkliloConf(arena_state.allocator(), "k", "abc", false, false, true, "initrd.img-k");
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mc, "    initrd = /boot/microcode.img\n"));
     try std.testing.expect(std.mem.indexOf(u8, s, "initrd") == null);
-    try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), "k", "abc", false, true, false), "\"ro nomodeset\"\n\nother = windows\n    label = Windows\n"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mc, "    initrd = /boot/initrd.img-k\n"));
+    try std.testing.expect(std.mem.indexOf(u8, mc, "microcode.img\n    initrd = /boot/initrd.img-k") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, s, "ro rootwait "));
+    try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), "k", "abc", false, true, false, null), "\"ro nomodeset\"\n\nother = windows\n    label = Windows\n"));
     try std.testing.expect(std.mem.indexOf(u8, s, "image = /boot/vmlinuz-6.12") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "root = PARTUUID=abc") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "nomodeset") != null);

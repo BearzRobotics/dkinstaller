@@ -698,7 +698,9 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     // leaves the first default file empty, copies no more, and still reports success.
     try b.cmd("Make the new system's /proc directory", &.{ "mkdir", "-p", target ++ "/proc" });
     try b.cmd("Mount /proc for useradd", &.{ "mount", "-t", "proc", "proc", target ++ "/proc" });
-    try b.cmd("Create the user", &.{ "useradd", "-R", target, "-m", "-G", "wheel,video,render", "-s", "/bin/bash", a.user });
+    // useradd fails on a group that is not there (a custom image); -f makes groupadd succeed when it is.
+    for (user_groups) |g| try b.cmd(try b.fmt("Make sure the group {s} exists", .{g}), &.{ "groupadd", "-R", target, "-r", "-f", g });
+    try b.cmd("Create the user", &.{ "useradd", "-R", target, "-m", "-G", user_groups_csv, "-s", "/bin/bash", a.user });
     try b.cmd("Unmount /proc again", &.{ "umount", target ++ "/proc" });
     // A home directory that was already there (a kept root or /home) is left as it is by useradd.
     var kept_home = a.partitioning == .existing and !a.format_root;
@@ -765,6 +767,9 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         });
     }
     if (a.post.len > 0) try unbindMounts(b);
+
+    // 7d. The initramfs, before the boot loader looks for it
+    try planInitramfs(b, kernel);
 
     // 8. Bootloader
     switch (loader) {
@@ -841,6 +846,27 @@ fn unbindMounts(b: *Builder) !void {
     try b.cmd("Unmount /dev from the new system", &.{ "umount", target ++ "/dev" });
 }
 
+/// `/boot/initrd.img-<kernel>` from the `dkinitramfs` package, when the live image has it. Soft: the
+/// system boots without one (root=PARTUUID), and the boot loaders only name the file when it exists.
+const user_groups = [_][]const u8{ "wheel", "video", "render", "audio", "input", "cdrom", "plugdev", "dialout", "lp", "kvm" };
+const user_groups_csv = blk: {
+    var s: []const u8 = user_groups[0];
+    for (user_groups[1..]) |g| s = s ++ "," ++ g;
+    break :blk s;
+};
+
+fn planInitramfs(b: *Builder, kernel: []const u8) !void {
+    const dk = target ++ "/usr/bin/dkinitramfs";
+    try bindMounts(b);
+    try b.steps.append(b.arena, .{
+        .desc = "Make the initramfs",
+        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "chroot", target, "dkinitramfs", "--name", kernel["vmlinuz-".len..] }) } },
+        .when = .{ .exists = &.{dk} },
+        .soft = true,
+    });
+    try unbindMounts(b);
+}
+
 fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, kernel: []const u8) BuildError!void {
     const arena = b.arena;
     _ = a;
@@ -851,8 +877,14 @@ fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, ker
     // The microcode image is in /boot only when the live image carries cpu-microcode (x86_64).
     const ucode = target ++ files.microcode_img;
     const win = windows.startable(p, disk, b.windows_lost);
-    try b.fileWhen("Write dklilo.conf (with CPU microcode)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, boot_part != null, win, true), 0o644, .{ .exists = &.{ucode} });
-    try b.fileWhen("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, boot_part != null, win, false), 0o644, .{ .none_of = &.{ucode} });
+    // The initramfs is there only when the live image has dkinitramfs and it worked (planInitramfs).
+    const ird_name = try b.fmt("initrd.img-{s}", .{kernel["vmlinuz-".len..]});
+    const ird = try b.fmt("{s}/boot/{s}", .{ target, ird_name });
+    const sep = boot_part != null;
+    try b.fileWhen("Write dklilo.conf (with CPU microcode and initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, ird_name), 0o644, .{ .exists = &.{ ucode, ird } });
+    try b.fileWhen("Write dklilo.conf (with CPU microcode)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, null), 0o644, .{ .exists = &.{ucode}, .none_of = &.{ird} });
+    try b.fileWhen("Write dklilo.conf (with initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, ird_name), 0o644, .{ .exists = &.{ird}, .none_of = &.{ucode} });
+    try b.fileWhen("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, null), 0o644, .{ .none_of = &.{ ucode, ird } });
     switch (p.firmware) {
         .uefi => {
             const esp = layout.esp_dev.?;
@@ -881,12 +913,12 @@ fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, ker
     try b.cmd("Check dklilo.conf", &.{ "dklilo", "check", target ++ "/boot/dklilo.conf" });
 }
 
-/// GRUB, installed from inside the new system. There is no initramfs, so the kernel is given
-/// root=PARTUUID (the kernel cannot resolve root=UUID itself).
+/// GRUB, installed from inside the new system. The kernel is given root=PARTUUID, which it
+/// resolves with or without an initramfs (update-grub adds initrd.img-* when there is one).
 fn planGrub(b: *Builder, p: Probe, layout: Layout, disk: Disk) BuildError!void {
     const arena = b.arena;
     try b.cmd("GRUB: make /etc/default/grub.d", &.{ "mkdir", "-p", target ++ "/etc/default/grub.d" });
-    try b.file("GRUB: boot by partition id (the kernel has no initramfs to resolve root=UUID)", target ++ "/etc/default/grub.d/50-dkrescue-install.cfg", files.grub_dropin, 0o644);
+    try b.file("GRUB: boot by partition id (PARTUUID works with or without an initramfs)", target ++ "/etc/default/grub.d/50-dkrescue-install.cfg", files.grub_dropin, 0o644);
     try bindMounts(b);
     // udev's device database, for the programs update-grub runs (os-prober among them). Only
     // this part of /run, read-only: the rest is the live system's, and the target is inside it.
@@ -945,7 +977,7 @@ const bootx64_saved = "/run/dkrescue-install/BOOTX64.EFI.kept";
 /// systemd-boot, installed from inside the new system with the ESP as /boot.
 fn planSystemdBoot(b: *Builder, p: Probe, layout: Layout, disk: Disk) BuildError!void {
     const arena = b.arena;
-    try b.file("systemd-boot: boot by partition id (the kernel has no initramfs to resolve root=UUID)", target ++ "/etc/default/systemd-boot", try files.systemdBootDefaults(arena, layout.root_partuuid), 0o644);
+    try b.file("systemd-boot: boot by partition id (PARTUUID works with or without an initramfs)", target ++ "/etc/default/systemd-boot", try files.systemdBootDefaults(arena, layout.root_partuuid), 0o644);
     // A kept ESP may already have another system's BOOTX64.EFI, and `bootctl install` writes there.
     const keep = !layout.esp_fresh and espBootx64(p, disk, layout.esp_dev.?);
     if (keep and !p.efivars_rw) return b.refuse("efivars is not writable and the ESP already has \\EFI\\BOOT\\BOOTX64.EFI (or could not be checked for it), which is never replaced: nothing to install", .{});
