@@ -158,12 +158,6 @@ pub fn keymapService(arena: Allocator, keymap: []const u8, with_fn_map: bool) ![
 /// CPU microcode (the cpu-microcode package, x86_64), early-loaded ahead of any other initrd.
 pub const microcode_img = "/boot/microcode.img";
 
-/// `/etc/issue`; `desktop`: a graphical login is installed (console 7).
-pub fn issueText(desktop: bool) []const u8 {
-    const head = product_name ++ " \\r (\\l)\n\nSwitch text consoles with Ctrl+Alt+F1 to F6.";
-    return if (desktop) head ++ " If a desktop is installed it is on console 7 (Ctrl+Alt+F7).\n\n" else head ++ "\n\n";
-}
-
 /// What the installed system is called in the boot menu.
 pub const product_name = "FenrirOS";
 
@@ -261,11 +255,6 @@ test "keymap service" {
     try std.testing.expect(std.mem.indexOf(u8, t, "depends-on: rcboot") != null);
     const m = try keymapService(arena.allocator(), "de", true);
     try std.testing.expect(std.mem.indexOf(u8, m, "command = /usr/bin/loadkeys -q de /usr/share/keymaps/fenriros/ctrl-altgr-fn.map\n") != null);
-}
-
-test "issue text" {
-    try std.testing.expectEqualStrings("FenrirOS \\r (\\l)\n\nSwitch text consoles with Ctrl+Alt+F1 to F6.\n\n", issueText(false));
-    try std.testing.expect(std.mem.indexOf(u8, issueText(true), "console 7 (Ctrl+Alt+F7).\n\n") != null);
 }
 
 test "dklilo.conf" {

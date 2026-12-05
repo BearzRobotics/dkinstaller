@@ -728,10 +728,6 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
 
     try planGreetd(b);
 
-    // After planGreetd, which may leave a plain issue text behind.
-    try b.fileWhen("Write /etc/issue (with the desktop's console)", target ++ "/etc/issue", files.issueText(true), 0o644, .{ .exists = &.{target ++ "/etc/greetd/config.toml"} });
-    try b.fileWhen("Write /etc/issue", target ++ "/etc/issue", files.issueText(false), 0o644, .{ .none_of = &.{target ++ "/etc/greetd/config.toml"} });
-
     // The log of the `filesystems` service is opened before it mounts anything: with a separate /var or /var/log it
     // would stay on the root, hidden under that mount. In /run (like rootrw's) it can be read when a mount fails.
     for (layout.extra) |x| if (std.mem.eql(u8, x.mount.at, "/var") or std.mem.eql(u8, x.mount.at, "/var/log")) {
@@ -797,11 +793,10 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
 }
 
 /// `sh -c` script for a desktop live image's greetd config `$1`: removes `[initial_session]` (a
-/// login without a password). An image that had one is a live desktop, whose issue text `$2`
-/// tells how to use the live system, so a plain one replaces it.
+/// login without a password). /etc/issue is not touched: the image build tool supplies the
+/// installed system's own.
 pub const greetd_cleanup =
     \\if grep -q '^[[:space:]]*\[initial_session\]' "$1"; then
-    \\  printf '%s\n\n' 'Welcome (\l)' > "$2" || exit 1
     \\  sed -i '/^[[:space:]]*\[initial_session\]/,/^[[:space:]]*\[/{/^[[:space:]]*\[initial_session\]/d;/^[[:space:]]*\[/!d;}' "$1" || exit 1
     \\fi
 ;
@@ -816,7 +811,7 @@ fn planGreetd(b: *Builder) !void {
     const pam = target ++ "/etc/pam.d/greetd";
     try b.steps.append(b.arena, .{
         .desc = "Turn off the live disc's automatic graphical login",
-        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "sh", "-c", greetd_cleanup, "sh", cfg, target ++ "/etc/issue" }) } },
+        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "sh", "-c", greetd_cleanup, "sh", cfg }) } },
         .when = .{ .exists = &.{cfg} },
     });
     try b.steps.append(b.arena, .{
@@ -2145,7 +2140,7 @@ test "a keymap becomes a dinit service linked into boot.d; none, no service" {
     try std.testing.expect(contains(with, "/usr/share/keymaps/fenriros/ctrl-altgr-fn.map"));
     try std.testing.expect(contains(with, "write /run/dkrescue-install/target/boot/dklilo.conf"));
     try std.testing.expect(contains(with, "initrd = /boot/microcode.img"));
-    try std.testing.expect(contains(with, "write /run/dkrescue-install/target/etc/issue"));
+    try std.testing.expect(!contains(with, "target/etc/issue"));
     try std.testing.expect(contains(with, "loadkeys -q de"));
     try std.testing.expect(contains(with, "ln -sf ../keymap /run/dkrescue-install/target/etc/dinit.d/boot.d/keymap"));
     a.keymap = null;
@@ -2950,7 +2945,7 @@ test "a user name that is taken is refused; the live user's name works because i
     try std.testing.expect(!contains(none, "userdel") and !contains(none, "--autologin"));
 }
 
-test "greetd cleanup: initial_session, nullok and the live issue text go; the rest stays" {
+test "greetd cleanup: initial_session and nullok go; /etc/issue and the rest stay" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -2974,15 +2969,15 @@ test "greetd cleanup: initial_session, nullok and the live issue text go; the re
     }.f;
     try tmp.dir.writeFile(io, .{ .sub_path = "config.toml", .data = "[terminal]\nvt = 1\n\n[initial_session]\ncommand = \"dkde\"\nuser = \"live\"\n\n[default_session]\ncommand = \"greet\"\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "issue", .data = "Log in as live with no password\n" });
-    try run(arena, &.{ "sh", "-c", greetd_cleanup, "sh", cfg, issue });
+    try run(arena, &.{ "sh", "-c", greetd_cleanup, "sh", cfg });
     try std.testing.expectEqualStrings("[terminal]\nvt = 1\n\n[default_session]\ncommand = \"greet\"\n", try read(arena, cfg));
-    try std.testing.expectEqualStrings("Welcome (\\l)\n\n", try read(arena, issue));
+    try std.testing.expectEqualStrings("Log in as live with no password\n", try read(arena, issue));
     // The section last in the file; and without one, nothing changes.
     try tmp.dir.writeFile(io, .{ .sub_path = "config.toml", .data = "[terminal]\nvt = 1\n[initial_session]\nuser = \"live\"\n" });
-    try run(arena, &.{ "sh", "-c", greetd_cleanup, "sh", cfg, issue });
+    try run(arena, &.{ "sh", "-c", greetd_cleanup, "sh", cfg });
     try std.testing.expectEqualStrings("[terminal]\nvt = 1\n", try read(arena, cfg));
     try tmp.dir.writeFile(io, .{ .sub_path = "issue", .data = "mine\n" });
-    try run(arena, &.{ "sh", "-c", greetd_cleanup, "sh", cfg, issue });
+    try run(arena, &.{ "sh", "-c", greetd_cleanup, "sh", cfg });
     try std.testing.expectEqualStrings("mine\n", try read(arena, issue));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "greetd", .data = "# nullok stays in a comment nullok\nauth required pam_unix.so nullok try_first_pass\nauth required pam_unix.so nullok_secure\npassword required pam_unix.so sha512 nullok\n" });
