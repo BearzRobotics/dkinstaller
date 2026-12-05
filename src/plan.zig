@@ -881,10 +881,15 @@ fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, ker
     const ird_name = try b.fmt("initrd.img-{s}", .{kernel["vmlinuz-".len..]});
     const ird = try b.fmt("{s}/boot/{s}", .{ target, ird_name });
     const sep = boot_part != null;
-    try b.fileWhen("Write dklilo.conf (with CPU microcode and initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, ird_name), 0o644, .{ .exists = &.{ ucode, ird } });
-    try b.fileWhen("Write dklilo.conf (with CPU microcode)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, null), 0o644, .{ .exists = &.{ucode}, .none_of = &.{ird} });
-    try b.fileWhen("Write dklilo.conf (with initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, ird_name), 0o644, .{ .exists = &.{ird}, .none_of = &.{ucode} });
-    try b.fileWhen("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, null), 0o644, .{ .none_of = &.{ ucode, ird } });
+    // These lists hold the run-time string `ird`, so `&.{ ... }` would point into this function's stack, which is gone when the
+    // plan runs (rc.4 panicked on it); they are made in the arena instead.
+    const only_ucode = try arena.dupe([]const u8, &.{ucode});
+    const only_ird = try arena.dupe([]const u8, &.{ird});
+    const both = try arena.dupe([]const u8, &.{ ucode, ird });
+    try b.fileWhen("Write dklilo.conf (with CPU microcode and initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, ird_name), 0o644, .{ .exists = both });
+    try b.fileWhen("Write dklilo.conf (with CPU microcode)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, null), 0o644, .{ .exists = only_ucode, .none_of = only_ird });
+    try b.fileWhen("Write dklilo.conf (with initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, ird_name), 0o644, .{ .exists = only_ird, .none_of = only_ucode });
+    try b.fileWhen("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, null), 0o644, .{ .none_of = both });
     switch (p.firmware) {
         .uefi => {
             const esp = layout.esp_dev.?;
@@ -2035,7 +2040,7 @@ test "systemd-boot: the ESP is /boot, the kernel files move onto it, bootctl and
     try std.testing.expect(contains(out, "chroot /run/dkrescue-install/target bootctl install --esp-path=/boot\n"));
     try std.testing.expect(!contains(out, "--no-variables"));
     try std.testing.expect(contains(out, "chroot /run/dkrescue-install/target gen-systemd-boot\n"));
-    try std.testing.expect(contains(out, "SD_BOOT_CMDLINE=\"root=PARTUUID=aaaaaaaa-0000-0000-0000-000000000003 quiet\""));
+    try std.testing.expect(contains(out, "SD_BOOT_CMDLINE=\"root=PARTUUID=aaaaaaaa-0000-0000-0000-000000000003 rootwait quiet\""));
     // the kernel files are moved before the ESP covers /boot, and the order of the whole thing holds
     const keep = std.mem.indexOf(u8, out, "boot-stash").?;
     const mnt = std.mem.indexOf(u8, out, "mount -o umask=0077 /dev/nvme0n1p2 /run/dkrescue-install/target/boot").?;
@@ -2097,6 +2102,9 @@ test "auto layout on BIOS installs the BIOS half" {
     const p = try loadFixture(arena, "bios-sata-windows.json");
     const r = try build(arena, p, testAnswers("sda", .auto), test_ids);
     const out = try dryRun(arena, r.plan);
+    // the conditions of the four dklilo.conf variants name the initramfs (a run-time string: rc.4 kept the list on a stack that was gone)
+    try std.testing.expect(contains(out, "all of these exist: " ++ target ++ "/boot/microcode.img " ++ target ++ "/boot/initrd.img-"));
+    try std.testing.expect(contains(out, "none of these exists: " ++ target ++ "/boot/microcode.img " ++ target ++ "/boot/initrd.img-"));
     try std.testing.expect(contains(out, "dklilo install-bios --yes /dev/sda\n"));
     try std.testing.expect(!contains(out, "install-uefi"));
     try std.testing.expect(contains(out, "mkfs.ext4 -F -U 11111111-2222-3333-4444-555555555555 /dev/sda3"));

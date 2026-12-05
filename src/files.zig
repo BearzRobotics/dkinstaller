@@ -282,7 +282,7 @@ test "dklilo.conf" {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mc, "    initrd = /boot/initrd.img-k\n"));
     try std.testing.expect(std.mem.indexOf(u8, mc, "microcode.img\n    initrd = /boot/initrd.img-k") != null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, s, "ro rootwait "));
-    try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), "k", "abc", false, true, false, null), "\"ro nomodeset\"\n\nother = windows\n    label = Windows\n"));
+    try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), "k", "abc", false, true, false, null), "\"ro rootwait nomodeset\"\n\nother = windows\n    label = Windows\n"));
     try std.testing.expect(std.mem.indexOf(u8, s, "image = /boot/vmlinuz-6.12") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "root = PARTUUID=abc") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "nomodeset") != null);
