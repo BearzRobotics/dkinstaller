@@ -113,8 +113,10 @@ timezone = "Europe/Berlin"
 keymap = "de"
 ntp = true
 firewall = true
-# permissive (default), enforcing or disabled; needs the SELinux policy in the image.
-selinux = "permissive"
+# permissive, enforcing or disabled; needs the SELinux policy in the image.
+# Left out: the image's /etc/selinux/config stays as it is. The screens default to enforcing.
+# Enforcing falls back to permissive if the new system cannot be labelled.
+selinux = "enforcing"
 
 [services]
 # Names of dinit services in the image (/etc/dinit.d, /usr/lib/dinit.d).

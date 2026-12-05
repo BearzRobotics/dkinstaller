@@ -1010,11 +1010,13 @@ pub const setfiles_paths = [_][]const u8{ "/usr/sbin/setfiles", "/sbin/setfiles"
 pub const selinux_config = target ++ "/etc/selinux/config";
 pub const selinux_file_contexts = target ++ "/etc/selinux/targeted/contexts/files/file_contexts";
 
-/// SELinux: label the new root when the policy is installed in it. Never
-/// fatal: the system boots permissive (SELINUX=permissive in the target's
-/// /etc/selinux/config), so a failure is a warning. The kernel command line
-/// is left alone: SELinux is the kernel's default security module and
-/// /etc/selinux/config decides the mode.
+/// SELinux: label the new root when the policy is installed in it. Fail-safe: a system
+/// that is to be enforcing but could not be labelled would boot with unlabelled files
+/// (no login, services denied), so when the mode is enforcing a failed or impossible
+/// labelling falls back to SELINUX=permissive and asks for a relabel at the first boot.
+/// The step itself stays soft, so the failure is reported on the final screen and in the
+/// log. The kernel command line is left alone: SELinux is the kernel's default security
+/// module and /etc/selinux/config decides the mode.
 fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, extra: []const Extra) !void {
     if (a.selinux) |mode| {
         try b.steps.append(b.arena, .{
@@ -1029,6 +1031,7 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
     const policy = [_][]const u8{ selinux_config, selinux_file_contexts };
     // Mount points of the target's own pseudo filesystems and the FAT ESP
     // (no xattrs there) are not labelled.
+    var enforcing = false;
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(b.arena, &.{ "setfiles", "-F", "-r", target });
     const skip = [_][]const u8{ "/proc", "/sys", "/dev", "/run", "/tmp" };
@@ -1038,12 +1041,22 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
     for (extra) |x| if (x.fat or (x.kept and !std.mem.eql(u8, x.at, "/home"))) try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, x.at }) });
     try argv.appendSlice(b.arena, &.{ selinux_file_contexts, target });
     try b.steps.append(b.arena, .{
-        .desc = "SELinux: label the new system (only when its policy is installed)",
+        enforcing = mode == .enforcing;
+        .desc = if (enforcing) "SELinux: label the new system (only when its policy is installed); on failure the system is set permissive" else "SELinux: label the new system (only when its policy is installed)",
         .action = .{ .command = .{ .argv = argv.items } },
         .when = .{ .exists = &policy, .any_of = &setfiles_paths },
         .soft = true,
     });
-    // Policy present but no setfiles anywhere: the first boot relabels.
+    // Enforcing: `sh -c` runs setfiles and, if it fails, drops to permissive.
+    if (enforcing) try argv.appendSlice(b.arena, &.{ "sh", "-c", selinux_fallback_script, "sh" });
+    // Policy present but no setfiles anywhere: the first boot relabels. Enforcing would
+    // meanwhile leave everything unlabelled, so it is set permissive until then.
+    if (enforcing) try b.steps.append(b.arena, .{
+        .desc = "SELinux: no setfiles here, set permissive (enforcing needs labels)",
+        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "sed", "-i", "s/^SELINUX=.*/SELINUX=permissive/", selinux_config }) } },
+        .when = .{ .exists = &policy, .none_of = &setfiles_paths },
+        .soft = true,
+    });
     try b.steps.append(b.arena, .{
         .desc = "SELinux: no setfiles here, ask for a relabel at the first boot",
         .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "touch", target ++ "/.autorelabel" }) } },
@@ -1065,6 +1078,10 @@ fn setSvc(b: *Builder, list: *std.ArrayList(SvcChange), name: []const u8, on: bo
 /// The sshd drop-in the installer writes (sshd_config is not rewritten; its
 /// `Include /etc/ssh/sshd_config.d/*.conf` reads this first, and sshd keeps
 /// the first value it sees).
+/// Run by the enforcing label step: the arguments are the setfiles command. A failure
+/// writes SELINUX=permissive and /.autorelabel, then still fails so it is reported.
+const selinux_fallback_script = "\"$@\" || { sed -i 's/^SELINUX=.*/SELINUX=permissive/' " ++ selinux_config ++ "; touch " ++ target ++ "/.autorelabel; exit 1; }";
+
 pub fn sshdDropIn(arena: Allocator, ssh: answers_mod.Ssh) ![]u8 {
     return std.fmt.allocPrint(arena,
         \\# Written by the installer.
@@ -2442,7 +2459,7 @@ test "SELinux: label step is conditional and never fatal; mode is written" {
     try std.testing.expect(contains(out, "setfiles -F -r /run/dkrescue-install/target -e /run/dkrescue-install/target/proc"));
     try std.testing.expect(contains(out, "-e /run/dkrescue-install/target/boot/efi /run/dkrescue-install/target/etc/selinux/targeted/contexts/files/file_contexts /run/dkrescue-install/target"));
     try std.testing.expect(contains(out, "runs only if all of these exist: /run/dkrescue-install/target/etc/selinux/config"));
-    try expectSoft(r.plan, "SELinux", 3);
+    try expectSoft(r.plan, "SELinux", 4);
     try std.testing.expect(contains(out, "touch /run/dkrescue-install/target/.autorelabel"));
     try std.testing.expect(contains(out, "s/^SELINUX=.*/SELINUX=enforcing/"));
     // The log copy comes after the labelling steps, so it holds their warnings.
@@ -2457,11 +2474,20 @@ test "SELinux: label step is conditional and never fatal; mode is written" {
 }
 
 test "services: enable and disable as the image does; core and unknown are refused" {
+    // Enforcing is fail-safe: a failed or impossible labelling drops to permissive.
+    try std.testing.expect(contains(out, "|| { sed -i "));
+    try std.testing.expect(contains(out, "SELINUX=permissive"));
+    try std.testing.expect(contains(out, "set permissive (enforcing needs labels)"));
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
     const arena = st.allocator();
     var a = svcAnswers();
     a.services_enable = &.{ "cupsd", "sshd" };
+    // Permissive: labelled the plain way, no fallback to write.
+    a.selinux = .permissive;
+    const pm = try dryRun(arena, (try buildSvc(arena, a)).plan);
+    try std.testing.expect(contains(pm, "setfiles -F -r"));
+    try std.testing.expect(!contains(pm, "|| { sed -i "));
     a.services_disable = &.{ "firewalld", "networkmanager" };
     const out = try dryRun(arena, (try buildSvc(arena, a)).plan);
     try std.testing.expect(contains(out, "ln -sfn /usr/lib/dinit.d/cupsd /run/dkrescue-install/target/etc/dinit.d/boot.d/cupsd"));

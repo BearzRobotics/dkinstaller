@@ -491,7 +491,8 @@ const Draft = struct {
     /// Per probe service: switched on at boot (starts as the image has it).
     svc_on: []bool = &.{},
     ssh: ?answers_mod.Ssh = null,
-    selinux: ?answers_mod.SelinuxMode = null,
+    /// The installer's default is enforcing, as AlmaLinux has it; null leaves the image's config alone.
+    selinux: ?answers_mod.SelinuxMode = .enforcing,
     domain: ?[]const u8 = null,
     network: ?answers_mod.Network = null,
 
@@ -2003,13 +2004,13 @@ fn screenSsh(ui: *Ui, p: *Probe, d: *Draft) !bool {
     }
 }
 
-/// SELinux mode, starting at "as the image has it". NTP and the firewall are
+/// SELinux mode, starting at enforcing. NTP and the firewall are
 /// chosen in the services list.
 fn screenOther(ui: *Ui, d: *Draft) !bool {
     const items = [_]Item{
-        .{ .label = "As the image has it", .detail = "permissive: denials are logged, not enforced" },
+        .{ .label = "As the image has it", .detail = "leave /etc/selinux/config as the image ships it" },
         .{ .label = "permissive", .detail = "log denials only" },
-        .{ .label = "enforcing", .detail = "enforce the policy" },
+        .{ .label = "enforcing", .detail = "enforce the policy (the default)" },
         .{ .label = "disabled", .detail = "no SELinux" },
     };
     const pick = try menu(ui, "SELinux mode", "Written to /etc/selinux/config in the new system.", &items, if (d.selinux) |m| @as(usize, @backingInt(m)) + 1 else 0) orelse return false;

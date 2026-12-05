@@ -510,8 +510,8 @@ session don't count; without that mount, the running system is read.
   image without sshd is refused.
 - **SELinux.** NTP and the firewall are services, so they are chosen in the
   services list only (the answers file also has `ntp` and `firewall` keys).
-  SELinux mode (`permissive` default, `enforcing`,
-  `disabled`: `SELINUX=` in `/etc/selinux/config`, with `sed`).
+  SELinux mode (`enforcing` is the installer's default, as in AlmaLinux; `permissive`,
+  `disabled`, or "as the image has it" (answers file without the key): `SELINUX=` in `/etc/selinux/config`, with `sed`).
 - **Timezone** must be a file in the image's `/usr/share/zoneinfo` when it
   has one, for the screens and answers files alike. **Hostname** is followed by an optional **domain**;
   `/etc/hosts` gets `host.domain host`.
@@ -523,7 +523,10 @@ file_contexts TARGET` (skipping `/proc /sys /dev /run /tmp` and the ESP).
 With the policy but no `setfiles`, the installer writes `/.autorelabel`.
 Without the policy the steps are skipped silently (the dry run says they run
 only if the policy exists). A labelling failure is a warning, never an
-error: the system boots permissive. The kernel command line is not touched
+error. When the mode is enforcing it is also fail-safe: if `setfiles` fails, or
+the policy is there but `setfiles` is not, the installer writes
+`SELINUX=permissive` (and `/.autorelabel`) so the system does not boot
+enforcing with unlabelled files. The kernel command line is not touched
 (SELinux is the kernel's default security module; `/etc/selinux/config`
 decides the mode).
 
