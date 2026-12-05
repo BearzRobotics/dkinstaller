@@ -405,6 +405,26 @@ pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error!
 }
 
 /// Sets `missing_dep` from each service's file (`texts`, in the same order), through any
+/// dkconsole supplies `dktty1`..`dktty9`, optional swap-outs for the agetty `tty1`..`tty9`. A `ttyN` is needed for
+/// a login, so it is fixed, unless the image has a `dkttyN` to put on that console instead.
+pub fn markTtySwaps(services: []Service) void {
+    for (services) |*sv| {
+        if (!std.mem.startsWith(u8, sv.name, "tty") or sv.name.len == 3) continue;
+        var buf: [32]u8 = undefined;
+        const alt = std.fmt.bufPrint(&buf, "dk{s}", .{sv.name}) catch continue;
+        if (findService(services, alt) != null) sv.core = false;
+    }
+}
+
+/// The console number of an agetty `ttyN` or dkconsole `dkttyN` service; null for any other name.
+fn ttyOf(name: []const u8) ?struct { n: []const u8, dk: bool } {
+    const dk = std.mem.startsWith(u8, name, "dktty");
+    const rest = name[if (dk) 5 else if (std.mem.startsWith(u8, name, "tty")) @as(usize, 3) else return null..];
+    if (rest.len == 0) return null;
+    for (rest) |c| if (c < '0' or c > '9') return null;
+    return .{ .n = rest, .dk = dk };
+}
+
 /// number of services in between.
 pub fn markMissingDependencies(services: []Service, texts: []const []const u8) void {
     for (services, texts) |*sv, t| sv.missing_dep = missingDependency(t, services);
@@ -490,9 +510,36 @@ pub fn serviceConflicts(arena: Allocator, services: []const Service, on: []const
             try out.append(arena, .{ .a = n, .b = sv.name, .why = "Both set the clock: hwclock loads the hardware clock at boot and the NTP daemon then corrects it. Harmless if the hardware clock is right." });
     };
     return out.items;
+    // One console can only run one login program: agetty (ttyN) or dkconsole (dkttyN), not both.
+    for (services, on) |sv, is_on| {
+        const t = ttyOf(sv.name) orelse continue;
+        if (!is_on or t.dk) continue;
+        for (services, on) |other, other_on| {
+            const o = ttyOf(other.name) orelse continue;
+            if (other_on and o.dk and std.mem.eql(u8, o.n, t.n))
+                try out.append(arena, .{ .a = sv.name, .b = other.name, .why = "agetty and dkconsole both want the same console, so only one of them gets it. Keep one." });
+        }
+    }
 }
 
 test "conflicts: two NTP daemons, and an NTP daemon with hwclock" {
+test "dkconsole: a dkttyN frees the agetty ttyN, and both on the same console conflict" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var svcs = [_]Service{
+        .{ .name = "dktty1" }, .{ .name = "dktty2" }, .{ .name = "tty1", .core = true }, .{ .name = "tty2", .core = true }, .{ .name = "tty3", .core = true },
+    };
+    markTtySwaps(&svcs);
+    try std.testing.expect(!svcs[2].core and !svcs[3].core and svcs[4].core);
+    // dkconsole on tty2 and agetty on tty1: fine. Both on tty1: a conflict.
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &svcs, &.{ false, true, true, false, true })).len);
+    const c = try serviceConflicts(arena, &svcs, &.{ true, false, true, true, true });
+    try std.testing.expectEqual(@as(usize, 1), c.len);
+    try std.testing.expectEqualStrings("tty1", c[0].a);
+    try std.testing.expectEqualStrings("dktty1", c[0].b);
+}
+
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
     const arena = st.allocator();

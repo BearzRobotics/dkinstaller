@@ -512,6 +512,9 @@ session don't count; without that mount, the running system is read.
   it unless `allow_lockout` is set. A generated key doesn't count: its private
   half (no passphrase) exists only on the new system. An `[ssh]` section on an
   image without sshd is refused.
+- **Consoles.** dkconsole's `dktty1`..`dktty9` are optional swap-outs for the agetty
+  `tty1`..`tty9`. A `ttyN` is fixed unless the image has a `dkttyN`; both on the same console is a conflict (a warning,
+  nothing is unticked). agetty on one console and dkconsole on another is fine.
 - **SELinux.** NTP and the firewall are services, so they are chosen in the
   services list only (the answers file also has `ntp` and `firewall` keys).
   SELinux mode (`enforcing` is the installer's default, as in AlmaLinux; `permissive`,
