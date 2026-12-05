@@ -164,21 +164,26 @@ pub const Item = struct {
 
 /// A list to choose from. Returns the index, or null for Esc.
 pub fn menu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize) !?usize {
-    return menuEx(ui, title, intro, items, start, false);
+    return menuEx(ui, title, intro, items, start, false, null);
 }
 
-/// `menu` for tick lists: Space picks the highlighted item as well as Enter.
-pub fn tickMenu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize) !?usize {
-    return menuEx(ui, title, intro, items, start, true);
+/// `menu` for tick lists: Space picks the highlighted item as well as Enter. The caller shows the list again after
+/// each tick; `top` (the first row in view) is kept between calls, so a long list stays where it was and the
+/// highlighted row doesn't jump.
+pub fn tickMenu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize, top: *usize) !?usize {
+    return menuEx(ui, title, intro, items, start, true, top);
 }
 
-fn menuEx(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize, space_picks: bool) !?usize {
+fn menuEx(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize, space_picks: bool, keep_top: ?*usize) !?usize {
     var cur: usize = start;
     if (cur >= items.len or !items[cur].enabled) {
         cur = 0;
         while (cur < items.len and !items[cur].enabled) cur += 1;
     }
-    var top: usize = 0;
+    var top: usize = if (keep_top) |t| t.* else 0;
+    defer if (keep_top) |t| {
+        t.* = top;
+    };
     while (true) {
         const r = ui.frame(title, if (space_picks) "Up/Down: move   Space: tick   Enter: choose   Esc: back" else "Up/Down: move   Enter: choose   Esc: back");
         var y = r.y;
@@ -1672,6 +1677,7 @@ fn screenPackages(ui: *Ui, repo: ?probe_mod.Repo, d: *Draft) !bool {
     }
     var upgrade = d.upgrade;
     var cur: usize = 0;
+    var top: usize = 0;
     while (true) {
         var items: std.ArrayList(Item) = .empty;
         for (sets, 0..) |set, i| {
@@ -1687,7 +1693,7 @@ fn screenPackages(ui: *Ui, repo: ?probe_mod.Repo, d: *Draft) !bool {
             .detail = "bring everything the image installed up to this repository's versions, before adding packages",
         });
         try items.append(ui.arena, .{ .label = "Done", .detail = "nothing ticked: no extra packages and no upgrade" });
-        const pick = try tickMenu(ui, title, "Space ticks or unticks (Enter works too). Choose Done when finished.", items.items, cur) orelse return false;
+        const pick = try tickMenu(ui, title, "Space ticks or unticks (Enter works too). Choose Done when finished.", items.items, cur, &top) orelse return false;
         cur = pick;
         if (pick < sets.len) {
             ticked[pick] = !ticked[pick];
@@ -2035,9 +2041,10 @@ fn screenServices(ui: *Ui, p: Probe, d: *Draft) !bool {
         for (p.services, 0..) |sv, i| d.svc_on[i] = sv.enabled or (std.mem.eql(u8, sv.name, "udev-persist-net") and !sv.core and sv.missing_dep == null);
     }
     var cur: usize = 0;
+    var top: usize = 0;
     while (true) {
         const items = try serviceItems(ui, p, d);
-        const pick = try tickMenu(ui, "Services", "Services started at boot. Space ticks or unticks one (Enter works too). Servers that listen on the network are marked; they stay as the image has them unless you change them.", items, cur) orelse return false;
+        const pick = try tickMenu(ui, "Services", "Services started at boot. Space ticks or unticks one (Enter works too). Servers that listen on the network are marked; they stay as the image has them unless you change them.", items, cur, &top) orelse return false;
         cur = pick;
         if (pick == p.services.len) {
             const conflicts = try probe_mod.serviceConflicts(ui.arena, p.services, d.svc_on);
@@ -2943,6 +2950,25 @@ test "users: the first is an administrator; another user is added, standard or t
     try done.plan.writeDryRun(&out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "useradd -R /run/dkrescue-install/target -m -G wheel,video,render") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "-G video,render") != null);
+}
+
+test "a tick list stays where it was after a tick" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    var items: [40]Item = undefined;
+    for (&items, 0..) |*it, i| it.* = .{ .label = try std.fmt.allocPrint(arena, "item {d}", .{i}) };
+    // Down to item 25 (past the first screenful), tick it; then the list is shown again at item 25 and ticked again.
+    const keys = downs(25) ++ [_]Key{ .{ .char = ' ' }, .{ .char = ' ' } };
+    var ui = try testUi(gpa, arena, &keys);
+    defer ui.screen.deinit(gpa);
+    var top: usize = 0;
+    try std.testing.expectEqual(@as(?usize, 25), try tickMenu(&ui, "t", "", &items, 0, &top));
+    const first = top;
+    try std.testing.expect(first > 0);
+    try std.testing.expectEqual(@as(?usize, 25), try tickMenu(&ui, "t", "", &items, 25, &top));
+    try std.testing.expectEqual(first, top);
 }
 
 test "Esc goes back one screen at a time" {
