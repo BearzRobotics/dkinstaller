@@ -1770,6 +1770,13 @@ fn screenNetwork(ui: *Ui, p: *Probe, d: *Draft) !bool {
     }
 }
 
+/// The services as the image has them, for when the list was never opened.
+fn serviceStates(ui: *Ui, p: Probe) ![]bool {
+    const on = try ui.arena.alloc(bool, p.services.len);
+    for (p.services, on) |sv, *o| o.* = sv.enabled;
+    return on;
+}
+
 fn netService(name: []const u8) bool {
     for (probe_mod.net_service_names) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
@@ -1778,12 +1785,17 @@ fn netService(name: []const u8) bool {
 fn serviceItems(ui: *Ui, p: Probe, d: *Draft) ![]const Item {
     var items: std.ArrayList(Item) = .empty;
     const mode: ?answers_mod.NetMode = if (d.network) |n| n.mode else null;
+    const conflicts = try probe_mod.serviceConflicts(ui.arena, p.services, d.svc_on);
     for (p.services, 0..) |sv, i| {
         const net_svc = netService(sv.name);
-        const note: []const u8 = if (net_svc and mode == .@"manual-shell") "   (set by hand)" else if (net_svc and mode == .manual) "   (off: manual network)" else if (sv.network) "   (network server)" else if (sv.missing_dep != null) "   (missing dependency)" else if (sv.core) "   (needed)" else "";
+        const note: []const u8 = if (net_svc and mode == .@"manual-shell") "   (set by hand)" else if (net_svc and mode == .manual) "   (off: manual network)" else if (sv.network) "   (network server)" else if (sv.missing_dep != null) "   (missing dependency)" else if (sv.core) "   (needed)" else if (sv.recommended) "   (recommended)" else "";
         const shown = if (net_svc and mode == .manual) false else d.svc_on[i];
+        const clash: []const u8 = for (conflicts) |c| {
+            if (std.mem.eql(u8, c.a, sv.name)) break ui.fmt("   (conflicts with {s})", .{c.b});
+            if (std.mem.eql(u8, c.b, sv.name)) break ui.fmt("   (conflicts with {s})", .{c.a});
+        } else "";
         try items.append(ui.arena, .{
-            .label = ui.fmt("[{c}] {s}{s}", .{ @as(u8, if (shown) 'x' else ' '), sv.name, note }),
+            .label = ui.fmt("[{c}] {s}{s}{s}", .{ @as(u8, if (shown) 'x' else ' '), sv.name, note, clash }),
             .detail = sv.label,
             .enabled = !sv.core and (sv.enabled or sv.missing_dep == null) and !(net_svc and (mode == .manual or mode == .@"manual-shell")),
         });
@@ -1804,7 +1816,18 @@ fn screenServices(ui: *Ui, p: Probe, d: *Draft) !bool {
         const items = try serviceItems(ui, p, d);
         const pick = try tickMenu(ui, "Services", "Services started at boot. Space ticks or unticks one (Enter works too). Servers that listen on the network are marked; they stay as the image has them unless you change them.", items, cur) orelse return false;
         cur = pick;
-        if (pick == p.services.len) return true;
+        if (pick == p.services.len) {
+            const conflicts = try probe_mod.serviceConflicts(ui.arena, p.services, d.svc_on);
+            if (conflicts.len == 0) return true;
+            var text: std.ArrayList(u8) = .empty;
+            for (conflicts) |c| try text.appendSlice(ui.arena, ui.fmt("{s} and {s}: {s} ", .{ c.a, c.b, c.why }));
+            if (try yesNo(ui, "Services that work against each other", text.items, "keep both, as chosen", "go back to the list", false) orelse false) return true;
+            continue;
+        }
+        if (d.svc_on[pick]) if (probe_mod.recommendedWhy(p.services[pick].name)) |why| {
+            const intro = ui.fmt("{s} {s}", .{ p.services[pick].name, why });
+            if (!(try yesNo(ui, "Switch it off?", intro, "switch it off", "keep it on", false) orelse false)) continue;
+        };
         d.svc_on[pick] = !d.svc_on[pick];
     }
 }
@@ -2133,6 +2156,11 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
                 if (ssh_on_summary(a, p)) try lines.append(ui.arena, .{ .text = "  sshd is enabled but will have nothing to listen on without a network.", .attr = warn });
             },
         }
+    }
+    if (p.services.len > 0) {
+        const on = try ui.arena.dupe(bool, if (d.svc_on.len == p.services.len) d.svc_on else try serviceStates(ui, p));
+        for (try probe_mod.serviceConflicts(ui.arena, p.services, on)) |c|
+            try lines.append(ui.arena, .{ .text = ui.fmt("Services {s} and {s}: {s}", .{ c.a, c.b, c.why }), .attr = warn });
     }
     for (a.services_enable) |n| try lines.append(ui.arena, .{ .text = ui.fmt("Service enabled at boot: {s}", .{n}) });
     for (a.services_disable) |n| try lines.append(ui.arena, .{ .text = ui.fmt("Service disabled at boot: {s}", .{n}) });

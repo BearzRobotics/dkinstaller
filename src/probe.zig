@@ -260,6 +260,8 @@ pub const Service = struct {
     /// in the image: enabling it would stop dinit at boot ("could not load
     /// dependency"). Null when all are there.
     missing_dep: ?[]const u8 = null,
+    /// Worth keeping, not needed: it may be switched off, after a confirmation.
+    recommended: bool = false,
 
     /// Where `boot.d/<name>` points when enabled (dkbuild's image step).
     pub fn linkTarget(self: Service, arena: Allocator) ![]const u8 {
@@ -274,11 +276,15 @@ const network_services = [_][]const u8{
     "bluetoothd", "tailscaled", "wpa_supplicant", "networkmanager",
 };
 
-/// Services the system needs to boot and log in.
 /// Live-medium services that never belong on an installed system: not listed, so they can't be enabled
 /// (the plan still removes them from the copy).
 const hidden_services = [_][]const u8{"dkinstall-auto"};
-const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "syslogd", "dbus", "seatd", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "fsck", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw", "rootfscheck", "auxfscheck", "dbus-prepare", "sshd-keys", "hwclock" };
+/// Services the system needs to boot and log in: not offered for switching off.
+const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "dbus", "seatd", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw", "dbus-prepare", "sshd-keys" };
+
+/// Good to have, so they start ticked, but nothing breaks without them: switching one off asks first.
+const recommended_services = [_][]const u8{ "rootfscheck", "auxfscheck", "fsck", "syslogd", "hwclock" };
+
 
 fn inList(list: []const []const u8, name: []const u8) bool {
     for (list) |n| if (std.mem.eql(u8, n, name)) return true;
@@ -380,6 +386,7 @@ pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error!
                 .in_usr = dd.usr,
                 .network = inList(&network_services, e.name),
                 .core = inList(&core_services, e.name) or std.mem.startsWith(u8, e.name, "tty"),
+                .recommended = inList(&recommended_services, e.name),
             });
         }
     }
@@ -450,6 +457,50 @@ pub const ntp_services = [_][]const u8{ "chronyd", "ntpd", "openntpd", "ntpsec" 
 pub fn ntpService(services: []const Service) ?Service {
     for (ntp_services) |n| if (findService(services, n)) |s| return s;
     return null;
+}
+
+/// What is lost when a recommended service is off; null for any other service.
+pub fn recommendedWhy(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "rootfscheck") or std.mem.eql(u8, name, "auxfscheck") or std.mem.eql(u8, name, "fsck"))
+        return "Filesystems are not checked at boot, so a damaged one is mounted as it is.";
+    if (std.mem.eql(u8, name, "syslogd")) return "Nothing writes the system log.";
+    if (std.mem.eql(u8, name, "hwclock")) return "The clock is not set from the hardware clock at boot, or saved to it at shutdown.";
+    return null;
+}
+
+/// Two ticked services that work against each other. A warning only: they can run together.
+pub const Conflict = struct { a: []const u8, b: []const u8, why: []const u8 };
+
+/// The conflicts among the services that are on (`on[i]` is for `services[i]`).
+pub fn serviceConflicts(arena: Allocator, services: []const Service, on: []const bool) Allocator.Error![]const Conflict {
+    var out: std.ArrayList(Conflict) = .empty;
+    var first_ntp: ?[]const u8 = null;
+    for (services, on) |sv, is_on| {
+        if (!is_on or !inList(&ntp_services, sv.name)) continue;
+        if (first_ntp) |f| {
+            try out.append(arena, .{ .a = f, .b = sv.name, .why = "Two NTP daemons both adjust the clock and fight each other. Keep one." });
+        } else first_ntp = sv.name;
+    }
+    if (first_ntp) |n| for (services, on) |sv, is_on| {
+        if (is_on and std.mem.eql(u8, sv.name, "hwclock"))
+            try out.append(arena, .{ .a = n, .b = sv.name, .why = "Both set the clock: hwclock loads the hardware clock at boot and the NTP daemon then corrects it. Harmless if the hardware clock is right." });
+    };
+    return out.items;
+}
+
+test "conflicts: two NTP daemons, and an NTP daemon with hwclock" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const svcs = [_]Service{ .{ .name = "chronyd" }, .{ .name = "hwclock" }, .{ .name = "ntpd" }, .{ .name = "sshd" } };
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &svcs, &.{ false, true, false, true })).len);
+    const one = try serviceConflicts(arena, &svcs, &.{ true, true, false, true });
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expectEqualStrings("hwclock", one[0].b);
+    const all = try serviceConflicts(arena, &svcs, &.{ true, true, true, false });
+    try std.testing.expectEqual(@as(usize, 2), all.len);
+    try std.testing.expect(!(Service{ .name = "auxfscheck", .recommended = true }).core);
+    try std.testing.expect(!inList(&core_services, "auxfscheck") and inList(&recommended_services, "auxfscheck"));
 }
 
 // ---------------------------------------------------------------- repository
@@ -973,6 +1024,7 @@ fn fixtureServices(arena: Allocator, v: ?json.Value) ![]const Service {
             .in_usr = flag(o.get("in_usr")),
             .network = inList(&network_services, name),
             .core = inList(&core_services, name) or std.mem.startsWith(u8, name, "tty"),
+            .recommended = inList(&recommended_services, name),
             .missing_dep = str(o.get("missing_dep")),
         });
     }
