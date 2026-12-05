@@ -1021,6 +1021,8 @@ fn planSystemdBoot(b: *Builder, p: Probe, layout: Layout, disk: Disk) BuildError
 /// system was copied from, so the target has it exactly when the live one does).
 pub const setfiles_paths = [_][]const u8{ "/usr/sbin/setfiles", "/sbin/setfiles", "/usr/bin/setfiles", "/bin/setfiles" };
 pub const selinux_config = target ++ "/etc/selinux/config";
+/// The dinit service that loads the policy at boot.
+pub const selinux_service = target ++ "/etc/dinit.d/selinux";
 pub const selinux_file_contexts = target ++ "/etc/selinux/targeted/contexts/files/file_contexts";
 
 /// SELinux: label the new root when the policy is installed in it. Fail-safe: a system
@@ -1044,6 +1046,22 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
         enforcing = mode == .enforcing;
     }
     const policy = [_][]const u8{ selinux_config, selinux_file_contexts };
+    // The policy is only loaded when the image's `selinux` service runs (dinit-services r17: `load_policy -i`, mode
+    // from SELINUX= or enforcing= on the command line; it does nothing when SELinux is off, and always exits 0).
+    // Without it every mode is a label on a file: link it into boot.d (udevd waits for it as well), and say so when
+    // the image has the policy but not the service.
+    try b.steps.append(b.arena, .{
+        .desc = "SELinux: start the selinux service at boot (it loads the policy)",
+        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "ln", "-sf", "../selinux", target ++ "/etc/dinit.d/boot.d/selinux" }) } },
+        .when = .{ .exists = &.{ selinux_config, selinux_file_contexts, selinux_service } },
+        .soft = true,
+    });
+    try b.steps.append(b.arena, .{
+        .desc = "SELinux: the image has the policy but no selinux service (dinit-services r17 or later), so nothing loads it at boot and the mode has no effect",
+        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{"false"}) } },
+        .when = .{ .exists = &policy, .none_of = &.{selinux_service} },
+        .soft = true,
+    });
     // Mount points of the target's own pseudo filesystems and the FAT ESP
     // (no xattrs there) are not labelled.
     var argv: std.ArrayList([]const u8) = .empty;
@@ -2472,8 +2490,12 @@ test "SELinux: label step is conditional and never fatal; mode is written" {
     try std.testing.expect(contains(out, "setfiles -F -r /run/dkrescue-install/target -e /run/dkrescue-install/target/proc"));
     try std.testing.expect(contains(out, "-e /run/dkrescue-install/target/boot/efi /run/dkrescue-install/target/etc/selinux/targeted/contexts/files/file_contexts /run/dkrescue-install/target"));
     try std.testing.expect(contains(out, "runs only if all of these exist: /run/dkrescue-install/target/etc/selinux/config"));
-    try expectSoft(r.plan, "SELinux", 4);
+    try expectSoft(r.plan, "SELinux", 6);
     try std.testing.expect(contains(out, "touch /run/dkrescue-install/target/.autorelabel"));
+    // The policy is loaded by the image's selinux service: linked into boot.d, or a warning when the image lacks it.
+    try std.testing.expect(contains(out, "ln -sf ../selinux /run/dkrescue-install/target/etc/dinit.d/boot.d/selinux"));
+    try std.testing.expect(contains(out, "runs only if all of these exist: /run/dkrescue-install/target/etc/selinux/config /run/dkrescue-install/target/etc/selinux/targeted/contexts/files/file_contexts /run/dkrescue-install/target/etc/dinit.d/selinux"));
+    try std.testing.expect(contains(out, "no selinux service (dinit-services r17 or later)"));
     // Enforcing is fail-safe: a failed or impossible labelling drops to permissive.
     try std.testing.expect(contains(out, "|| { sed -i "));
     try std.testing.expect(contains(out, "SELINUX=permissive"));
@@ -2493,6 +2515,7 @@ test "SELinux: label step is conditional and never fatal; mode is written" {
     const d = try dryRun(arena, (try buildSvc(arena, a)).plan);
     try std.testing.expect(contains(d, "SELINUX=disabled"));
     try std.testing.expect(!contains(d, "setfiles"));
+    try std.testing.expect(!contains(d, "boot.d/selinux"));
 }
 
 test "users: every user is made; only administrators are in wheel; names must differ" {

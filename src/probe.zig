@@ -280,7 +280,7 @@ const network_services = [_][]const u8{
 /// (the plan still removes them from the copy).
 const hidden_services = [_][]const u8{"dkinstall-auto"};
 /// Services the system needs to boot and log in: not offered for switching off.
-const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw" };
+const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw", "selinux" };
 
 /// Good to have, so they start ticked, but nothing breaks without them: switching one off asks first.
 const recommended_services = [_][]const u8{ "rootfscheck", "auxfscheck", "fsck", "syslogd", "hwclock", "dbus", "seatd", "dbus-prepare", "sshd-keys" };
