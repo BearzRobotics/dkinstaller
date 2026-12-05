@@ -268,9 +268,13 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
         if (mounts_mod.pathError(m.at)) |why| return b.refuse("mount point {s}: {s}", .{ m.at, why });
         // The live user's directory is removed with its contents, and `useradd` leaves a directory that is already
         // there as it is: without the skeleton files and, when the installer made it, owned by root.
-        for ([_][]const u8{ p.live_user, a.user }) |name| {
-            if (name.len > 0 and mounts_mod.within(m.at, try b.fmt("/home/{s}", .{name})))
-                return b.refuse("{s} can't be a mount point: it is in the home directory of the {s}. Mount /home instead", .{ m.at, if (std.mem.eql(u8, name, a.user)) "new user" else "live disc's user" });
+        if (p.live_user.len > 0 and mounts_mod.within(m.at, try b.fmt("/home/{s}", .{p.live_user})))
+            return b.refuse("{s} can't be a mount point: it is in the home directory of the live disc's user. Mount /home instead", .{m.at});
+        if (a.user.len > 0 and mounts_mod.within(m.at, try b.fmt("/home/{s}", .{a.user})))
+            return b.refuse("{s} can't be a mount point: it is in the home directory of the new user. Mount /home instead", .{m.at});
+        for (a.extra_users) |u| {
+            if (mounts_mod.within(m.at, try b.fmt("/home/{s}", .{u.name})))
+                return b.refuse("{s} can't be a mount point: it is in the home directory of the new user {s}. Mount /home instead", .{ m.at, u.name });
         }
         var found: ?Partition = null;
         var on: Disk = undefined;
@@ -565,6 +569,11 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         return b.refuse("{s} can't be used: {s}", .{ disk.path, why.text() });
     }
     if (userTaken(p, a.user)) return b.refuse("the user name {s} is already taken by an account or group in the system", .{a.user});
+    for (a.extra_users, 0..) |u, i| {
+        if (userTaken(p, u.name)) return b.refuse("the user name {s} is already taken by an account or group in the system", .{u.name});
+        if (std.mem.eql(u8, u.name, a.user)) return b.refuse("the user name {s} is used twice", .{u.name});
+        for (a.extra_users[0..i]) |o| if (std.mem.eql(u8, o.name, u.name)) return b.refuse("the user name {s} is used twice", .{u.name});
+    }
     // Before anything else is planned: Windows is only destroyed when that was asked for by name.
     b.windows_lost = try windows.atRisk(arena, p, a);
     if (b.windows_lost.len > 0 and !a.erase_windows)
@@ -700,20 +709,14 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try b.cmd("Mount /proc for useradd", &.{ "mount", "-t", "proc", "proc", target ++ "/proc" });
     // useradd fails on a group that is not there (a custom image); -f makes groupadd succeed when it is.
     for (user_groups) |g| try b.cmd(try b.fmt("Make sure the group {s} exists", .{g}), &.{ "groupadd", "-R", target, "-r", "-f", g });
-    try b.cmd("Create the user", &.{ "useradd", "-R", target, "-m", "-G", user_groups_csv, "-s", "/bin/bash", a.user });
-    try b.cmd("Unmount /proc again", &.{ "umount", target ++ "/proc" });
     // A home directory that was already there (a kept root or /home) is left as it is by useradd.
     var kept_home = a.partitioning == .existing and !a.format_root;
     for (layout.extra) |x| if (x.mount.kept and std.mem.eql(u8, x.mount.at, "/home")) {
         kept_home = true;
     };
-    if (!kept_home) try b.steps.append(arena, .{
-        .desc = "Check that the default files reached the new home directory",
-        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "sh", "-c", check_skel, "sh", target ++ "/etc/skel", try b.fmt("{s}/home/{s}", .{ target, a.user }) }) } },
-        .when = .{ .exists = &.{target ++ "/etc/skel"} },
-        .soft = true,
-    });
-    try b.cmdStdin("Set the user's password", chpasswdArgv(a.user_pw), try b.fmt("{s}:{s}\n", .{ a.user, pwText(a.user_pw) }), true);
+    try planUser(b, a.user, a.user_pw, a.user_admin, kept_home);
+    for (a.extra_users) |u| try planUser(b, u.name, u.pw, u.admin, kept_home);
+    try b.cmd("Unmount /proc again", &.{ "umount", target ++ "/proc" });
     // The image logs the live user in on tty1 by itself (`agetty --autologin <user>` in /etc/dinit.d/tty1). In the new
     // system that user is gone (or is the chosen user, who now has a password): a plain login prompt instead.
     if (p.live_user.len > 0) try b.steps.append(arena, .{
@@ -849,6 +852,21 @@ const user_groups_csv = blk: {
     for (user_groups[1..]) |g| s = s ++ "," ++ g;
     break :blk s;
 };
+
+/// `useradd` (with /proc mounted by the caller), the default-files check and the password for one user. Only
+/// administrators are in the wheel group (sudo); everyone else gets the device groups.
+fn planUser(b: *Builder, name: []const u8, pw: answers_mod.Password, admin: bool, kept_home: bool) !void {
+    const arena = b.arena;
+    const groups = if (admin) user_groups_csv else user_groups_csv["wheel,".len..];
+    try b.cmd(try b.fmt("Create the user {s}", .{name}), &.{ "useradd", "-R", target, "-m", "-G", groups, "-s", "/bin/bash", name });
+    if (!kept_home) try b.steps.append(arena, .{
+        .desc = try b.fmt("Check that the default files reached the home directory of {s}", .{name}),
+        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "sh", "-c", check_skel, "sh", target ++ "/etc/skel", try b.fmt("{s}/home/{s}", .{ target, name }) }) } },
+        .when = .{ .exists = &.{target ++ "/etc/skel"} },
+        .soft = true,
+    });
+    try b.cmdStdin(try b.fmt("Set the password of {s}", .{name}), chpasswdArgv(pw), try b.fmt("{s}:{s}\n", .{ name, pwText(pw) }), true);
+}
 
 fn planInitramfs(b: *Builder, kernel: []const u8) !void {
     const dk = target ++ "/usr/bin/dkinitramfs";
@@ -1013,6 +1031,7 @@ pub const selinux_file_contexts = target ++ "/etc/selinux/targeted/contexts/file
 /// log. The kernel command line is left alone: SELinux is the kernel's default security
 /// module and /etc/selinux/config decides the mode.
 fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, extra: []const Extra) !void {
+    var enforcing = false;
     if (a.selinux) |mode| {
         try b.steps.append(b.arena, .{
             .desc = try b.fmt("SELinux mode: {s} (/etc/selinux/config)", .{@tagName(mode)}),
@@ -1022,12 +1041,14 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
         });
         // Nothing to label when SELinux is off.
         if (mode == .disabled) return;
+        enforcing = mode == .enforcing;
     }
     const policy = [_][]const u8{ selinux_config, selinux_file_contexts };
     // Mount points of the target's own pseudo filesystems and the FAT ESP
     // (no xattrs there) are not labelled.
-    var enforcing = false;
     var argv: std.ArrayList([]const u8) = .empty;
+    // Enforcing: `sh -c` runs setfiles and, if it fails, drops to permissive.
+    if (enforcing) try argv.appendSlice(b.arena, &.{ "sh", "-c", selinux_fallback_script, "sh" });
     try argv.appendSlice(b.arena, &.{ "setfiles", "-F", "-r", target });
     const skip = [_][]const u8{ "/proc", "/sys", "/dev", "/run", "/tmp" };
     for (skip) |d| try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, d }) });
@@ -1036,14 +1057,11 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
     for (extra) |x| if (x.fat or (x.kept and !std.mem.eql(u8, x.at, "/home"))) try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, x.at }) });
     try argv.appendSlice(b.arena, &.{ selinux_file_contexts, target });
     try b.steps.append(b.arena, .{
-        enforcing = mode == .enforcing;
         .desc = if (enforcing) "SELinux: label the new system (only when its policy is installed); on failure the system is set permissive" else "SELinux: label the new system (only when its policy is installed)",
         .action = .{ .command = .{ .argv = argv.items } },
         .when = .{ .exists = &policy, .any_of = &setfiles_paths },
         .soft = true,
     });
-    // Enforcing: `sh -c` runs setfiles and, if it fails, drops to permissive.
-    if (enforcing) try argv.appendSlice(b.arena, &.{ "sh", "-c", selinux_fallback_script, "sh" });
     // Policy present but no setfiles anywhere: the first boot relabels. Enforcing would
     // meanwhile leave everything unlabelled, so it is set permissive until then.
     if (enforcing) try b.steps.append(b.arena, .{
@@ -1060,6 +1078,10 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
     });
 }
 
+/// Run by the enforcing label step: the arguments are the setfiles command. A failure
+/// writes SELINUX=permissive and /.autorelabel, then still fails so it is reported.
+const selinux_fallback_script = "\"$@\" || { sed -i 's/^SELINUX=.*/SELINUX=permissive/' " ++ selinux_config ++ "; touch " ++ target ++ "/.autorelabel; exit 1; }";
+
 const SvcChange = struct { name: []const u8, on: bool };
 
 fn setSvc(b: *Builder, list: *std.ArrayList(SvcChange), name: []const u8, on: bool) !void {
@@ -1073,10 +1095,6 @@ fn setSvc(b: *Builder, list: *std.ArrayList(SvcChange), name: []const u8, on: bo
 /// The sshd drop-in the installer writes (sshd_config is not rewritten; its
 /// `Include /etc/ssh/sshd_config.d/*.conf` reads this first, and sshd keeps
 /// the first value it sees).
-/// Run by the enforcing label step: the arguments are the setfiles command. A failure
-/// writes SELINUX=permissive and /.autorelabel, then still fails so it is reported.
-const selinux_fallback_script = "\"$@\" || { sed -i 's/^SELINUX=.*/SELINUX=permissive/' " ++ selinux_config ++ "; touch " ++ target ++ "/.autorelabel; exit 1; }";
-
 pub fn sshdDropIn(arena: Allocator, ssh: answers_mod.Ssh) ![]u8 {
     return std.fmt.allocPrint(arena,
         \\# Written by the installer.
@@ -2456,11 +2474,20 @@ test "SELinux: label step is conditional and never fatal; mode is written" {
     try std.testing.expect(contains(out, "runs only if all of these exist: /run/dkrescue-install/target/etc/selinux/config"));
     try expectSoft(r.plan, "SELinux", 4);
     try std.testing.expect(contains(out, "touch /run/dkrescue-install/target/.autorelabel"));
+    // Enforcing is fail-safe: a failed or impossible labelling drops to permissive.
+    try std.testing.expect(contains(out, "|| { sed -i "));
+    try std.testing.expect(contains(out, "SELINUX=permissive"));
+    try std.testing.expect(contains(out, "set permissive (enforcing needs labels)"));
     try std.testing.expect(contains(out, "s/^SELINUX=.*/SELINUX=enforcing/"));
     // The log copy comes after the labelling steps, so it holds their warnings.
     try std.testing.expect(std.mem.indexOf(u8, out, "cp /run/dkrescue-install/install.log").? > std.mem.indexOf(u8, out, "touch /run/dkrescue-install/target/.autorelabel").?);
     // The setfiles step is soft; the kernel command line is untouched.
     try std.testing.expect(!contains(out, "selinux=1"));
+    // Permissive: labelled the plain way, no fallback to write.
+    a.selinux = .permissive;
+    const pm = try dryRun(arena, (try buildSvc(arena, a)).plan);
+    try std.testing.expect(contains(pm, "setfiles -F -r"));
+    try std.testing.expect(!contains(pm, "|| { sed -i "));
     // Disabled: the mode is written and nothing is labelled.
     a.selinux = .disabled;
     const d = try dryRun(arena, (try buildSvc(arena, a)).plan);
@@ -2468,21 +2495,38 @@ test "SELinux: label step is conditional and never fatal; mode is written" {
     try std.testing.expect(!contains(d, "setfiles"));
 }
 
+test "users: every user is made; only administrators are in wheel; names must differ" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try loadFixture(arena, "uefi-nvme-blank.json");
+    var a = testAnswers("nvme0n1", .auto);
+    a.extra_users = &.{
+        .{ .name = "bob", .pw = .{ .hash = "$6$b$bobsecret" } },
+        .{ .name = "carol", .pw = .{ .hash = "$6$c$carolsecret" }, .admin = true },
+    };
+    const out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(out, "-G wheel,video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /bin/bash dakota"));
+    try std.testing.expect(contains(out, "-G video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /bin/bash bob"));
+    try std.testing.expect(contains(out, "-G wheel,video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /bin/bash carol"));
+    try std.testing.expect(contains(out, "chpasswd"));
+    // Standard first user.
+    a.user_admin = false;
+    const std_out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(std_out, "-G video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /bin/bash dakota"));
+    // The same name twice, or root, is refused.
+    a.extra_users = &.{.{ .name = "dakota", .pw = .{ .hash = "$6$b$x" } }};
+    try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
+    a.extra_users = &.{ .{ .name = "bob", .pw = .{ .hash = "$6$b$x" } }, .{ .name = "bob", .pw = .{ .hash = "$6$b$x" } } };
+    try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
+}
+
 test "services: enable and disable as the image does; core and unknown are refused" {
-    // Enforcing is fail-safe: a failed or impossible labelling drops to permissive.
-    try std.testing.expect(contains(out, "|| { sed -i "));
-    try std.testing.expect(contains(out, "SELINUX=permissive"));
-    try std.testing.expect(contains(out, "set permissive (enforcing needs labels)"));
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
     const arena = st.allocator();
     var a = svcAnswers();
     a.services_enable = &.{ "cupsd", "sshd" };
-    // Permissive: labelled the plain way, no fallback to write.
-    a.selinux = .permissive;
-    const pm = try dryRun(arena, (try buildSvc(arena, a)).plan);
-    try std.testing.expect(contains(pm, "setfiles -F -r"));
-    try std.testing.expect(!contains(pm, "|| { sed -i "));
     a.services_disable = &.{ "firewalld", "networkmanager" };
     const out = try dryRun(arena, (try buildSvc(arena, a)).plan);
     try std.testing.expect(contains(out, "ln -sfn /usr/lib/dinit.d/cupsd /run/dkrescue-install/target/etc/dinit.d/boot.d/cupsd"));

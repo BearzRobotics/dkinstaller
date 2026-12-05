@@ -27,7 +27,7 @@ halfway, the log shows exactly where, and the rest can be finished by hand.
   `cfdisk`).
 - Copy the system exactly as it is on the disc, unaffected by anything done
   in the live session.
-- Set the hostname, root password, one user, timezone and console keymap.
+- Set the hostname, root password, the users, timezone and console keymap.
 - Install dklilo, with a working `dklilo.conf`.
 - Work on the kernel console at 80×24 with 16 colours, on dkde-console,
   and over a serial line.
@@ -351,18 +351,21 @@ nothing else in the table. For a computer that keeps Windows. Answers file:
 
 ### 5.4 System settings
 
-One screen per item, each with a sensible default:
+One screen per item (the passwords and the users each take one screen, not one per field), each with a sensible default:
 
 | Setting | Default | Source of choices |
 |---|---|---|
 | Hostname | `dkrescue` | Checked against RFC 1123 hostname rules |
-| Root password | none (must be entered twice) | |
-| User name | none (must be entered) | Checked against `useradd`'s rules; `root` and names of existing accounts and groups are refused (the live user's is free: it is removed first) |
-| User password | none (must be entered twice) | |
+| Root password | none (must be entered twice) | One screen, two fields |
+| User | none (name and password must be entered) | One screen: name, password, confirmation and an *Administrator* box (ticked for the first user, unticked for added ones). The name is checked against `useradd`'s rules; `root`, names of existing accounts and groups, and names already used here are refused (the live user's is free: it is removed first) |
+| More users | none | A *Users* list after the first user: add another, change or remove one, or continue |
 | Timezone | `UTC` | `/usr/share/zoneinfo` |
 | Console keymap | `us` (the installer writes its keymap service even for this) | `/usr/share/keymaps` |
 
-The user goes into `wheel`, `video` and `render`. An empty root password
+Every user goes into the device groups (`video`, `render`, ...); only administrators go into `wheel`
+(sudo). The first user owns the ssh key and the `.ssh` directory. In an answers file the first user
+is `user`, `user_hash` and `user_admin` (default true); more users are `[[users]]` tables with `name`,
+`hash` and `admin` (default false). An empty root password
 isn't accepted: on an installed system, root is locked if the user prefers
 sudo only (**OPEN:** offer "lock root, use sudo" as a choice?).
 

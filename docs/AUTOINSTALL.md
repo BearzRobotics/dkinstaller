@@ -46,6 +46,22 @@ At the end, after unmounting: `when_done = reboot` (default), `poweroff`, or
 `shell` (a shell on the console). On failure a shell is left and the log path
 printed.
 
+## Users
+
+The first user is `user` and `user_hash` in `[system]`. It is an administrator (in the wheel group, so it can use sudo)
+unless `user_admin = false`. More users are `[[users]]` tables, each with a `name`, a `hash` and `admin` (default
+false):
+
+```toml
+[[users]]
+name = "bob"
+hash = "$6$saltsalt$bobbobbobbob"
+admin = false
+```
+
+Every user is in the device groups (video, render, ...). Names must differ from each other, from `root` and from the
+accounts already in the image. The ssh key and `.ssh` belong to the first user only.
+
 ## Complete example
 
 `tests/auto/example.toml` (the unit tests plan it, and check that this copy matches):

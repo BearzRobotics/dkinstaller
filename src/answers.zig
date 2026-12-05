@@ -8,8 +8,9 @@
 //!                   confirm_erase, when_done
 //!     [partitions]  root, esp, bios_boot, format_esp, set_esp_type, set_bios_boot_type, root_options,
 //!                   and one [[partitions.mount]] (device, at, format, fs, options) per extra mount
-//!     [system]      hostname, domain, root_hash, user, user_hash, timezone, keymap,
+//!     [system]      hostname, domain, root_hash, user, user_hash, user_admin, timezone, keymap,
 //!                   ntp, firewall, selinux
+//!     [[users]]     name, hash, admin: one per further user
 //!     [services]    enable = ["name"], disable = ["name"]
 //!     [ssh]         enable, root_login, password_auth, authorized_key, generate_key,
 //!                   allow_lockout
@@ -169,6 +170,14 @@ pub const RootLogin = enum {
     yes,
 };
 
+/// A user besides the first one (`Answers.user`).
+pub const ExtraUser = struct {
+    name: []const u8,
+    pw: Password,
+    /// In the wheel group, so it can use sudo.
+    admin: bool = false,
+};
+
 /// The SSH screen's answers.
 pub const Ssh = struct {
     /// Null: leave the service as the image has it.
@@ -225,6 +234,10 @@ pub const Answers = struct {
     root_pw: Password,
     user: []const u8,
     user_pw: Password,
+    /// The first user is in the wheel group (can use sudo).
+    user_admin: bool = true,
+    /// Further users, each with its own password and admin choice. The first user alone owns the ssh key.
+    extra_users: []const ExtraUser = &.{},
     timezone: []const u8 = "UTC",
     keymap: ?[]const u8 = null,
     /// Autoinstall: the disk (path, kernel name or by-id link) the file allows to be erased.
@@ -349,7 +362,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     };
     const root = doc.root;
     var p: Parser = .{ .arena = arena, .diag = diag };
-    try p.only(root, &.{ "install", "partitions", "system", "services", "ssh", "network", "packages", "post" }, "");
+    try p.only(root, &.{ "install", "partitions", "system", "users", "services", "ssh", "network", "packages", "post" }, "");
 
     var a: Answers = .{
         .disk = "",
@@ -390,7 +403,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     }
 
     const sys = try p.section(root, "system") orelse return fail(diag, "[system] is required");
-    try p.only(sys, &.{ "hostname", "domain", "root_hash", "user", "user_hash", "timezone", "keymap", "ntp", "firewall", "selinux" }, "system");
+    try p.only(sys, &.{ "hostname", "domain", "root_hash", "user", "user_hash", "user_admin", "timezone", "keymap", "ntp", "firewall", "selinux" }, "system");
     if (try p.str(sys, "system", "hostname")) |v| {
         if (!validHostname(v)) return fail(diag, "invalid hostname");
         a.hostname = v;
@@ -407,6 +420,31 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     const user_hash = try p.str(sys, "system", "user_hash") orelse return fail(diag, "[system] user_hash is required");
     if (!validHash(user_hash)) return fail(diag, "user_hash is not a crypt hash (passwords are never plain text)");
     a.user_pw = .{ .hash = user_hash };
+    if (try p.boolean(sys, "system", "user_admin")) |v| a.user_admin = v;
+    if (root.get("users")) |v| {
+        const shape = "users must be an array of tables: [[users]]";
+        const arr = switch (v) {
+            .array => |x| x,
+            else => return fail(diag, shape),
+        };
+        var list: std.ArrayList(ExtraUser) = .empty;
+        for (arr.items.items) |item| {
+            const it = switch (item) {
+                .table => |x| x,
+                else => return fail(diag, shape),
+            };
+            try p.only(it, &.{ "name", "hash", "admin" }, "users");
+            const name = try p.str(it, "users", "name") orelse return fail(diag, "[[users]] needs a name");
+            if (!validUsername(name)) return fail(diag, "invalid user name in [[users]]");
+            if (std.mem.eql(u8, name, a.user) or std.mem.eql(u8, name, "root")) return fail(diag, "[[users]] repeats a user name (or is root)");
+            for (list.items) |o| if (std.mem.eql(u8, o.name, name)) return fail(diag, "[[users]] repeats a user name");
+            const hash = try p.str(it, "users", "hash") orelse return fail(diag, "[[users]] needs a hash");
+            if (!validHash(hash)) return fail(diag, "[[users]] hash is not a crypt hash (passwords are never plain text)");
+            const admin = try p.boolean(it, "users", "admin") orelse false;
+            try list.append(arena, .{ .name = name, .pw = .{ .hash = hash }, .admin = admin });
+        }
+        a.extra_users = list.items;
+    }
     if (try p.str(sys, "system", "timezone")) |v| {
         if (!validTimezone(v)) return fail(diag, "invalid timezone");
         a.timezone = v;
@@ -669,6 +707,42 @@ test "validators" {
     for ([_][]const u8{ "$6$salt$ab\nroot2:x", "$6$salt$ab:cd", "$6$salt$ab cd", "$6$salt$" }) |bad| try std.testing.expect(!validHash(bad));
     try std.testing.expect(validTimezone("Europe/Berlin"));
     try std.testing.expect(!validTimezone("../etc/passwd"));
+}
+
+test "parse: user_admin and [[users]]" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: Diag = .{};
+    const head =
+        \\[install]
+        \\disk = "sda"
+        \\partitioning = "auto"
+        \\[system]
+        \\root_hash = "$6$salt$roothash"
+        \\user = "dakota"
+        \\user_hash = "$6$salt$userhash"
+        \\
+    ;
+    var a = try parse(arena, head, &diag);
+    try std.testing.expect(a.user_admin);
+    try std.testing.expectEqual(@as(usize, 0), a.extra_users.len);
+    a = try parse(arena, head ++
+        \\user_admin = false
+        \\[[users]]
+        \\name = "bob"
+        \\hash = "$6$salt$bobhash"
+        \\[[users]]
+        \\name = "carol"
+        \\hash = "$6$salt$carolhash"
+        \\admin = true
+    , &diag);
+    try std.testing.expect(!a.user_admin);
+    try std.testing.expectEqual(@as(usize, 2), a.extra_users.len);
+    try std.testing.expect(!a.extra_users[0].admin);
+    try std.testing.expect(a.extra_users[1].admin);
+    try std.testing.expectError(error.BadAnswers, parse(arena, head ++ "[[users]]\nname = \"dakota\"\nhash = \"$6$salt$h\"\n", &diag));
+    try std.testing.expectError(error.BadAnswers, parse(arena, head ++ "[[users]]\nname = \"bob\"\n", &diag));
 }
 
 test "parse a full answers file" {

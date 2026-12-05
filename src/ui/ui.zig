@@ -424,6 +424,157 @@ pub const Done = struct {
     plan: plan_mod.Plan,
 };
 
+/// One line of a `form`.
+pub const Field = struct {
+    label: []const u8,
+    /// A tick box (`checked`) instead of a text field.
+    check: bool = false,
+    /// Shown as `*`, and kept off the screen.
+    secret: bool = false,
+    /// What the field holds (set again, in the arena, when the form is left).
+    text: []const u8 = "",
+    checked: bool = false,
+    validate: ?*const fn ([]const u8) ?[]const u8 = null,
+    /// Must equal the text of the field with this index.
+    same_as: ?usize = null,
+    mismatch: []const u8 = "That doesn't match.",
+};
+
+/// Several fields on one screen. Tab, Down and Enter go to the next field, Up and Shift-Tab to the previous,
+/// Space ticks a box. Enter on the last text field (nothing but boxes after it) accepts the form: every field is
+/// checked, and the first wrong one is shown. Returns false for Esc; what was typed stays in `fields`.
+pub fn form(ui: *Ui, title: []const u8, intro: []const u8, fields: []Field, extra_error: ?[]const u8) !bool {
+    const bufs = try ui.arena.alloc(std.ArrayList(u8), fields.len);
+    for (bufs, fields) |*b, f| {
+        b.* = .empty;
+        try b.appendSlice(ui.arena, f.text);
+    }
+    var pos = try ui.arena.alloc(usize, fields.len);
+    for (pos, bufs) |*q, b| q.* = b.items.len;
+    var cur: usize = 0;
+    var err_msg: ?[]const u8 = extra_error;
+    var label_w: usize = 0;
+    for (fields) |f| label_w = @max(label_w, term.columns(f.label));
+    while (true) {
+        const f = &fields[cur];
+        const r = ui.frame(title, "Tab/Enter: next field   Up: previous   Space: tick   Esc: back");
+        var y = r.y;
+        for (try wrap(ui.arena, intro, @intCast(r.w))) |l| {
+            _ = ui.screen.text(r.x, y, l, normal, @intCast(r.w));
+            y += 1;
+        }
+        y += 1;
+        const box_x = r.x + @as(i32, @intCast(label_w)) + 2;
+        const box_w: i32 = @max(4, r.w - @as(i32, @intCast(label_w)) - 2);
+        for (fields, 0..) |fd, i| {
+            const here = i == cur;
+            _ = ui.screen.text(r.x, y, fd.label, if (here) bold else normal, label_w);
+            if (fd.check) {
+                _ = ui.screen.text(box_x, y, if (fd.checked) "[x]" else "[ ]", if (here) selected else normal, 3);
+            } else {
+                ui.screen.fill(box_x, y, box_w, 1, if (here) selected else dim);
+                const shown = if (fd.secret) blk: {
+                    const stars = try ui.arena.alloc(u8, bufs[i].items.len);
+                    @memset(stars, '*');
+                    break :blk stars;
+                } else bufs[i].items;
+                const view_w: usize = @intCast(box_w - 2);
+                const col = term.columns(shown[0..pos[i]]);
+                const off = if (col >= view_w) col - view_w + 1 else 0;
+                _ = ui.screen.text(box_x + 1, y, shown[term.byteAtColumn(shown, off)..], if (here) selected else dim, view_w);
+                if (here) ui.screen.cursor = .{ .x = @intCast(box_x + 1 + @as(i32, @intCast(col - off))), .y = @intCast(y) };
+            }
+            y += 2;
+        }
+        if (err_msg) |m| _ = ui.screen.text(r.x, y, m, danger, @intCast(r.w));
+        if (f.check) ui.screen.cursor = null;
+
+        const b = &bufs[cur];
+        switch (try ui.key()) {
+            .char => |c| {
+                if (f.check) {
+                    if (c == ' ') f.checked = !f.checked;
+                    continue;
+                }
+                if (c < 0x20 or c > 0x10ffff) continue;
+                var tmp: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(c, &tmp) catch continue;
+                try b.insertSlice(ui.arena, pos[cur], tmp[0..n]);
+                pos[cur] += n;
+                err_msg = null;
+            },
+            .backspace => if (!f.check and pos[cur] > 0) {
+                var q = pos[cur] - 1;
+                while (q > 0 and (b.items[q] & 0xC0) == 0x80) q -= 1;
+                b.replaceRange(ui.arena, q, pos[cur] - q, &.{}) catch {};
+                pos[cur] = q;
+                err_msg = null;
+            },
+            .delete => if (!f.check and pos[cur] < b.items.len) {
+                var e = pos[cur] + 1;
+                while (e < b.items.len and (b.items[e] & 0xC0) == 0x80) e += 1;
+                b.replaceRange(ui.arena, pos[cur], e - pos[cur], &.{}) catch {};
+            },
+            .left => if (!f.check and pos[cur] > 0) {
+                pos[cur] -= 1;
+                while (pos[cur] > 0 and (b.items[pos[cur]] & 0xC0) == 0x80) pos[cur] -= 1;
+            },
+            .right => if (!f.check and pos[cur] < b.items.len) {
+                pos[cur] += 1;
+                while (pos[cur] < b.items.len and (b.items[pos[cur]] & 0xC0) == 0x80) pos[cur] += 1;
+            },
+            .home => if (!f.check) {
+                pos[cur] = 0;
+            },
+            .end => if (!f.check) {
+                pos[cur] = b.items.len;
+            },
+            .up, .backtab => if (cur > 0) {
+                cur -= 1;
+            },
+            .down, .tab => if (cur + 1 < fields.len) {
+                cur += 1;
+            },
+            .enter => {
+                var more_text = false;
+                for (fields[cur + 1 ..]) |o| if (!o.check) {
+                    more_text = true;
+                };
+                if (more_text) {
+                    cur += 1;
+                    continue;
+                }
+                // Accept: everything is checked, the first wrong field is shown.
+                for (fields, bufs) |*fd, bf| fd.text = bf.items;
+                var bad: ?usize = null;
+                for (fields, 0..) |fd, i| {
+                    if (fd.check) continue;
+                    if (fd.validate) |v| if (v(fd.text)) |m| {
+                        err_msg = m;
+                        bad = i;
+                        break;
+                    };
+                    if (fd.same_as) |o| if (!std.mem.eql(u8, fd.text, fields[o].text)) {
+                        err_msg = fd.mismatch;
+                        bad = i;
+                        break;
+                    };
+                }
+                if (bad) |i| {
+                    cur = i;
+                    continue;
+                }
+                return true;
+            },
+            .esc => {
+                for (fields, bufs) |*fd, bf| fd.text = bf.items;
+                return false;
+            },
+            else => {},
+        }
+    }
+}
+
 const Scr = enum {
     checks,
     firmware,
@@ -442,7 +593,6 @@ const Scr = enum {
     hostname,
     root_pw,
     user,
-    user_pw,
     timezone,
     keymap,
     network,
@@ -479,6 +629,9 @@ const Draft = struct {
     root_pw: []const u8 = "",
     user: []const u8 = "",
     user_pw: []const u8 = "",
+    /// The first user can use sudo (is in the wheel group) unless unticked.
+    user_admin: bool = true,
+    extra_users: []const answers_mod.ExtraUser = &.{},
     timezone: []const u8 = "UTC",
     keymap: []const u8 = "us",
     packages: []const []const u8 = &.{},
@@ -619,22 +772,10 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                 }
             },
             .root_pw => {
-                if (try screenPassword(ui, "Root password", &d.root_pw)) go = .user;
+                if (try screenRootPassword(ui, &d)) go = .user;
             },
             .user => {
-                while (try input(ui, "User", "Name of the user to create. The user is put in the wheel, video and render groups and can use sudo.", d.user, .{ .validate = userError })) |v| {
-                    if (plan_mod.userTaken(p, v)) {
-                        _ = try message(ui, "User", &.{ui.fmt("The system already has an account or group named {s}. Choose another name.", .{v})}, warn, "Enter: back");
-                    } else {
-                        d.user = v;
-                        go = .user_pw;
-                        break;
-                    }
-                }
-            },
-            .user_pw => {
-                const t = ui.fmt("Password for {s}", .{d.user});
-                if (try screenPassword(ui, t, &d.user_pw)) go = .timezone;
+                if (try screenUsers(ui, p, &d)) go = .timezone;
             },
             .timezone => {
                 while (try input(ui, "Timezone", "A zone name from /usr/share/zoneinfo, for example UTC or Europe/Berlin.", d.timezone, .{ .validate = timezoneError })) |v| {
@@ -1302,13 +1443,94 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     d.mounts = list.items;
 }
 
-fn screenPassword(ui: *Ui, title: []const u8, out: *[]const u8) !bool {
+/// Root's password: two fields on one screen.
+fn screenRootPassword(ui: *Ui, d: *Draft) !bool {
+    var f = [_]Field{
+        .{ .label = "Password", .secret = true, .text = d.root_pw, .validate = nonEmpty },
+        .{ .label = "Confirm", .secret = true, .text = d.root_pw, .same_as = 0, .mismatch = "The two passwords don't match." },
+    };
+    if (!try form(ui, "Root password", "Password of the root account. It can't be empty.", &f, null)) return false;
+    d.root_pw = f[0].text;
+    return true;
+}
+
+/// One user as the form edits it.
+const UserEntry = struct { name: []const u8, pw: []const u8, admin: bool };
+
+/// The name, password and administrator box of one user, on one screen. Null for Esc. `others` are the names of
+/// the other users being made.
+fn userForm(ui: *Ui, p: Probe, title: []const u8, start: UserEntry, others: []const []const u8) !?UserEntry {
+    var f = [_]Field{
+        .{ .label = "Name", .text = start.name, .validate = userError },
+        .{ .label = "Password", .secret = true, .text = start.pw, .validate = nonEmpty },
+        .{ .label = "Confirm", .secret = true, .text = start.pw, .same_as = 1, .mismatch = "The two passwords don't match." },
+        .{ .label = "Administrator (can use sudo)", .check = true, .checked = start.admin },
+    };
+    const intro = "An administrator is in the wheel group and can use sudo. Every user is also in the video, render and other device groups.";
     while (true) {
-        const first = try input(ui, title, "Type the password. It can't be empty.", "", .{ .secret = true, .validate = nonEmpty }) orelse return false;
-        const again = try input(ui, title, "Type it again to confirm.", "", .{ .secret = true, .expect = first, .mismatch = "The two passwords don't match." }) orelse continue;
-        out.* = first;
-        _ = again;
-        return true;
+        if (!try form(ui, title, intro, &f, null)) return null;
+        const name = f[0].text;
+        var other = false;
+        for (others) |o| if (std.mem.eql(u8, o, name)) {
+            other = true;
+        };
+        if (other) {
+            _ = try message(ui, title, &.{ui.fmt("There is already a user {s} here. Choose another name.", .{name})}, warn, "Enter: back");
+        } else if (plan_mod.userTaken(p, name)) {
+            _ = try message(ui, title, &.{ui.fmt("The system already has an account or group named {s}. Choose another name.", .{name})}, warn, "Enter: back");
+        } else return .{ .name = name, .pw = f[1].text, .admin = f[3].checked };
+    }
+}
+
+/// The names of all users but number `skip` (0 is the first user, then the others in order).
+fn otherUserNames(ui: *Ui, d: *const Draft, skip: usize) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (skip != 0 and d.user.len > 0) try out.append(ui.arena, d.user);
+    for (d.extra_users, 1..) |u, i| if (i != skip) try out.append(ui.arena, u.name);
+    return out.items;
+}
+
+/// The first user, and a list to add more users to, change or remove them. True to go on.
+fn screenUsers(ui: *Ui, p: Probe, d: *Draft) !bool {
+    if (d.user.len == 0) {
+        const e = try userForm(ui, p, "First user", .{ .name = "", .pw = "", .admin = true }, &.{}) orelse return false;
+        d.user = e.name;
+        d.user_pw = e.pw;
+        d.user_admin = e.admin;
+    }
+    while (true) {
+        var items: std.ArrayList(Item) = .empty;
+        try items.append(ui.arena, .{ .label = d.user, .detail = if (d.user_admin) "administrator" else "standard user" });
+        for (d.extra_users) |u| try items.append(ui.arena, .{ .label = u.name, .detail = if (u.admin) "administrator" else "standard user" });
+        try items.append(ui.arena, .{ .label = "Add another user", .detail = "" });
+        try items.append(ui.arena, .{ .label = "Continue", .detail = "" });
+        const pick = try menu(ui, "Users", "Enter on a user changes it. Continue when the list is right.", items.items, items.items.len - 1) orelse return false;
+        const n = d.extra_users.len;
+        if (pick == 0) {
+            const e = try userForm(ui, p, "First user", .{ .name = d.user, .pw = d.user_pw, .admin = d.user_admin }, try otherUserNames(ui, d, 0)) orelse continue;
+            d.user = e.name;
+            d.user_pw = e.pw;
+            d.user_admin = e.admin;
+        } else if (pick <= n) {
+            const u = d.extra_users[pick - 1];
+            const act = [_]Item{ .{ .label = "Change" }, .{ .label = "Remove" }, .{ .label = "Back" } };
+            const what = try menu(ui, u.name, "", &act, 0) orelse continue;
+            var list: std.ArrayList(answers_mod.ExtraUser) = .empty;
+            try list.appendSlice(ui.arena, d.extra_users);
+            if (what == 1) {
+                _ = list.orderedRemove(pick - 1);
+            } else if (what == 0) {
+                const e = try userForm(ui, p, u.name, .{ .name = u.name, .pw = u.pw.plain, .admin = u.admin }, try otherUserNames(ui, d, pick)) orelse continue;
+                list.items[pick - 1] = .{ .name = e.name, .pw = .{ .plain = e.pw }, .admin = e.admin };
+            } else continue;
+            d.extra_users = list.items;
+        } else if (pick == n + 1) {
+            const e = try userForm(ui, p, "Another user", .{ .name = "", .pw = "", .admin = false }, try otherUserNames(ui, d, n + 1)) orelse continue;
+            var list: std.ArrayList(answers_mod.ExtraUser) = .empty;
+            try list.appendSlice(ui.arena, d.extra_users);
+            try list.append(ui.arena, .{ .name = e.name, .pw = .{ .plain = e.pw }, .admin = e.admin });
+            d.extra_users = list.items;
+        } else return true;
     }
 }
 
@@ -2061,6 +2283,8 @@ fn buildAnswers(ui: *Ui, d: *const Draft, p: Probe) !answers_mod.Answers {
         .root_pw = .{ .plain = d.root_pw },
         .user = d.user,
         .user_pw = .{ .plain = d.user_pw },
+        .user_admin = d.user_admin,
+        .extra_users = d.extra_users,
         .timezone = d.timezone,
         .keymap = d.keymap,
         .packages = d.packages,
@@ -2139,6 +2363,11 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
     }
     try lines.append(ui.arena, .{ .text = ui.fmt("Boot loader: {s}   Root filesystem: {s}", .{ bl_mod.info(d.bootloader).name, fs_mod.info(d.root_fs).name }) });
     try lines.append(ui.arena, .{ .text = ui.fmt("Hostname: {s}   User: {s}   Timezone: {s}   Keymap: {s}", .{ d.hostname, d.user, d.timezone, d.keymap }) });
+    if (d.extra_users.len > 0) {
+        var names: std.ArrayList(u8) = .empty;
+        for (d.extra_users) |u| try names.print(ui.arena, "{s}{s}", .{ if (names.items.len > 0) ", " else "", u.name });
+        try lines.append(ui.arena, .{ .text = ui.fmt("Other users: {s}", .{names.items}) });
+    }
     try lines.append(ui.arena, .{ .text = "Passwords: root set, user set" });
     if (a.network) |n| {
         switch (n.mode) {
@@ -2671,7 +2900,7 @@ test "full flow, automatic layout, ends at a typed confirmation" {
     const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
-        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{.enter} ++
+        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{ .enter, .enter } ++
         [_]Key{ .enter, .enter, .enter } ++
         testKeys("nvme0n1") ++ [_]Key{.enter};
     var ui = try testUi(gpa, arena, &keys);
@@ -2681,6 +2910,39 @@ test "full flow, automatic layout, ends at a typed confirmation" {
     try std.testing.expectEqualStrings("dakota", done.answers.user);
     try std.testing.expectEqualStrings("rootpw", done.answers.root_pw.plain);
     try std.testing.expect(done.plan.steps.len > 20);
+}
+
+test "users: the first is an administrator; another user is added, standard or ticked" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try loadFixture(arena, "uefi-nvme-blank.json");
+    // Users list: Up to "Add another user". Bob: name, password, confirm; Enter. Carol: the same, then Down to the box,
+    // Space ticks it, Enter. Then Continue.
+    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
+        testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
+        testKeys("dakota") ++ [_]Key{.enter} ++
+        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{.enter} ++
+        [_]Key{ .up, .enter } ++
+        testKeys("bob") ++ [_]Key{.enter} ++ testKeys("bobpw") ++ [_]Key{.enter} ++ testKeys("bobpw") ++ [_]Key{.enter} ++
+        [_]Key{ .up, .enter } ++
+        testKeys("carol") ++ [_]Key{.enter} ++ testKeys("carolpw") ++ [_]Key{.enter} ++ testKeys("carolpw") ++ [_]Key{ .down, .{ .char = ' ' }, .enter } ++
+        [_]Key{ .enter, .enter, .enter, .enter } ++
+        testKeys("nvme0n1") ++ [_]Key{.enter};
+    var ui = try testUi(gpa, arena, &keys);
+    defer ui.screen.deinit(gpa);
+    const done = (try run(&ui, p, .{ .is_root = true, .dry_run = true, .ids = test_ids })).?;
+    try std.testing.expect(done.answers.user_admin);
+    try std.testing.expectEqual(@as(usize, 2), done.answers.extra_users.len);
+    try std.testing.expectEqualStrings("bob", done.answers.extra_users[0].name);
+    try std.testing.expect(!done.answers.extra_users[0].admin);
+    try std.testing.expectEqualStrings("carolpw", done.answers.extra_users[1].pw.plain);
+    try std.testing.expect(done.answers.extra_users[1].admin);
+    var out: Io.Writer.Allocating = .init(arena);
+    try done.plan.writeDryRun(&out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "useradd -R /run/dkrescue-install/target -m -G wheel,video,render") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "-G video,render") != null);
 }
 
 test "Esc goes back one screen at a time" {
@@ -2726,7 +2988,7 @@ test "choosing BIOS on a UEFI boot makes a BIOS install and says so" {
     const keys = [_]Key{ .enter, .down, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
-        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{.enter} ++
+        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{ .enter, .enter } ++
         [_]Key{ .enter, .enter, .enter } ++
         testKeys("nvme0n1") ++ [_]Key{.enter};
     var ui = try testUi(gpa, arena, &keys);
@@ -2835,7 +3097,7 @@ test "full flow with services, ssh and network screens: manual network, key past
     const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++ testKeys("lab.test") ++ [_]Key{.enter} ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
-        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{.enter} ++
+        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{ .enter, .enter } ++
         [_]Key{ .enter, .enter } ++
         downs(2) ++ [_]Key{.enter} ++
         [_]Key{ .down, .enter } ++ downs(11) ++ [_]Key{.enter} ++
