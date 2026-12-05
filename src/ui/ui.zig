@@ -164,6 +164,15 @@ pub const Item = struct {
 
 /// A list to choose from. Returns the index, or null for Esc.
 pub fn menu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize) !?usize {
+    return menuEx(ui, title, intro, items, start, false);
+}
+
+/// `menu` for tick lists: Space picks the highlighted item as well as Enter.
+pub fn tickMenu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize) !?usize {
+    return menuEx(ui, title, intro, items, start, true);
+}
+
+fn menuEx(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize, space_picks: bool) !?usize {
     var cur: usize = start;
     if (cur >= items.len or !items[cur].enabled) {
         cur = 0;
@@ -171,7 +180,7 @@ pub fn menu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, 
     }
     var top: usize = 0;
     while (true) {
-        const r = ui.frame(title, "Up/Down: move   Enter: choose   Esc: back");
+        const r = ui.frame(title, if (space_picks) "Up/Down: move   Space: tick   Enter: choose   Esc: back" else "Up/Down: move   Enter: choose   Esc: back");
         var y = r.y;
         const intro_lines = try wrap(ui.arena, intro, @intCast(r.w));
         for (intro_lines) |l| {
@@ -239,6 +248,7 @@ pub fn menu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, 
             // `cur` is past the end when nothing can be chosen (no usable disk).
             .enter => if (cur < items.len and items[cur].enabled) return cur,
             .esc => return null,
+            .char => |c| if (space_picks and c == ' ' and cur < items.len and items[cur].enabled) return cur,
             else => {},
         }
     }
@@ -474,6 +484,10 @@ const Draft = struct {
     packages: []const []const u8 = &.{},
     keep_repo: bool = false,
     trust_medium_key: bool = false,
+    /// Packages and the upgrade come from the live system's repositories, over the network.
+    online: bool = false,
+    /// Upgrade what the image installed before adding packages.
+    upgrade: bool = false,
     /// Per probe service: switched on at boot (starts as the image has it).
     svc_on: []bool = &.{},
     ssh: ?answers_mod.Ssh = null,
@@ -651,10 +665,10 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                 if (try screenOther(ui, &d)) go = next(ui, p, &d, .other);
             },
             .repo_pick => {
-                if (try screenRepoPick(ui, &p, env, &d)) go = if (p.repo != null) .packages else .summary;
+                if (try screenRepoPick(ui, &p, env, &d)) go = if (p.repo != null or d.online) .packages else .summary;
             },
             .packages => {
-                if (try screenPackages(ui, p.repo.?, &d)) go = .summary;
+                if (try screenPackages(ui, p.repo, &d)) go = .summary;
             },
             .summary => {
                 if (try screenSummary(ui, p, env, &d)) |done| return done;
@@ -686,9 +700,10 @@ fn next(ui: *Ui, p: Probe, d: *Draft, from: Scr) Scr {
             },
             .other => if (p.selinux) return cur,
             .repo_pick => {
-                if (p.repo != null) return .packages;
+                const online = liveOnline(ui);
+                if (p.repo != null and !online) return .packages;
                 const cands = probe_mod.repoCandidates(ui.arena, p, if (d.disk) |dk| dk.name else "") catch return .summary;
-                if (cands.len > 0) return cur;
+                if (cands.len > 0 or online or p.repo != null) return cur;
             },
             else => return cur,
         }
@@ -1302,24 +1317,48 @@ fn screenPassword(ui: *Ui, title: []const u8, out: *[]const u8) !bool {
 fn screenRepoPick(ui: *Ui, p: *Probe, env: Env, d: *Draft) !bool {
     _ = env;
     const cands = try probe_mod.repoCandidates(ui.arena, p.*, if (d.disk) |dk| dk.name else "");
+    const online = liveOnline(ui);
     while (true) {
         var items: std.ArrayList(Item) = .empty;
         try items.append(ui.arena, .{ .label = "No extra packages", .detail = "install the system as it is" });
+        // A repository already found (--repo, or a mounted disc) comes first.
+        const have: usize = if (p.repo != null) 1 else 0;
+        if (p.repo) |r| try items.append(ui.arena, .{ .label = ui.fmt("Use {s}", .{r.root}), .detail = "the repository already mounted" });
         for (cands) |c| {
             try items.append(ui.arena, .{
                 .label = c.path,
                 .detail = ui.fmt("{s}  {s}  {s}", .{ c.fstype, c.label orelse "", fmtSize(ui.arena, c.size) }),
             });
         }
-        const pick = try menu(ui, "Package repository", "Extra packages can be installed from a repository disc or USB stick (apks/<arch>/ with a signed index). Choose the device that holds it; it is mounted read-only at " ++ probe_mod.repo_mount_point ++ ". The target disk is never offered.", items.items, 0) orelse return false;
+        try items.append(ui.arena, .{
+            .label = "Online repositories",
+            .detail = if (online) "the live system's own repositories, over the network" else "needs a network connection on the live system (set it up on the network screen)",
+            .enabled = online,
+        });
+        const pick = try menu(ui, "Package source", "Extra packages, and an upgrade of the installed system, come from a repository: a disc or USB stick (apks/<arch>/ with a signed index, mounted read-only at " ++ probe_mod.repo_mount_point ++ "), or the live system's own repositories when it is online. The target disk is never offered.", items.items, 0) orelse return false;
         if (pick == 0) {
             dropRepo(ui, p, d);
+            d.online = false;
+            d.upgrade = false;
+            d.packages = &.{};
+            return true;
+        }
+        if (have == 1 and pick == 1) {
+            d.online = false;
+            return true;
+        }
+        if (pick == items.items.len - 1) {
+            dropRepo(ui, p, d);
+            d.online = true;
+            d.keep_repo = false;
+            d.trust_medium_key = false;
             return true;
         }
         dropRepo(ui, p, d);
-        const c = cands[pick - 1];
+        d.online = false;
+        const c = cands[pick - 1 - have];
         if (mountRepo(ui, p, c.path)) |why| {
-            _ = try message(ui, "Package repository", &.{ui.fmt("{s}: {s}", .{ c.path, why })}, warn, "Enter: back");
+            _ = try message(ui, "Package source", &.{ui.fmt("{s}: {s}", .{ c.path, why })}, warn, "Enter: back");
             continue;
         }
         return true;
@@ -1336,6 +1375,13 @@ fn dropRepo(ui: *Ui, p: *Probe, d: *Draft) void {
     d.packages = &.{};
     d.keep_repo = false;
     d.trust_medium_key = false;
+    d.upgrade = false;
+}
+
+/// The live system has a network route, so its own repositories can be tried.
+fn liveOnline(ui: *Ui) bool {
+    const io = ui.io orelse return false;
+    return probe_mod.liveOnline(ui.arena, io);
 }
 
 /// Where a disc or stick with a key file is mounted; not the repository's mount point, which
@@ -1373,25 +1419,14 @@ fn packageError(s: []const u8) ?[]const u8 {
     return null;
 }
 
-/// "Additional packages from <repo>": the sets from the medium to tick, or a
-/// free-text list when it has none. Empty means none.
-fn screenPackages(ui: *Ui, repo: probe_mod.Repo, d: *Draft) !bool {
-    const title = ui.fmt("Additional packages from {s}", .{repo.root});
-    if (repo.sets.len == 0) {
-        while (true) {
-            const typed = try input(ui, title, "This repository has no package sets. Type the names of the packages to install, separated by spaces, or leave empty for none.", try std.mem.join(ui.arena, " ", d.packages), .{ .validate = packageError }) orelse return false;
-            var list: std.ArrayList([]const u8) = .empty;
-            var it = std.mem.tokenizeAny(u8, typed, " \t,");
-            while (it.next()) |t| try list.append(ui.arena, t);
-            d.packages = list.items;
-            if (list.items.len == 0) return true;
-            if (!try screenTrustKey(ui, repo, d)) continue;
-            if (try screenKeepRepo(ui, d)) return true;
-        }
-    }
-    const ticked = try ui.arena.alloc(bool, repo.sets.len);
+/// "Packages and upgrade": the sets from the medium to tick, other packages by name, and whether to
+/// upgrade the installed system. `repo` is null for the online source. Nothing ticked: nothing done.
+fn screenPackages(ui: *Ui, repo: ?probe_mod.Repo, d: *Draft) !bool {
+    const sets: []const probe_mod.PackageSet = if (repo) |r| (if (d.online) &.{} else r.sets) else &.{};
+    const title = if (d.online or repo == null) "Packages and upgrade (online)" else ui.fmt("Packages and upgrade from {s}", .{repo.?.root});
+    const ticked = try ui.arena.alloc(bool, sets.len);
     // A set stays ticked when this screen is come back to.
-    for (repo.sets, ticked) |set, *t| {
+    for (sets, ticked) |set, *t| {
         t.* = set.packages.len > 0;
         for (set.packages) |want| {
             const chosen = for (d.packages) |have| {
@@ -1400,28 +1435,64 @@ fn screenPackages(ui: *Ui, repo: probe_mod.Repo, d: *Draft) !bool {
             if (!chosen) t.* = false;
         }
     }
+    // What was typed: the chosen packages that no ticked set accounts for.
+    var extra: std.ArrayList([]const u8) = .empty;
+    for (d.packages) |have| {
+        const in_set = for (sets, ticked) |set, t| {
+            if (!t) continue;
+            const hit = for (set.packages) |w| {
+                if (std.mem.eql(u8, w, have)) break true;
+            } else false;
+            if (hit) break true;
+        } else false;
+        if (!in_set) try extra.append(ui.arena, have);
+    }
+    var upgrade = d.upgrade;
     var cur: usize = 0;
     while (true) {
         var items: std.ArrayList(Item) = .empty;
-        for (repo.sets, 0..) |set, i| {
+        for (sets, 0..) |set, i| {
             try items.append(ui.arena, .{
                 .label = ui.fmt("[{c}] {s}", .{ @as(u8, if (ticked[i]) 'x' else ' '), set.name }),
                 .detail = set.description,
             });
         }
-        try items.append(ui.arena, .{ .label = "Done", .detail = "install the ticked sets (none ticked: no extra packages)" });
-        const pick = try menu(ui, title, "Enter ticks or unticks a set. Choose Done when finished.", items.items, cur) orelse return false;
+        const typed = try std.mem.join(ui.arena, " ", extra.items);
+        try items.append(ui.arena, .{ .label = "Other packages by name...", .detail = if (typed.len > 0) typed else "type package names" });
+        try items.append(ui.arena, .{
+            .label = ui.fmt("[{c}] Upgrade the installed system", .{@as(u8, if (upgrade) 'x' else ' ')}),
+            .detail = "bring everything the image installed up to this repository's versions, before adding packages",
+        });
+        try items.append(ui.arena, .{ .label = "Done", .detail = "nothing ticked: no extra packages and no upgrade" });
+        const pick = try tickMenu(ui, title, "Space ticks or unticks (Enter works too). Choose Done when finished.", items.items, cur) orelse return false;
         cur = pick;
-        if (pick < repo.sets.len) {
+        if (pick < sets.len) {
             ticked[pick] = !ticked[pick];
             continue;
         }
+        if (pick == sets.len) {
+            const v = try input(ui, "Other packages", "Package names, separated by spaces. Leave empty for none.", typed, .{ .validate = packageError }) orelse continue;
+            extra.clearRetainingCapacity();
+            var it = std.mem.tokenizeAny(u8, v, " \t,");
+            while (it.next()) |t| try extra.append(ui.arena, t);
+            continue;
+        }
+        if (pick == sets.len + 1) {
+            upgrade = !upgrade;
+            continue;
+        }
         var list: std.ArrayList([]const u8) = .empty;
-        for (repo.sets, 0..) |set, i| if (ticked[i]) try list.appendSlice(ui.arena, set.packages);
+        for (sets, 0..) |set, i| if (ticked[i]) try list.appendSlice(ui.arena, set.packages);
+        try list.appendSlice(ui.arena, extra.items);
         d.packages = list.items;
-        if (list.items.len == 0) return true;
-        if (!try screenTrustKey(ui, repo, d)) continue;
-        if (try screenKeepRepo(ui, d)) return true;
+        d.upgrade = upgrade;
+        if (list.items.len == 0 and !upgrade) return true;
+        if (repo) |r| if (!d.online) {
+            if (!try screenTrustKey(ui, r, d)) continue;
+            if (try screenKeepRepo(ui, d)) return true;
+            continue;
+        };
+        return true;
     }
 }
 
@@ -1466,7 +1537,7 @@ fn optIpError(s: []const u8) ?[]const u8 {
 
 fn dnsError(s: []const u8) ?[]const u8 {
     var it = std.mem.tokenizeAny(u8, s, " \t,");
-    while (it.next()) |t| if (!answers_mod.validIp(t)) return "Not a list of IP addresses (separated by spaces).";
+    while (it.next()) |t| if (!answers_mod.validIp(t)) return "Not a list of IP addresses (separated by spaces or commas).";
     return null;
 }
 
@@ -1634,7 +1705,7 @@ fn screenNetwork(ui: *Ui, p: *Probe, d: *Draft) !bool {
             },
             2 => {
                 const joined = try std.mem.join(ui.arena, " ", net.dns);
-                const v = try input(ui, "DNS servers", "DNS servers for these connections, IPv4 or IPv6, separated by spaces. Leave empty to take them from DHCP.", joined, .{ .validate = dnsError }) orelse {
+                const v = try input(ui, "DNS servers", "DNS servers for these connections, IPv4 or IPv6, all on this line, separated by a space or comma (e.g. 8.8.8.8 8.8.4.4). Leave empty to take them from DHCP.", joined, .{ .validate = dnsError }) orelse {
                     // With no wired interface, step 1 asks nothing and would come straight back.
                     var any_wired = false;
                     for (p.net_ifaces) |ifc| any_wired = any_wired or !ifc.wireless;
@@ -1668,7 +1739,7 @@ fn screenNetwork(ui: *Ui, p: *Probe, d: *Draft) !bool {
             else => { // WiFi
                 var items: std.ArrayList(Item) = .empty;
                 try items.append(ui.arena, .{ .label = "No WiFi", .detail = "skip" });
-                try items.append(ui.arena, .{ .label = "Type the network name", .detail = "a hidden network, or one not listed" });
+                try items.append(ui.arena, .{ .label = "Add a hidden network", .detail = "type the name of a network that does not broadcast it" });
                 const found = try scanWifi(ui, p.*);
                 for (found) |n| try items.append(ui.arena, .{ .label = n });
                 const pick = try menu(ui, "WiFi", "Connect to a wireless network. Networks in range are listed when the live system can scan.", items.items, 0) orelse {
@@ -1684,10 +1755,9 @@ fn screenNetwork(ui: *Ui, p: *Probe, d: *Draft) !bool {
                 var hidden = false;
                 const ssid = if (pick == 1) blk: {
                     hidden = true;
-                    break :blk try input(ui, "WiFi name", "The network name (SSID).", "", .{ .validate = ssidError }) orelse continue;
+                    break :blk try input(ui, "Hidden network", "The network name (SSID), exactly as it is set on the router.", "", .{ .validate = ssidError }) orelse continue;
                 } else found[pick - 2];
                 const psk = try input(ui, ui.fmt("Passphrase for {s}", .{ssid}), "The WPA passphrase (8-63 characters). It is never shown or logged.", "", .{ .secret = true, .validate = pskError }) orelse continue;
-                if (pick != 1) hidden = (try yesNo(ui, "Hidden network", "Is this network hidden (does it not announce its name)?", "hidden", "visible", false)) orelse continue;
                 const wf: answers_mod.Wifi = .{ .ssid = ssid, .psk = psk, .hidden = hidden };
                 if (try yesNo(ui, "Test the connection", "Try to connect now, on the live system?", "test it", "skip the test", false) orelse false) {
                     _ = try message(ui, "WiFi test", &.{testWifi(ui, wf)}, normal, "Enter: continue");
@@ -1726,12 +1796,13 @@ fn serviceItems(ui: *Ui, p: Probe, d: *Draft) ![]const Item {
 fn screenServices(ui: *Ui, p: Probe, d: *Draft) !bool {
     if (d.svc_on.len != p.services.len) {
         d.svc_on = try ui.arena.alloc(bool, p.services.len);
-        for (p.services, 0..) |sv, i| d.svc_on[i] = sv.enabled;
+        // Interface names stay the same from one boot to the next only if udev-persist-net runs, so it starts ticked.
+        for (p.services, 0..) |sv, i| d.svc_on[i] = sv.enabled or (std.mem.eql(u8, sv.name, "udev-persist-net") and !sv.core and sv.missing_dep == null);
     }
     var cur: usize = 0;
     while (true) {
         const items = try serviceItems(ui, p, d);
-        const pick = try menu(ui, "Services", "Services started at boot. Enter ticks or unticks one. Servers that listen on the network are marked; they stay as the image has them unless you change them.", items, cur) orelse return false;
+        const pick = try tickMenu(ui, "Services", "Services started at boot. Space ticks or unticks one (Enter works too). Servers that listen on the network are marked; they stay as the image has them unless you change them.", items, cur) orelse return false;
         cur = pick;
         if (pick == p.services.len) return true;
         d.svc_on[pick] = !d.svc_on[pick];
@@ -1971,6 +2042,8 @@ fn buildAnswers(ui: *Ui, d: *const Draft, p: Probe) !answers_mod.Answers {
         .packages = d.packages,
         .keep_repo = d.keep_repo,
         .trust_medium_key = d.trust_medium_key,
+        .upgrade = d.upgrade,
+        .online = d.online,
     };
 }
 
@@ -2072,8 +2145,10 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
     if (a.ntp) |v| try lines.append(ui.arena, .{ .text = ui.fmt("NTP: {s}", .{if (v) "on" else "off"}) });
     if (a.firewall) |v| try lines.append(ui.arena, .{ .text = ui.fmt("Firewall: {s}", .{if (v) "on" else "off"}) });
     if (a.selinux) |m| try lines.append(ui.arena, .{ .text = ui.fmt("SELinux mode: {s}", .{@tagName(m)}) });
+    const pkg_from: []const u8 = if (d.online) "the online repositories" else if (p.repo) |r| r.root else "?";
+    if (d.upgrade) try lines.append(ui.arena, .{ .text = ui.fmt("Upgrade the installed system from {s}", .{pkg_from}) });
     if (d.packages.len > 0) {
-        try lines.append(ui.arena, .{ .text = ui.fmt("Extra packages: {d} from {s}{s}", .{ d.packages.len, if (p.repo) |r| r.root else "?", if (d.keep_repo) " (repository kept, commented out)" else "" }) });
+        try lines.append(ui.arena, .{ .text = ui.fmt("Extra packages: {d} from {s}{s}", .{ d.packages.len, pkg_from, if (d.keep_repo and !d.online) " (repository kept, commented out)" else "" }) });
     }
     try lines.append(ui.arena, if (d.force_bios)
         .{ .text = "Firmware: BIOS (your choice; the live system booted with UEFI)", .attr = warn }

@@ -275,6 +275,9 @@ const network_services = [_][]const u8{
 };
 
 /// Services the system needs to boot and log in.
+/// Live-medium services that never belong on an installed system: not listed, so they can't be enabled
+/// (the plan still removes them from the copy).
+const hidden_services = [_][]const u8{"dkinstall-auto"};
 const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "syslogd", "dbus", "seatd", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "fsck", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw", "rootfscheck", "auxfscheck", "dbus-prepare", "sshd-keys", "hwclock" };
 
 fn inList(list: []const []const u8, name: []const u8) bool {
@@ -365,7 +368,7 @@ pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error!
             for (out.items) |o| if (std.mem.eql(u8, o.name, e.name)) {
                 dup = true;
             };
-            if (dup) continue;
+            if (dup or inList(&hidden_services, e.name)) continue;
             const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dd.path, e.name });
             const label = if (readIn(arena, io, root, path)) |t| try arena.dupe(u8, serviceLabel(t)) else "";
             const link = try std.fmt.allocPrint(arena, "{s}/etc/dinit.d/boot.d/{s}", .{ root, e.name });
@@ -962,6 +965,7 @@ fn fixtureServices(arena: Allocator, v: ?json.Value) ![]const Service {
         if (it != .object) continue;
         const o = it.object;
         const name = str(o.get("name")) orelse continue;
+        if (inList(&hidden_services, name)) continue;
         try out.append(arena, .{
             .name = name,
             .label = str(o.get("label")) orelse "",
@@ -976,6 +980,38 @@ fn fixtureServices(arena: Allocator, v: ?json.Value) ![]const Service {
 }
 
 // ---------------------------------------------------------------- live
+
+/// Whether `route` (the text of /proc/net/route) has a default route that is up.
+pub fn hasDefaultRoute(route: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, route, '\n');
+    _ = lines.next(); // header
+    while (lines.next()) |line| {
+        var f = std.mem.tokenizeAny(u8, line, " \t");
+        _ = f.next() orelse continue; // Iface
+        const dest = f.next() orelse continue;
+        _ = f.next() orelse continue; // Gateway
+        const flags = f.next() orelse continue;
+        const fl = std.fmt.parseInt(u32, flags, 16) catch continue;
+        if (std.mem.eql(u8, dest, "00000000") and fl & 1 != 0) return true;
+    }
+    return false;
+}
+
+/// The live system has an IPv4 default route, so its own repositories can be reached. (A route
+/// is not a connection, but a package fetch that fails only costs a warning.)
+pub fn liveOnline(arena: Allocator, io: Io) bool {
+    const text = readStreaming(arena, io, "/proc/net/route", 1 << 16) catch return false;
+    return hasDefaultRoute(text);
+}
+
+test "a default route that is up means online" {
+    const up = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+    try std.testing.expect(hasDefaultRoute(up));
+    const local = "Iface\tDestination\tGateway \tFlags\nlo\t0000A8C0\t00000000\t0001\n";
+    try std.testing.expect(!hasDefaultRoute(local));
+    const down = "Iface\tDestination\tGateway \tFlags\neth0\t00000000\t0100A8C0\t0002\n";
+    try std.testing.expect(!hasDefaultRoute(down));
+}
 
 const lsblk_columns = "NAME,PATH,TYPE,SIZE,MODEL,TRAN,RO,PTTYPE,FSTYPE,LABEL,UUID,PARTUUID,PARTTYPE,MOUNTPOINTS";
 

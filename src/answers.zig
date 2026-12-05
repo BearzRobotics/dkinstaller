@@ -15,7 +15,8 @@
 //!                   allow_lockout
 //!     [network]     mode, copy, dns = [..], search, wifi_ssid, wifi_psk, wifi_hidden,
 //!                   and one [[network.iface]] (name, kind, address, gateway) per interface
-//!     [packages]    install = ["name"], keep_repo, trust_medium_key
+//!     [packages]    install = ["name"], keep_repo, trust_medium_key,
+//!                   upgrade, online
 //!     [post]        commands = ["sh -c command", ...]
 //!
 //! Passwords are crypt(3) hashes, never plain text. Unknown sections and keys
@@ -254,6 +255,11 @@ pub const Answers = struct {
     keep_repo: bool = false,
     /// Accept a repository signed with a key the system does not already trust.
     trust_medium_key: bool = false,
+    /// Upgrade everything already installed from the repository, before the packages are added.
+    upgrade: bool = false,
+    /// Take the packages (and the upgrade) from the live system's own repositories over the
+    /// network, not from a medium. Needs a working network on the live system.
+    online: bool = false,
 };
 
 /// Where and why parsing failed.
@@ -490,10 +496,12 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     }
 
     if (try p.section(root, "packages")) |t| {
-        try p.only(t, &.{ "install", "keep_repo", "trust_medium_key" }, "packages");
+        try p.only(t, &.{ "install", "keep_repo", "trust_medium_key", "upgrade", "online" }, "packages");
         a.packages = try p.strings(t, "packages", "install", validPackageName, "invalid package name");
         if (try p.boolean(t, "packages", "keep_repo")) |v| a.keep_repo = v;
         if (try p.boolean(t, "packages", "trust_medium_key")) |v| a.trust_medium_key = v;
+        if (try p.boolean(t, "packages", "upgrade")) |v| a.upgrade = v;
+        if (try p.boolean(t, "packages", "online")) |v| a.online = v;
     }
 
     if (try p.section(root, "post")) |t| {
@@ -725,7 +733,10 @@ test "parse the packages section" {
     const a = try parse(arena_state.allocator(), base, &diag);
     try std.testing.expectEqual(@as(usize, 3), a.packages.len);
     try std.testing.expectEqualStrings("htop", a.packages[1]);
-    try std.testing.expect(a.keep_repo);
+    try std.testing.expect(a.keep_repo and !a.upgrade and !a.online);
+    const online = try std.mem.concat(arena_state.allocator(), u8, &.{ base, "\nupgrade = true\nonline = true\n" });
+    const o = try parse(arena_state.allocator(), online, &diag);
+    try std.testing.expect(o.upgrade and o.online);
     // Well-formed TOML with a name apk would read as an option.
     const bad = try std.mem.replaceOwned(u8, arena_state.allocator(), base, "\"htop\"", "\"--root=/\"");
     try std.testing.expectError(error.BadAnswers, parse(arena_state.allocator(), bad, &diag));

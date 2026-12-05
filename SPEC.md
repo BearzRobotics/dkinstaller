@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.4). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.5). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -40,7 +40,7 @@ halfway, the log shows exactly where, and the rest can be finished by hand.
   installing, 5.3.6, uses only space that is already unused).
 - Encrypted root, LVM or RAID as the install target.
 - A graphical installer.
-- Network installs. The install is offline: the system comes from the live medium, and extra packages (5.8) from the live medium or a mounted package repository (a disc or USB stick). Nothing is downloaded. (WiFi and DHCP settings written to the new system, 5.9, are configuration, not a download.)
+- Network installs. The system itself comes from the live medium. Extra packages and an upgrade (5.10) come from a mounted package repository (a disc or USB stick) or, only when the user chooses it and the live system is online, from the live system's own repositories. (WiFi and DHCP settings written to the new system, 5.9, are configuration, not a download.)
 
 ## 3. Constraints
 
@@ -68,7 +68,7 @@ DKRescue's CONSTRAINTS.md applies, and these follow from it:
   screen (5.5) is confirmed by typing the disk's name.
 - **The live disc is never offered as a target,** nor is any disk with a
   mounted partition.
-- **Offline.** Everything comes from the live medium, or from a package repository medium the user has mounted (5.8).
+- **Offline by default.** The system comes from the live medium; packages from a repository medium the user has mounted (5.10). The network is used only when the user picks *Online repositories* (or `[packages] online = true`), and then only for apk.
 - **Static.** On musl, `dkrescue-install` is one statically linked binary.
 - **Runs on baseline x86-64**, like everything else on the disc.
 
@@ -596,8 +596,14 @@ an error if it is missing or has no layout), else the first of
 that has the layout. If none is mounted, the *Package repository* screen
 lists block devices (iso9660, vfat, ext4, exfat; not the target disk, not
 the live medium, not mounted) and mounts the chosen one read-only at
-`/mnt/cdrom`. The *Additional packages* screen ticks sets, or takes
-package names when the medium has no set list, and asks whether to keep
+`/mnt/cdrom`. The *Package source* screen also offers *Online repositories* when the live
+system has a default route: apk then uses the live `/etc/apk/repositories` and
+`/etc/apk/keys` (`[packages] online = true`; nothing is kept). The *Packages and
+upgrade* screen ticks sets, takes other package names, and ticks *Upgrade the
+installed system* (`[packages] upgrade = true`): `apk upgrade` runs before the
+add, before the initramfs and boot loader, and a step then keeps the kernel's
+file names the boot loader was planned with (a copy of the new image and a link for
+its modules) if the upgrade changed the kernel. It asks whether to keep
 the repository: if so a commented-out line is appended to the new
 system's `/etc/apk/repositories` with an explanation. The step runs after
 the system copy and before the bootloader:

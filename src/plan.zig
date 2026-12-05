@@ -750,7 +750,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try b.cmd("Install the sudo policy", &.{ "mv", "-f", sudo_new, target ++ "/etc/sudoers.d/00-wheel" });
 
     // 7b. Extra packages from a repository medium
-    try planRepoPackages(b, p, a);
+    try planRepoPackages(b, p, a, kernel);
 
     // 7c. Services, SSH, NTP, firewall
     try planConfig(b, p, a);
@@ -1401,53 +1401,94 @@ fn planNetwork(b: *Builder, p: Probe, a: Answers, ids: files.Ids) BuildError!voi
 
 /// Extra packages from the repository medium: `apk --root` with only that
 /// repository, offline. Failure is a warning (the base system is complete).
-fn planRepoPackages(b: *Builder, p: Probe, a: Answers) BuildError!void {
-    if (a.packages.len == 0) {
+fn planRepoPackages(b: *Builder, p: Probe, a: Answers, kernel: []const u8) BuildError!void {
+    if (a.packages.len == 0 and !a.upgrade) {
         // Nothing to install, but a medium the screens mounted is still to be let go.
         if (p.repo) |r| if (r.mounted_dev != null) try unmountRepo(b, r.root);
         return;
     }
-    const repo = p.repo orelse return b.refuse("packages were chosen but no repository medium was found (--repo PATH, or mount one at /mnt/cdrom)", .{});
     for (a.packages) |name| {
         if (!answers_mod.validPackageName(name)) return b.refuse("invalid package name: {s}", .{name});
     }
     const arena = b.arena;
-    if (repo.keys.len > 0 and !repo.keys_trusted and !a.trust_medium_key) {
-        return b.refuse("the repository's signing key ({s}) is not one the system already trusts, so the medium only vouches for itself; set [packages] trust_medium_key = true to use it anyway", .{repo.keys[0]});
-    }
-    const keys_dir = target ++ "/etc/apk/keys";
-    // The new system goes on trusting the key only if the repository is kept.
-    if (repo.keys.len > 0 and a.keep_repo) {
-        try b.cmd("Create the apk key directory", &.{ "mkdir", "-p", keys_dir });
-        var cp: std.ArrayList([]const u8) = .empty;
-        try cp.append(arena, "cp");
-        try cp.appendSlice(arena, repo.keys);
-        try cp.append(arena, keys_dir);
-        try b.cmd("Trust the repository's signing key", cp.items);
-    }
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ "apk", "--root", target, "--no-network", "--no-progress", "--repositories-file", "/dev/null", "--repository", try repo.apkArg(arena) });
-    if (repo.key_dir) |kd| try argv.appendSlice(arena, &.{ "--keys-dir", kd });
-    try argv.append(arena, "add");
-    try argv.appendSlice(arena, a.packages);
-    try b.steps.append(arena, .{
-        .desc = try b.fmt("Install {d} extra package(s) from {s}", .{ a.packages.len, repo.root }),
-        .action = .{ .command = .{ .argv = argv.items } },
-        .soft = true,
-    });
-    if (a.keep_repo) {
-        const rel = if (repo.rel_dir.len > 0) repo.rel_dir else try b.fmt("apks/{s}", .{probe_mod.repoArch()});
-        const line = try b.fmt(
-            \\
-            \\# The installation medium's repository, kept by the installer. Mount the
-            \\# disc or stick at /mnt/cdrom, remove the "#" and run `apk update` to use it.
-            \\#/mnt/cdrom/{s}{s}
-            \\
-        , .{ rel, if (std.mem.eql(u8, repo.index, "Packages.adb")) "/Packages.adb" else "" });
-        try b.cmdStdin("Keep the repository (commented out) in the new system", &.{ "tee", "-a", target ++ "/etc/apk/repositories" }, line, false);
+    var from: []const u8 = undefined;
+    var repo_kept: ?probe_mod.Repo = null;
+    if (a.online) {
+        // The live system's own repositories and keys, over the network.
+        try argv.appendSlice(arena, &.{ "apk", "--root", target, "--no-progress", "--no-cache", "--repositories-file", "/etc/apk/repositories", "--keys-dir", "/etc/apk/keys" });
+        from = "the live system's repositories (online)";
+    } else {
+        const repo = p.repo orelse return b.refuse("packages were chosen but no repository medium was found (--repo PATH, or mount one at /mnt/cdrom), and [packages] online is not set", .{});
+        if (repo.keys.len > 0 and !repo.keys_trusted and !a.trust_medium_key) {
+            return b.refuse("the repository's signing key ({s}) is not one the system already trusts, so the medium only vouches for itself; set [packages] trust_medium_key = true to use it anyway", .{repo.keys[0]});
+        }
+        const keys_dir = target ++ "/etc/apk/keys";
+        // The new system goes on trusting the key only if the repository is kept.
+        if (repo.keys.len > 0 and a.keep_repo) {
+            try b.cmd("Create the apk key directory", &.{ "mkdir", "-p", keys_dir });
+            var cp: std.ArrayList([]const u8) = .empty;
+            try cp.append(arena, "cp");
+            try cp.appendSlice(arena, repo.keys);
+            try cp.append(arena, keys_dir);
+            try b.cmd("Trust the repository's signing key", cp.items);
+        }
+        try argv.appendSlice(arena, &.{ "apk", "--root", target, "--no-network", "--no-progress", "--repositories-file", "/dev/null", "--repository", try repo.apkArg(arena) });
+        if (repo.key_dir) |kd| try argv.appendSlice(arena, &.{ "--keys-dir", kd });
+        from = repo.root;
+        repo_kept = repo;
     }
-    if (repo.mounted_dev) |_| try unmountRepo(b, repo.root);
+    // A medium the screens mounted but the install doesn't use is still to be let go.
+    if (a.online) if (p.repo) |r| if (r.mounted_dev != null) try unmountRepo(b, r.root);
+    const base = argv.items;
+    if (a.upgrade) {
+        try b.steps.append(arena, .{
+            .desc = try b.fmt("Upgrade the installed system from {s}", .{from}),
+            .action = .{ .command = .{ .argv = try std.mem.concat(arena, []const u8, &.{ base, &.{"upgrade"} }) } },
+            .soft = true,
+        });
+        // The boot loader and the initramfs are planned for the kernel the image shipped. If the upgrade
+        // brought another, the old names point at it: a copy of the image and a link for the modules.
+        try b.steps.append(arena, .{
+            .desc = "Keep the kernel's file names the boot loader is set up with, if the upgrade changed the kernel",
+            .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "sh", "-c", keep_kernel_name, "sh", target, kernel["vmlinuz-".len..] }) } },
+            .soft = true,
+        });
+    }
+    if (a.packages.len > 0) {
+        try b.steps.append(arena, .{
+            .desc = try b.fmt("Install {d} extra package(s) from {s}", .{ a.packages.len, from }),
+            .action = .{ .command = .{ .argv = try std.mem.concat(arena, []const u8, &.{ base, &.{"add"}, a.packages }) } },
+            .soft = true,
+        });
+    }
+    if (repo_kept) |repo| {
+        if (a.keep_repo) {
+            const rel = if (repo.rel_dir.len > 0) repo.rel_dir else try b.fmt("apks/{s}", .{probe_mod.repoArch()});
+            const line = try b.fmt(
+                \\
+                \\# The installation medium's repository, kept by the installer. Mount the
+                \\# disc or stick at /mnt/cdrom, remove the "#" and run `apk update` to use it.
+                \\#/mnt/cdrom/{s}{s}
+                \\
+            , .{ rel, if (std.mem.eql(u8, repo.index, "Packages.adb")) "/Packages.adb" else "" });
+            try b.cmdStdin("Keep the repository (commented out) in the new system", &.{ "tee", "-a", target ++ "/etc/apk/repositories" }, line, false);
+        }
+        if (repo.mounted_dev) |_| try unmountRepo(b, repo.root);
+    }
 }
+
+/// $1 the target, $2 the kernel version the plan was made for.
+const keep_kernel_name =
+    \\t=$1; v=$2
+    \\[ -e "$t/boot/vmlinuz-$v" ] && exit 0
+    \\new=$(ls -1 "$t"/boot/vmlinuz-* 2>/dev/null | sort -V | tail -n 1)
+    \\[ -n "$new" ] || exit 1
+    \\nv=${new##*/vmlinuz-}
+    \\cp "$new" "$t/boot/vmlinuz-$v" || exit 1
+    \\[ -e "$t/lib/modules/$v" ] || { [ -d "$t/lib/modules/$nv" ] && ln -s "$nv" "$t/lib/modules/$v"; }
+    \\exit 0
+;
 
 fn unmountRepo(b: *Builder, root: []const u8) !void {
     // Soft: a busy medium must not stop the install short of its boot loader.
@@ -2648,6 +2689,38 @@ test "repository: sets, no sets, none, and a bad package name" {
     try std.testing.expect(!contains(try dryRun(arena, (try build(arena, p, a, test_ids)).plan), "apk --root"));
     a.packages = &.{"--root"};
     try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "invalid package name"));
+}
+
+test "repository: an upgrade, and the online source" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-nvme-blank.json");
+    var a = svcAnswers();
+    p.repo = (try probe_mod.findRepo(arena, std.testing.io, "tests/repos/no-sets", "x86_64")).?;
+    // Only an upgrade, from the medium: no `add`, and the kernel's names are kept, before the initramfs and the boot loader.
+    a.upgrade = true;
+    a.trust_medium_key = true;
+    var out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(out, "--no-network --no-progress --repositories-file /dev/null --repository tests/repos/no-sets/apks/x86_64 --keys-dir tests/repos/no-sets/apks/x86_64 upgrade"));
+    try std.testing.expect(!contains(out, " add "));
+    try std.testing.expect(contains(out, "Keep the kernel's file names"));
+    try std.testing.expect(std.mem.indexOf(u8, out, " upgrade").? < std.mem.indexOf(u8, out, "Keep the kernel's file names").?);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Keep the kernel's file names").? < std.mem.indexOf(u8, out, "dklilo").?);
+    // Upgrade, then add.
+    a.packages = &.{"curl"};
+    out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(std.mem.indexOf(u8, out, " upgrade").? < std.mem.indexOf(u8, out, " add curl").?);
+    // Online: the live repositories and keys, with the network; no medium needed.
+    p.repo = null;
+    a.online = true;
+    out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(out, "apk --root /run/dkrescue-install/target --no-progress --no-cache --repositories-file /etc/apk/repositories --keys-dir /etc/apk/keys upgrade"));
+    try std.testing.expect(contains(out, "--keys-dir /etc/apk/keys add curl"));
+    try std.testing.expect(!contains(out, "--no-network"));
+    // Without it, the same answers have no repository to use.
+    a.online = false;
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "no repository"));
 }
 
 test "--repo path: missing directory and a directory with no layout are errors" {
