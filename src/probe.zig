@@ -401,10 +401,10 @@ pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error!
         text.* = readIn(arena, io, root, path) orelse "";
     }
     markMissingDependencies(out.items, texts);
+    markTtySwaps(out.items);
     return out.items;
 }
 
-/// Sets `missing_dep` from each service's file (`texts`, in the same order), through any
 /// dkconsole supplies `dktty1`..`dktty9`, optional swap-outs for the agetty `tty1`..`tty9`. A `ttyN` is needed for
 /// a login, so it is fixed, unless the image has a `dkttyN` to put on that console instead.
 pub fn markTtySwaps(services: []Service) void {
@@ -425,6 +425,7 @@ fn ttyOf(name: []const u8) ?struct { n: []const u8, dk: bool } {
     return .{ .n = rest, .dk = dk };
 }
 
+/// Sets `missing_dep` from each service's file (`texts`, in the same order), through any
 /// number of services in between.
 pub fn markMissingDependencies(services: []Service, texts: []const []const u8) void {
     for (services, texts) |*sv, t| sv.missing_dep = missingDependency(t, services);
@@ -509,7 +510,6 @@ pub fn serviceConflicts(arena: Allocator, services: []const Service, on: []const
         if (is_on and std.mem.eql(u8, sv.name, "hwclock"))
             try out.append(arena, .{ .a = n, .b = sv.name, .why = "Both set the clock: hwclock loads the hardware clock at boot and the NTP daemon then corrects it. Harmless if the hardware clock is right." });
     };
-    return out.items;
     // One console can only run one login program: agetty (ttyN) or dkconsole (dkttyN), not both.
     for (services, on) |sv, is_on| {
         const t = ttyOf(sv.name) orelse continue;
@@ -520,9 +520,9 @@ pub fn serviceConflicts(arena: Allocator, services: []const Service, on: []const
                 try out.append(arena, .{ .a = sv.name, .b = other.name, .why = "agetty and dkconsole both want the same console, so only one of them gets it. Keep one." });
         }
     }
+    return out.items;
 }
 
-test "conflicts: two NTP daemons, and an NTP daemon with hwclock" {
 test "dkconsole: a dkttyN frees the agetty ttyN, and both on the same console conflict" {
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
@@ -540,6 +540,7 @@ test "dkconsole: a dkttyN frees the agetty ttyN, and both on the same console co
     try std.testing.expectEqualStrings("dktty1", c[0].b);
 }
 
+test "conflicts: two NTP daemons, and an NTP daemon with hwclock" {
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
     const arena = st.allocator();
@@ -1083,6 +1084,7 @@ fn fixtureServices(arena: Allocator, v: ?json.Value) ![]const Service {
             .missing_dep = str(o.get("missing_dep")),
         });
     }
+    markTtySwaps(out.items);
     return out.items;
 }
 
@@ -1152,6 +1154,44 @@ pub fn zoneUsable(arena: Allocator, io: Io, root: []const u8, zone: []const u8) 
     const path = std.fmt.allocPrint(arena, "{s}/{s}", .{ info, zone }) catch return false;
     const st = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return st.kind == .file;
+}
+
+/// The time zone names of the system at `root` (files under /usr/share/zoneinfo, as `Europe/Berlin`), sorted. Empty
+/// when it has no zoneinfo. The `posix` and `right` copies, and the table files (`zone.tab`, `tzdata.zi`), are not zones.
+pub fn zoneList(arena: Allocator, io: Io, root: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const base = try std.fmt.allocPrint(arena, "{s}/usr/share/zoneinfo", .{root});
+    try collectZones(arena, io, base, "", 0, &out);
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    return out.items;
+}
+
+fn collectZones(arena: Allocator, io: Io, base: []const u8, rel: []const u8, depth: u8, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (depth > 4) return;
+    const dir_path = if (rel.len == 0) base else try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, rel });
+    var d = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| {
+        if (e.name.len == 0 or e.name[0] == '.' or std.mem.indexOfScalar(u8, e.name, '.') != null) continue;
+        if (depth == 0 and (std.mem.eql(u8, e.name, "posix") or std.mem.eql(u8, e.name, "right") or std.mem.eql(u8, e.name, "posixrules") or std.mem.eql(u8, e.name, "localtime") or std.mem.eql(u8, e.name, "Factory"))) continue;
+        const name = if (rel.len == 0) try arena.dupe(u8, e.name) else try std.fmt.allocPrint(arena, "{s}/{s}", .{ rel, e.name });
+        switch (e.kind) {
+            .directory => try collectZones(arena, io, base, name, depth + 1, out),
+            .file => try out.append(arena, name),
+            .sym_link => {
+                // A link to a zone is a zone; one to a directory is not.
+                const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name });
+                const st = Io.Dir.cwd().statFile(io, full, .{}) catch continue;
+                if (st.kind == .file) try out.append(arena, name);
+            },
+            else => {},
+        }
+    }
 }
 
 fn readIn(arena: Allocator, io: Io, root: []const u8, path: []const u8) ?[]u8 {
@@ -1611,6 +1651,28 @@ test "a zone must be a file in the image's zoneinfo, when it has one" {
     try std.testing.expect(zoneUsable(arena, io, root, "Europe/Berlin"));
     try std.testing.expect(!zoneUsable(arena, io, root, "Europe/Nowhere"));
     try std.testing.expect(!zoneUsable(arena, io, root, "Europe"));
+}
+
+test "the zone list: zones with their region, no tables, no posix or right copies" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try std.testing.expectEqual(@as(usize, 0), (try zoneList(arena, io, root)).len);
+    try tmp.dir.createDirPath(io, "usr/share/zoneinfo/Europe");
+    try tmp.dir.createDirPath(io, "usr/share/zoneinfo/America/Argentina");
+    try tmp.dir.createDirPath(io, "usr/share/zoneinfo/posix/Europe");
+    for ([_][]const u8{ "UTC", "Europe/Berlin", "America/Argentina/Salta", "America/New_York", "zone.tab", "tzdata.zi", "posix/Europe/Berlin" }) |f|
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "usr/share/zoneinfo/{s}", .{f}), .data = "x" });
+    const zones = try zoneList(arena, io, root);
+    try std.testing.expectEqual(@as(usize, 4), zones.len);
+    try std.testing.expectEqualStrings("America/Argentina/Salta", zones[0]);
+    try std.testing.expectEqualStrings("America/New_York", zones[1]);
+    try std.testing.expectEqualStrings("Europe/Berlin", zones[2]);
+    try std.testing.expectEqualStrings("UTC", zones[3]);
 }
 
 test "the largest free stretch of a GPT disk, aligned, whatever the table's order" {

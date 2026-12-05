@@ -520,7 +520,9 @@ session don't count; without that mount, the running system is read.
   SELinux mode (`enforcing` is the installer's default, as in AlmaLinux; `permissive`,
   `disabled`, or "as the image has it" (answers file without the key): `SELINUX=` in `/etc/selinux/config`, with `sed`).
 - **Timezone** must be a file in the image's `/usr/share/zoneinfo` when it
-  has one, for the screens and answers files alike. **Hostname** is followed by an optional **domain**;
+  has one, for the screens and answers files alike. The screen is a list of the image's
+  zones with a scroll bar: typing narrows it (`new york` finds `America/New_York`), Enter picks. Without zoneinfo it is a
+  text field. **Hostname** is followed by an optional **domain**;
   `/etc/hosts` gets `host.domain host`.
 
 SELinux labelling: when `/etc/selinux/config` and

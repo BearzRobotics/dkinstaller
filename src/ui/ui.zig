@@ -783,7 +783,13 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                 if (try screenUsers(ui, p, &d)) go = .timezone;
             },
             .timezone => {
-                while (try input(ui, "Timezone", "A zone name from /usr/share/zoneinfo, for example UTC or Europe/Berlin.", d.timezone, .{ .validate = timezoneError })) |v| {
+                const zones = if (ui.io) |io| try probe_mod.zoneList(ui.arena, io, probe_mod.imageRoot(io)) else &[_][]const u8{};
+                if (zones.len > 0) {
+                    if (try zonePicker(ui, zones, d.timezone)) |v| {
+                        d.timezone = v;
+                        go = .keymap;
+                    }
+                } else while (try input(ui, "Timezone", "A zone name from /usr/share/zoneinfo, for example UTC or Europe/Berlin.", d.timezone, .{ .validate = timezoneError })) |v| {
                     if (zoneMissing(ui, v)) {
                         _ = try message(ui, "Timezone", &.{ui.fmt("There is no zone {s} in /usr/share/zoneinfo.", .{v})}, warn, "Enter: back");
                     } else {
@@ -1744,6 +1750,96 @@ fn screenKeepRepo(ui: *Ui, d: *Draft) !bool {
     const pick = try menu(ui, "Keep this repository in the installed system?", "The packages are installed offline from the medium. If you keep the repository, the installed system gets a commented-out line for it in /etc/apk/repositories, for use when the medium is mounted again.", &items, if (d.keep_repo) 1 else 0) orelse return false;
     d.keep_repo = pick == 1;
     return true;
+}
+
+/// Whether every word of `filter` (case ignored) is somewhere in `zone`: "new york" finds America/New_York.
+fn zoneMatches(zone: []const u8, filter: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, filter, " _");
+    while (words.next()) |w| if (std.ascii.findIgnoreCase(zone, w) == null) return false;
+    return true;
+}
+
+/// Pick a time zone from `zones`: a list with a scroll bar, narrowed as the person types. Enter picks the
+/// highlighted zone; null for Esc.
+fn zonePicker(ui: *Ui, zones: []const []const u8, initial: []const u8) !?[]const u8 {
+    var filter: std.ArrayList(u8) = .empty;
+    var matches: std.ArrayList([]const u8) = .empty;
+    var cur: usize = 0;
+    var top: usize = 0;
+    var refilter = true;
+    while (true) {
+        if (refilter) {
+            matches.clearRetainingCapacity();
+            for (zones) |z| if (zoneMatches(z, filter.items)) try matches.append(ui.arena, z);
+            // With no filter, start on the zone that is set now.
+            cur = 0;
+            if (filter.items.len == 0) for (matches.items, 0..) |z, i| if (std.mem.eql(u8, z, initial)) {
+                cur = i;
+            };
+            top = 0;
+            refilter = false;
+        }
+        const r = ui.frame("Timezone", "Type to search   Up/Down, PgUp/PgDn: move   Enter: choose   Esc: back");
+        var y = r.y;
+        _ = ui.screen.text(r.x, y, "Type part of a name, for example berlin or new york. Enter picks the highlighted zone.", normal, @intCast(r.w));
+        y += 2;
+        ui.screen.fill(r.x, y, r.w, 1, selected);
+        const label = ui.fmt("Search: {s}", .{filter.items});
+        const n = ui.screen.text(r.x + 1, y, label, selected, @intCast(@max(1, r.w - 2)));
+        ui.screen.cursor = .{ .x = @intCast(r.x + 1 + @as(i32, @intCast(n))), .y = @intCast(y) };
+        y += 1;
+        _ = ui.screen.text(r.x + 1, y, ui.fmt("{d} of {d} zones", .{ matches.items.len, zones.len }), dim, @intCast(@max(1, r.w - 2)));
+        y += 2;
+        const rows: usize = @intCast(@max(1, r.y + r.h - y));
+        if (cur < top) top = cur;
+        if (cur >= top + rows) top = cur + 1 - rows;
+        const bar_x = r.x + r.w - 1;
+        var i: usize = 0;
+        while (i < rows and top + i < matches.items.len) : (i += 1) {
+            const is_cur = top + i == cur;
+            const a = if (is_cur) selected else normal;
+            const ry = y + @as(i32, @intCast(i));
+            ui.screen.fill(r.x, ry, r.w - 1, 1, a);
+            _ = ui.screen.text(r.x + 1, ry, matches.items[top + i], a, @intCast(@max(1, r.w - 3)));
+        }
+        if (matches.items.len == 0) _ = ui.screen.text(r.x + 1, y, "No zone matches.", warn, @intCast(@max(1, r.w - 2)));
+        // The scroll bar: a track the height of the list, with a thumb sized and placed by what is in view.
+        if (matches.items.len > rows) {
+            const total = matches.items.len;
+            const thumb = @max(1, rows * rows / total);
+            const pos = if (total == rows) 0 else top * (rows - thumb) / (total - rows);
+            var k: usize = 0;
+            while (k < rows) : (k += 1) {
+                const on = k >= pos and k < pos + thumb;
+                _ = ui.screen.text(bar_x, y + @as(i32, @intCast(k)), if (on) "#" else "|", if (on) normal else dim, 1);
+            }
+        }
+
+        switch (try ui.key()) {
+            .char => |c| {
+                if (c < 0x20 or c > 0x7e) continue;
+                try filter.append(ui.arena, @intCast(c));
+                refilter = true;
+            },
+            .backspace => if (filter.items.len > 0) {
+                _ = filter.pop();
+                refilter = true;
+            },
+            .up => if (cur > 0) {
+                cur -= 1;
+            },
+            .down => if (cur + 1 < matches.items.len) {
+                cur += 1;
+            },
+            .page_up => cur -|= rows,
+            .page_down => cur = @min(cur + rows, matches.items.len -| 1),
+            .home => cur = 0,
+            .end => cur = matches.items.len -| 1,
+            .enter => if (matches.items.len > 0) return matches.items[cur],
+            .esc => return null,
+            else => {},
+        }
+    }
 }
 
 /// True when the image has zoneinfo and no such zone in it (one without zoneinfo accepts any
@@ -2969,6 +3065,28 @@ test "a tick list stays where it was after a tick" {
     try std.testing.expect(first > 0);
     try std.testing.expectEqual(@as(?usize, 25), try tickMenu(&ui, "t", "", &items, 25, &top));
     try std.testing.expectEqual(first, top);
+}
+
+test "timezone picker: typing narrows the list, Enter picks, words may be in any case" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    const zones = [_][]const u8{ "America/Chicago", "America/New_York", "Asia/Tokyo", "Europe/Berlin", "Europe/London", "UTC" };
+    // "new york", Enter.
+    const typed = testKeys("New York") ++ [_]Key{.enter};
+    var ui = try testUi(gpa, arena, &typed);
+    defer ui.screen.deinit(gpa);
+    try std.testing.expectEqualStrings("America/New_York", (try zonePicker(&ui, &zones, "UTC")).?);
+    // No typing: it starts on the current zone; Up moves to the one before.
+    var ui3 = try testUi(gpa, arena, &[_]Key{ .up, .enter });
+    defer ui3.screen.deinit(gpa);
+    try std.testing.expectEqualStrings("Asia/Tokyo", (try zonePicker(&ui3, &zones, "Europe/Berlin")).?);
+    // Nothing matches: Enter does nothing; Backspace brings the list back.
+    const none = testKeys("zzz") ++ [_]Key{ .enter, .backspace, .backspace, .backspace, .enter };
+    var ui4 = try testUi(gpa, arena, &none);
+    defer ui4.screen.deinit(gpa);
+    try std.testing.expectEqualStrings("America/Chicago", (try zonePicker(&ui4, &zones, "")).?);
 }
 
 test "Esc goes back one screen at a time" {
