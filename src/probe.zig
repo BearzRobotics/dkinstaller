@@ -280,10 +280,10 @@ const network_services = [_][]const u8{
 /// (the plan still removes them from the copy).
 const hidden_services = [_][]const u8{"dkinstall-auto"};
 /// Services the system needs to boot and log in: not offered for switching off.
-const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "dbus", "seatd", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw", "dbus-prepare", "sshd-keys" };
+const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw" };
 
 /// Good to have, so they start ticked, but nothing breaks without them: switching one off asks first.
-const recommended_services = [_][]const u8{ "rootfscheck", "auxfscheck", "fsck", "syslogd", "hwclock" };
+const recommended_services = [_][]const u8{ "rootfscheck", "auxfscheck", "fsck", "syslogd", "hwclock", "dbus", "seatd", "dbus-prepare", "sshd-keys" };
 
 
 fn inList(list: []const []const u8, name: []const u8) bool {
@@ -464,6 +464,10 @@ pub fn recommendedWhy(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "rootfscheck") or std.mem.eql(u8, name, "auxfscheck") or std.mem.eql(u8, name, "fsck"))
         return "Filesystems are not checked at boot, so a damaged one is mounted as it is.";
     if (std.mem.eql(u8, name, "syslogd")) return "Nothing writes the system log.";
+    if (std.mem.eql(u8, name, "dbus") or std.mem.eql(u8, name, "dbus-prepare"))
+        return "Programs that talk over the system message bus (desktops, NetworkManager, Bluetooth) may not work. dinit still starts it when something you ticked depends on it.";
+    if (std.mem.eql(u8, name, "seatd")) return "A desktop session may not get access to the screen and input devices. dinit still starts it when something you ticked depends on it.";
+    if (std.mem.eql(u8, name, "sshd-keys")) return "sshd's host keys are not generated, so ssh logins fail until they exist. dinit still starts it when sshd depends on it.";
     if (std.mem.eql(u8, name, "hwclock")) return "The clock is not set from the hardware clock at boot, or saved to it at shutdown.";
     return null;
 }
@@ -501,6 +505,10 @@ test "conflicts: two NTP daemons, and an NTP daemon with hwclock" {
     try std.testing.expectEqual(@as(usize, 2), all.len);
     try std.testing.expect(!(Service{ .name = "auxfscheck", .recommended = true }).core);
     try std.testing.expect(!inList(&core_services, "auxfscheck") and inList(&recommended_services, "auxfscheck"));
+    for ([_][]const u8{ "dbus", "seatd", "dbus-prepare", "sshd-keys" }) |n| {
+        try std.testing.expect(!inList(&core_services, n) and inList(&recommended_services, n) and recommendedWhy(n) != null);
+    }
+    try std.testing.expect(inList(&core_services, "hostname"));
 }
 
 // ---------------------------------------------------------------- repository

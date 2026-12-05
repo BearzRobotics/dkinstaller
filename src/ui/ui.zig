@@ -2828,7 +2828,8 @@ test "full flow with services, ssh and network screens: manual network, key past
     const p = try loadFixture(arena, "uefi-services.json");
     // checks, boot mode, disk, auto, hostname, domain "lab.test", root pw x2, user, user pw x2, timezone, keymap,
     // network: Manual (nothing) = 3rd item (Guided, Copy, Manual), then the services list: the
-    // cursor starts on sshd (the first that can be switched), Enter ticks it, Done is last;
+    // cursor starts on dbus (the first that can be switched; the network services are greyed out), Down
+    // goes to sshd, Enter ticks it, Done is last;
     // ssh: Set up SSH, root no, password yes, no key; SELinux as the image has it; summary; confirm.
     const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++ testKeys("lab.test") ++ [_]Key{.enter} ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
@@ -2836,7 +2837,7 @@ test "full flow with services, ssh and network screens: manual network, key past
         testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{.enter} ++
         [_]Key{ .enter, .enter } ++
         downs(2) ++ [_]Key{.enter} ++
-        [_]Key{.enter} ++ downs(11) ++ [_]Key{.enter} ++
+        [_]Key{ .down, .enter } ++ downs(11) ++ [_]Key{.enter} ++
         [_]Key{ .down, .enter, .enter, .enter, .enter } ++
         [_]Key{.enter} ++
         [_]Key{.enter} ++
