@@ -541,6 +541,15 @@ decides the mode).
 
 Steps can be **conditional** (they run only if paths exist when reached) and
 **soft** (a failure is logged and shown as a warning at the end; the screens
+Something has to load the policy at boot, or the mode has no effect (the
+installed system boots with SELinux disabled). The image does that with the
+dinit `selinux` service (`load_policy -i`, dinit-services r17 or later) and, before init, a dkinitramfs
+post-mount hook. When the image has the policy and that service, the installer
+links it into `/etc/dinit.d/boot.d/`; the service is never listed on the services
+screen. When the image has the policy but no `selinux` service, a soft step
+warns at the end that nothing loads the policy. The initramfs is regenerated
+after the packages and the policy are installed, before the SELinux finish steps.
+
 ask whether to go on, unattended runs go on). SELinux, repository packages
 and network files use them.
 
