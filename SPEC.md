@@ -425,9 +425,11 @@ area below a progress list. The steps, in order:
    `/home/` directory; `rescue` on the rescue image, `live` on dkde).
 6a. **Live desktop login** (when the files exist; a failure stops the
    install): `[initial_session]` is removed from `/etc/greetd/config.toml`, and
-   `nullok` is taken out of `/etc/pam.d/greetd`. `/etc/issue` is never
-   written: the installed system keeps the one the image carries (the image
-   build tool can give it its own).
+   `nullok` is taken out of `/etc/pam.d/greetd`. `/etc/issue` is only
+   written from the image's own text: when the live system has
+   `/etc/dkinstaller/target-issue`, it is copied to the installed `/etc/issue`
+   after the packages (a soft step); without that file nothing is written and
+   the base-files default stays. An `issue.d` drop-in does not show.
 7. **sudo:** `/etc/sudoers.d/00-wheel` is replaced with
    `%wheel ALL=(ALL:ALL) ALL`. The live disc's password-free policy says in
    its own comment that it must not reach an installed system; this is
@@ -539,8 +541,6 @@ enforcing with unlabelled files. The kernel command line is not touched
 (SELinux is the kernel's default security module; `/etc/selinux/config`
 decides the mode).
 
-Steps can be **conditional** (they run only if paths exist when reached) and
-**soft** (a failure is logged and shown as a warning at the end; the screens
 Something has to load the policy at boot, or the mode has no effect (the
 installed system boots with SELinux disabled). The image does that with the
 dinit `selinux` service (`load_policy -i`, dinit-services r17 or later) and, before init, a dkinitramfs
@@ -550,6 +550,8 @@ screen. When the image has the policy but no `selinux` service, a soft step
 warns at the end that nothing loads the policy. The initramfs is regenerated
 after the packages and the policy are installed, before the SELinux finish steps.
 
+Steps can be **conditional** (they run only if paths exist when reached) and
+**soft** (a failure is logged and shown as a warning at the end; the screens
 ask whether to go on, unattended runs go on). SELinux, repository packages
 and network files use them.
 

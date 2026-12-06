@@ -9,7 +9,7 @@ instance; nothing here builds one.
 | Commit | Change |
 |---|---|
 | `ee98df7` | SELinux defaults to **enforcing** (AlmaLinux policy). The relabel is fail-safe: if `setfiles` fails or is missing, the installer sets `SELINUX=permissive` and touches `/.autorelabel`. |
-| `4a5a714` | The installer no longer writes `/etc/issue` (the image build tool makes it). |
+| `4a5a714` | The installer no longer writes its own `/etc/issue`. (rc.8: it copies the live system's `/etc/dkinstaller/target-issue` to the installed `/etc/issue` when that file exists, else writes nothing.) |
 | `0f4de42` | Users: one screen for root (two fields), one form per user (name, password, confirm, Administrator box). The first user is an administrator by default. Several users; only administrators go in `wheel`. Answers file: `[system] user_admin`, `[[users]]` (name, hash, admin). |
 | `8156d11` | Tick lists (services, packages) keep their scroll position after a tick. |
 | `01b9866` | SELinux: links the image's `selinux` service into `boot.d`; warns when the image has the policy but no service. |

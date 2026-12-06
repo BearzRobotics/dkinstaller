@@ -29,6 +29,8 @@ pub fn biosBootCandidate(q: Partition) bool {
 
 /// Where the target root is mounted while installing.
 pub const target = "/run/dkrescue-install/target";
+/// On the live system: text for the installed system's /etc/issue, when the image has one.
+const target_issue = "/etc/dkinstaller/target-issue";
 /// The install log while installing (SPEC.md 6.4).
 pub const log_path = "/run/dkrescue-install/install.log";
 /// Where the log is copied to on the target before it is unmounted.
@@ -750,6 +752,16 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
 
     // 7b. Extra packages from a repository medium
     try planRepoPackages(b, p, a, kernel);
+
+    // 7b2. The issue text: the live system's /etc/dkinstaller/target-issue, if it has one, becomes the installed
+    // /etc/issue (after the packages, so nothing overwrites it). Without the file nothing is written and the
+    // base-files default stays.
+    try b.steps.append(arena, .{
+        .desc = "Use the image's target-issue as /etc/issue",
+        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "cp", "-f", target_issue, target ++ "/etc/issue" }) } },
+        .when = .{ .exists = &.{target_issue} },
+        .soft = true,
+    });
 
     // 7c. Services, SSH, NTP, firewall
     try planConfig(b, p, a);
@@ -2176,7 +2188,8 @@ test "a keymap becomes a dinit service linked into boot.d; none, no service" {
     try std.testing.expect(contains(with, "/usr/share/keymaps/fenriros/ctrl-altgr-fn.map"));
     try std.testing.expect(contains(with, "write /run/dkrescue-install/target/boot/dklilo.conf"));
     try std.testing.expect(contains(with, "initrd = /boot/microcode.img"));
-    try std.testing.expect(!contains(with, "target/etc/issue"));
+    // The installer writes no issue text of its own; only the image's target-issue is copied (when it exists).
+    try std.testing.expect(!contains(with, "write /run/dkrescue-install/target/etc/issue"));
     try std.testing.expect(contains(with, "loadkeys -q de"));
     try std.testing.expect(contains(with, "ln -sf ../keymap /run/dkrescue-install/target/etc/dinit.d/boot.d/keymap"));
     a.keymap = null;
@@ -2477,6 +2490,19 @@ fn svcAnswers() Answers {
 fn buildSvc(arena: Allocator, a: Answers) !Result {
     const p = try loadFixture(arena, "uefi-services.json");
     return build(arena, p, a, test_ids);
+}
+
+test "issue: the image's target-issue is copied when it exists, nothing is written otherwise" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const r = try buildSvc(arena, svcAnswers());
+    const out = try dryRun(arena, r.plan);
+    try std.testing.expect(contains(out, "cp -f /etc/dkinstaller/target-issue /run/dkrescue-install/target/etc/issue"));
+    try std.testing.expect(contains(out, "runs only if all of these exist: /etc/dkinstaller/target-issue"));
+    // It is the only step that writes /etc/issue, and it comes after the packages' copy of the system.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "target/etc/issue"));
+    try expectSoft(r.plan, "target-issue", 1);
 }
 
 test "SELinux: label step is conditional and never fatal; mode is written" {
