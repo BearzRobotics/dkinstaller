@@ -187,7 +187,7 @@ kind = "disabled"
 commands = ["echo \"installed by dkinstall\" > /etc/motd", "ln -sf /usr/share/zoneinfo/Europe/Berlin /etc/localtime"]
 ```
 
-Not covered: one user only; no locale (only keymap and timezone); no
+Not covered: no locale (only keymap and timezone); no
 by-label disk selection; `manual-shell` network is skipped when unattended.
 Things that are refused before anything is written: a user name the system
 already has, a time zone that isn't in the image, a repository whose signing

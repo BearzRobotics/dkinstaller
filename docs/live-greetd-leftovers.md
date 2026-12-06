@@ -3,6 +3,10 @@
 Noted 2026-11-25, from reading the code (main at b701109, version 0.0.6; `src/plan.zig`). **Not tested:** no
 install was run to check any of this.
 
+> **Update 2026-12-05:** the installer no longer writes its own `/etc/issue` (rc.6); it copies the image's
+> `/etc/dkinstaller/target-issue` when there is one (rc.8). Step 3 under "Suggested change" and the `/etc/issue` rows below no longer apply.
+> The rest of this note is as it was written.
+
 ## What a dkbuild desktop live image sets up
 
 For an image with `login = "greetd"` and `autologin` (dkde, dkde-devel), dkbuild's `src/image.zig` writes:
