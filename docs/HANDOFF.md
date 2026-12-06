@@ -1,6 +1,6 @@
-# Handoff: dkinstaller 0.0.9-rc.7
+# Handoff: dkinstaller 0.0.9-rc.8
 
-State as of 2026-12-05. Branch `prerelease/0.0.9-rc.3`, tag `v0.0.9-rc.7` (commit `1ff21de`), pushed to
+State as of 2026-12-05. Branch `prerelease/0.0.9-rc.3`, tag `v0.0.9-rc.8` (rc.7 was `1ff21de`), pushed to
 `github.com/BearzRobotics/dkinstaller`. No GitHub release object, only the tag. The ISO is built by a separate dkbuild
 instance; nothing here builds one.
 
