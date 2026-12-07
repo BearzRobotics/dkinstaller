@@ -1,41 +1,34 @@
-# Handoff: dkinstaller 0.0.9-rc.9
+# Handoff: dkinstaller 0.0.9-rc.10
 
-State as of 2026-12-06. Branch `prerelease/0.0.9-rc.3`, tag `v0.0.9-rc.9`. The ISO is built by a separate dkbuild
+State as of 2026-12-07. Branch `prerelease/0.0.9-rc.3`, tag `v0.0.9-rc.10`. The ISO is built by a separate dkbuild
 instance; nothing here builds one.
 
-## What changed since rc.8
+## What changed since rc.9
 
-- Service defaults: optional `*.toml` drop-ins in `/usr/lib/dkinstaller/services.d/` and
-  `/etc/dkinstaller/services.d/` (SPEC.md, "Service defaults"). With none, `boot.d` decides, as before.
-- `tty1` is always on and fixed, with or without a `dktty1`.
-- The screens default SELinux to **permissive** (an answers file without the key keeps the image's config).
-- An image with SELinux gets a dklilo entry "(SELinux permissive)" with `enforcing=0`. Only dklilo.
-- `/tmp` of the new system is labelled.
+- The `selinux` service can be unticked: it is the same as SELinux disabled.
+- Conflicting services that are both ticked are red.
+- `elogind-prepare` and `selinux-dev` are not listed as services.
+- An answers file that enables sshd only through `[services]` now gets the lockout check.
+- `/etc/dkinstaller/target-repositories` becomes the installed `/etc/apk/repositories`.
+- `dksysconf --root TARGET run --all` runs after the packages, before the initramfs and the labelling.
 
-## SELinux enforcing does not boot yet
+## SELinux
 
-Seen on a real machine: an enforcing boot stops before dinit's first `[ok]`. The likely cause, from the logs and not
-proven by a test: the dkinitramfs hook `50-selinux` sets enforcing inside the initramfs, after which `/init` may not
-run busybox. Proposed fix (packages, not the installer): load the policy permissive, `setenforce 1` in the `selinux`
-service after `restorecon`.
-
-The image also had these label faults, sent to dkbuild: dinit's path in `fenriros.fc`, daemons in `/usr/sbin` that the
-policy expects in `/usr/bin`, no label for elogind, `/dev`, `/run` and `/run/dbus` never relabelled, `semanage` missing
-its Python modules. Permissive boot with those fixed by hand still logged 12 denials. Enforcing console and greeter
-logins have never been tried.
-
-Make enforcing the default again once an enforcing boot and login work.
+dkbuild reports (2026-12-07) that an enforcing boot of the test machine reached the desktop with
+selinux-policy-targeted r6, with `xdm_t` and `local_login_t` permissive. The screens still default to permissive:
+make enforcing the default again once a fresh install boots and logs in under it (the user's call).
 
 ## Verified, and not
 
-Verified: `zig build test` passes. **Nothing in rc.9 has run on an ISO.** The services screen and install steps with a
-drop-in file present have no test. The permissive boot entry was added by hand to one machine and passed
-`dklilo check`; it was not booted from the menu (the same `enforcing=0` typed at the menu did boot).
+Verified: `zig build test` passes (158). On the test machine, `setfiles` given the policy's `file_contexts` path also
+reads `file_contexts.subs_dist`. **Nothing in rc.10 or rc.9 has run on an ISO**: the red text, the selinux tick,
+the repositories copy and the dksysconf step are unit-tested only. The services screen with a `services.d` drop-in
+present has no test.
 
 ## Open issues
 
-- An answers file with `[ssh]` that enables sshd only through `[services]` is treated as sshd off: no lockout check,
-  no host keys.
+- Unticking `elogind` does nothing while `greetd` is on: the image's greetd `depends-on: elogind`.
+- The install log is copied after the labelling, so that one file has no label.
 - Nothing warns when a `ttyN` is unticked without a matching `dkttyN`.
 - Root login hang on the serial console, seen once on rc.6-era testing, not reproduced.
 - `docs/live-greetd-leftovers.md` and `docs/bugs/08-live-greetd-leftovers.md` still describe the old `/etc/issue`.

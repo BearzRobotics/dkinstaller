@@ -31,6 +31,8 @@ pub fn biosBootCandidate(q: Partition) bool {
 pub const target = "/run/dkrescue-install/target";
 /// On the live system: text for the installed system's /etc/issue, when the image has one.
 const target_issue = "/etc/dkinstaller/target-issue";
+/// The same for the installed system's /etc/apk/repositories.
+const target_repositories = "/etc/dkinstaller/target-repositories";
 /// The install log while installing (SPEC.md 6.4).
 pub const log_path = "/run/dkrescue-install/install.log";
 /// Where the log is copied to on the target before it is unmounted.
@@ -750,8 +752,28 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try b.cmd("Check the sudo policy", &.{ "visudo", "-c", "-f", sudo_new });
     try b.cmd("Install the sudo policy", &.{ "mv", "-f", sudo_new, target ++ "/etc/sudoers.d/00-wheel" });
 
+    // 7a. The installed system's own repositories, when the image names them (before the packages step, which may
+    // add the repository medium to the file).
+    try b.steps.append(arena, .{
+        .desc = "Use the image's target-repositories as /etc/apk/repositories",
+        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "cp", "-f", target_repositories, target ++ "/etc/apk/repositories" }) } },
+        .when = .{ .exists = &.{target_repositories} },
+        .soft = true,
+    });
+
     // 7b. Extra packages from a repository medium
     try planRepoPackages(b, p, a, kernel);
+
+    // 7b1. Databases and caches for what is now installed: before the initramfs (module index) and the labelling.
+    // `--root` leaves out the tasks that need a running system.
+    try bindMounts(b);
+    try b.steps.append(arena, .{
+        .desc = "Set up the new system's caches and databases (dksysconf; this can take a few minutes)",
+        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "dksysconf", "--root", target, "run", "--all" }) } },
+        .when = .{ .exists = &.{ "/usr/bin/dksysconf", target ++ "/usr/bin/dksysconf" } },
+        .soft = true,
+    });
+    try unbindMounts(b);
 
     // 7b2. The issue text: the live system's /etc/dkinstaller/target-issue, if it has one, becomes the installed
     // /etc/issue (after the packages, so nothing overwrites it). Without the file nothing is written and the
@@ -1044,9 +1066,13 @@ pub const selinux_file_contexts = target ++ "/etc/selinux/targeted/contexts/file
 /// The step itself stays soft, so the failure is reported on the final screen and in the
 /// log. The kernel command line is left alone: SELinux is the kernel's default security
 /// module and /etc/selinux/config decides the mode.
-fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, extra: []const Extra) !void {
+fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, extra: []const Extra) BuildError!void {
     var enforcing = false;
-    if (a.selinux) |mode| {
+    // Switching the selinux service off is the same as asking for the mode disabled.
+    const service_off = hasName(a.services_disable, "selinux");
+    if (service_off) if (a.selinux) |m| if (m != .disabled) return b.refuse("selinux = \"{s}\" needs the selinux service, which is in the services to disable", .{@tagName(m)});
+    const wanted: ?answers_mod.SelinuxMode = if (service_off) .disabled else a.selinux;
+    if (wanted) |mode| {
         try b.steps.append(b.arena, .{
             .desc = try b.fmt("SELinux mode: {s} (/etc/selinux/config)", .{@tagName(mode)}),
             .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "sed", "-i", try b.fmt("s/^SELINUX=.*/SELINUX={s}/", .{@tagName(mode)}), selinux_config }) } },
@@ -1170,15 +1196,17 @@ fn planConfig(b: *Builder, p: Probe, a: Answers) BuildError!void {
         const svc = probe_mod.ntpService(p.services) orelse return b.refuse("NTP was chosen but the image has no NTP service (chronyd, ntpd, openntpd, ntpsec)", .{});
         try setSvc(b, &changes, svc.name, on);
     }
-    var ssh_on = if (probe_mod.findService(p.services, "sshd")) |sv| sv.wanted() else false;
     if (a.ssh) |ssh| {
         if (probe_mod.findService(p.services, "sshd") == null) return b.refuse("SSH was chosen but the image has no sshd service", .{});
-        if (ssh.enable) |on| {
-            try setSvc(b, &changes, "sshd", on);
-            ssh_on = on;
-        }
+        if (ssh.enable) |on| try setSvc(b, &changes, "sshd", on);
         if (ssh.authorized_key) |k| if (!answers_mod.validPubKey(k)) return b.refuse("the authorized key is not an OpenSSH public key line", .{});
     }
+
+    // Whether sshd starts at boot, wherever that was said: the image, [services] or [ssh].
+    var ssh_on = if (probe_mod.findService(p.services, "sshd")) |sv| sv.enabled else false;
+    for (changes.items) |c| if (std.mem.eql(u8, c.name, "sshd")) {
+        ssh_on = c.on;
+    };
 
     var boot_d = false;
     for (changes.items) |c| {
@@ -2514,6 +2542,41 @@ test "issue: the image's target-issue is copied when it exists, nothing is writt
     try expectSoft(r.plan, "target-issue", 1);
 }
 
+test "target-repositories and dksysconf: conditional, soft, before the initramfs and the labelling" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const r = try buildSvc(arena, svcAnswers());
+    const out = try dryRun(arena, r.plan);
+    try std.testing.expect(contains(out, "cp -f /etc/dkinstaller/target-repositories /run/dkrescue-install/target/etc/apk/repositories"));
+    const sys = std.mem.indexOf(u8, out, "dksysconf --root /run/dkrescue-install/target run --all").?;
+    try std.testing.expect(sys < std.mem.indexOf(u8, out, "setfiles").?);
+    try std.testing.expect(sys < std.mem.indexOf(u8, out, "dkinitramfs").?);
+    try expectSoft(r.plan, "target-repositories", 1);
+    try expectSoft(r.plan, "dksysconf", 1);
+    for (r.plan.programs) |prog| try std.testing.expect(!std.mem.eql(u8, prog, "dksysconf"));
+}
+
+test "SELinux: switching the selinux service off is the mode disabled" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    const svcs = try arena.alloc(probe_mod.Service, p.services.len + 1);
+    @memcpy(svcs[0..p.services.len], p.services);
+    svcs[p.services.len] = .{ .name = "selinux", .enabled = true };
+    p.services = svcs;
+    var a = svcAnswers();
+    a.services_disable = &.{"selinux"};
+    const out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(out, "SELINUX=disabled"));
+    try std.testing.expect(contains(out, "rm -f /run/dkrescue-install/target/etc/dinit.d/boot.d/selinux"));
+    try std.testing.expect(!contains(out, "setfiles"));
+    a.selinux = .enforcing;
+    const r = try build(arena, p, a, test_ids);
+    try std.testing.expect(contains(r.refused, "needs the selinux service"));
+}
+
 test "SELinux: label step is conditional and never fatal; mode is written" {
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
@@ -2654,6 +2717,24 @@ test "ssh: drop-in, host keys, authorized_keys, generated key" {
     try std.testing.expect(contains(try dryRun(arena, (try buildSvc(arena, a)).plan), "PermitRootLogin prohibit-password"));
 }
 
+test "ssh: sshd switched on or off through [services] counts, with an [ssh] section" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var a = svcAnswers();
+    a.ssh = .{ .password_auth = false };
+    a.services_enable = &.{"sshd"};
+    try std.testing.expect(contains((try buildSvc(arena, a)).refused, "nobody could log in"));
+    a.ssh.?.password_auth = true;
+    const on = try dryRun(arena, (try buildSvc(arena, a)).plan);
+    try std.testing.expect(contains(on, "ssh-keygen -A -f"));
+    a.ssh.?.password_auth = false;
+    a.services_enable = &.{};
+    a.services_disable = &.{"sshd"};
+    const off = try dryRun(arena, (try buildSvc(arena, a)).plan);
+    try std.testing.expect(!contains(off, "ssh-keygen -A -f"));
+}
+
 test "ssh: no password and no key is a lockout, refused unless confirmed" {
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
@@ -2791,7 +2872,7 @@ test "repository: sets, no sets, none, and a bad package name" {
     try std.testing.expect(contains(out, "apk --root /run/dkrescue-install/target --no-network --no-progress --repositories-file /dev/null --repository tests/repos/with-sets/data/apks/x86_64/Packages.adb --keys-dir tests/repos/with-sets/keys add curl wget"));
     // Not kept: the new system gets neither the repository nor its key.
     try std.testing.expect(!contains(out, "/etc/apk/keys"));
-    try std.testing.expect(!contains(out, "/etc/apk/repositories"));
+    try std.testing.expect(!contains(out, "tee -a /run/dkrescue-install/target/etc/apk/repositories"));
     // apk comes before the bootloader, after the copy.
     try std.testing.expect(std.mem.indexOf(u8, out, "apk --root").? > std.mem.indexOf(u8, out, "unsquashfs").?);
     try std.testing.expect(std.mem.indexOf(u8, out, "apk --root").? < std.mem.indexOf(u8, out, "dklilo").?);

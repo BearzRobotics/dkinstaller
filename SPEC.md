@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.9). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.10). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -430,6 +430,10 @@ area below a progress list. The steps, in order:
    `/etc/dkinstaller/target-issue`, it is copied to the installed `/etc/issue`
    after the packages (a soft step); without that file nothing is written and
    the base-files default stays. An `issue.d` drop-in does not show.
+   Likewise `/etc/dkinstaller/target-repositories`, when the live system has it,
+   replaces `/etc/apk/repositories` before the extra packages step. After that
+   step `dksysconf --root TARGET run --all` runs (soft), when the live system
+   and the new one have `dksysconf`: before the initramfs and the labelling.
 7. **sudo:** `/etc/sudoers.d/00-wheel` is replaced with
    `%wheel ALL=(ALL:ALL) ALL`. The live disc's password-free policy says in
    its own comment that it must not reach an installed system; this is
@@ -490,7 +494,13 @@ session don't count; without that mount, the running system is read.
 - **Services.** Every dinit service of the image with the first comment line
   (or `description =`) of its file as the label, ticked when linked in
   `/etc/dinit.d/boot.d`. Servers that listen on the network are marked.
-  Services needed to boot are shown but not switchable. A service whose
+  Services needed to boot are shown but not switchable. Services that work
+  against each other and are both ticked are drawn in red (the screen says so);
+  nothing is unticked. In an image with SELinux, the `selinux` service and the
+  SELinux mode are one setting: unticked means `disabled`, on the screens and
+  for `selinux` in `services.disable` (which refuses `permissive` or
+  `enforcing`). `services.d` defaults do not change it. `elogind-prepare`,
+  `selinux-dev` and `dkinstall-auto` are not listed. A service whose
   `depends-on`/`depends-ms`/`waits-for` names a service the image lacks
   (the dkde image's `cupsd` needs `avahi-daemon`) can't be enabled: dinit
   stops the boot with "could not load dependency" (seen in QEMU); the same

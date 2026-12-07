@@ -160,6 +160,8 @@ pub const Item = struct {
     sub: ?[]const u8 = null,
     sub_attr: Attr = dim,
     enabled: bool = true,
+    /// Drawn in red: something is wrong with this choice.
+    bad: bool = false,
 };
 
 /// A list to choose from. Returns the index, or null for Esc.
@@ -211,8 +213,11 @@ fn menuEx(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, st
             const rows: i32 = @intCast(1 + subs[i].len);
             if (y + rows > r.y + r.h) break;
             const is_cur = i == cur;
-            var a = if (it.enabled) normal else dim;
-            if (is_cur) a = selected;
+            var a = if (it.bad) danger else if (it.enabled) normal else dim;
+            if (is_cur) {
+                a = if (it.bad) danger else selected;
+                a.reverse = true;
+            }
             ui.screen.fill(r.x, y, r.w, 1, a);
             const n = ui.screen.text(r.x + 1, y, it.label, a, @intCast(r.w - 2));
             if (it.detail.len > 0) {
@@ -815,7 +820,7 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                 if (try screenSsh(ui, &p, &d)) go = next(ui, p, &d, .ssh);
             },
             .other => {
-                if (try screenOther(ui, &d)) go = next(ui, p, &d, .other);
+                if (try screenOther(ui, p, &d)) go = next(ui, p, &d, .other);
             },
             .repo_pick => {
                 if (try screenRepoPick(ui, &p, env, &d)) go = if (p.repo != null or d.online) .packages else .summary;
@@ -2107,21 +2112,40 @@ fn netService(name: []const u8) bool {
     return false;
 }
 
+/// The services that will be on: a manual network switches the network services off.
+fn shownStates(ui: *Ui, p: Probe, d: *const Draft) ![]bool {
+    const manual = if (d.network) |n| n.mode == .manual else false;
+    const on = try ui.arena.dupe(bool, d.svc_on);
+    for (p.services, on) |sv, *o| if (manual and netService(sv.name)) {
+        o.* = false;
+    };
+    return on;
+}
+
+/// The `selinux` service, when the image has both it and an SELinux config: its tick and the SELinux mode are one
+/// setting (off = disabled).
+fn selinuxService(p: Probe) ?usize {
+    if (!p.selinux) return null;
+    for (p.services, 0..) |sv, i| if (std.mem.eql(u8, sv.name, "selinux")) return i;
+    return null;
+}
+
 fn serviceItems(ui: *Ui, p: Probe, d: *Draft) ![]const Item {
     var items: std.ArrayList(Item) = .empty;
     const mode: ?answers_mod.NetMode = if (d.network) |n| n.mode else null;
-    const conflicts = try probe_mod.serviceConflicts(ui.arena, p.services, d.svc_on);
+    const on = try shownStates(ui, p, d);
+    const conflicts = try probe_mod.serviceConflicts(ui.arena, p.services, on);
     for (p.services, 0..) |sv, i| {
         const net_svc = netService(sv.name);
-        const note: []const u8 = if (net_svc and mode == .@"manual-shell") "   (set by hand)" else if (net_svc and mode == .manual) "   (off: manual network)" else if (sv.network) "   (network server)" else if (sv.missing_dep != null) "   (missing dependency)" else if (sv.core) "   (needed)" else if (sv.recommended) "   (recommended)" else "";
-        const shown = if (net_svc and mode == .manual) false else d.svc_on[i];
+        const note: []const u8 = if (net_svc and mode == .@"manual-shell") "   (set by hand)" else if (net_svc and mode == .manual) "   (off: manual network)" else if (sv.network) "   (network server)" else if (sv.missing_dep != null) "   (missing dependency)" else if (sv.core) "   (needed)" else if (sv.recommended) "   (recommended)" else if (selinuxService(p) == i) "   (off = SELinux disabled)" else "";
         const clash: []const u8 = for (conflicts) |c| {
             if (std.mem.eql(u8, c.a, sv.name)) break ui.fmt("   (conflicts with {s})", .{c.b});
             if (std.mem.eql(u8, c.b, sv.name)) break ui.fmt("   (conflicts with {s})", .{c.a});
         } else "";
         try items.append(ui.arena, .{
-            .label = ui.fmt("[{c}] {s}{s}{s}", .{ @as(u8, if (shown) 'x' else ' '), sv.name, note, clash }),
+            .label = ui.fmt("[{c}] {s}{s}{s}", .{ @as(u8, if (on[i]) 'x' else ' '), sv.name, note, clash }),
             .detail = sv.label,
+            .bad = clash.len > 0,
             .enabled = !sv.core and (sv.enabled or sv.missing_dep == null) and !(net_svc and (mode == .manual or mode == .@"manual-shell")),
         });
     }
@@ -2135,15 +2159,16 @@ fn screenServices(ui: *Ui, p: Probe, d: *Draft) !bool {
         d.svc_on = try ui.arena.alloc(bool, p.services.len);
         // Interface names stay the same from one boot to the next only if udev-persist-net runs, so it starts ticked.
         for (p.services, 0..) |sv, i| d.svc_on[i] = sv.preset orelse (sv.enabled or (std.mem.eql(u8, sv.name, "udev-persist-net") and !sv.core and sv.missing_dep == null));
+        if (selinuxService(p)) |i| d.svc_on[i] = d.selinux != .disabled;
     }
     var cur: usize = 0;
     var top: usize = 0;
     while (true) {
         const items = try serviceItems(ui, p, d);
-        const pick = try tickMenu(ui, "Services", "Services started at boot. Space ticks or unticks one (Enter works too). Servers that listen on the network are marked; they stay as the image has them unless you change them.", items, cur, &top) orelse return false;
+        const pick = try tickMenu(ui, "Services", "Services started at boot. Space ticks or unticks one (Enter works too). Servers that listen on the network are marked; they stay as the image has them unless you change them. RED means services that conflict with each other are both ticked.", items, cur, &top) orelse return false;
         cur = pick;
         if (pick == p.services.len) {
-            const conflicts = try probe_mod.serviceConflicts(ui.arena, p.services, d.svc_on);
+            const conflicts = try probe_mod.serviceConflicts(ui.arena, p.services, try shownStates(ui, p, d));
             if (conflicts.len == 0) return true;
             var text: std.ArrayList(u8) = .empty;
             for (conflicts) |c| try text.appendSlice(ui.arena, ui.fmt("{s} and {s}: {s} ", .{ c.a, c.b, c.why }));
@@ -2155,6 +2180,9 @@ fn screenServices(ui: *Ui, p: Probe, d: *Draft) !bool {
             if (!(try yesNo(ui, "Switch it off?", intro, "switch it off", "keep it on", false) orelse false)) continue;
         };
         d.svc_on[pick] = !d.svc_on[pick];
+        if (selinuxService(p) == pick) {
+            if (!d.svc_on[pick]) d.selinux = .disabled else if (d.selinux == .disabled) d.selinux = .permissive;
+        }
     }
 }
 
@@ -2331,7 +2359,7 @@ fn screenSsh(ui: *Ui, p: *Probe, d: *Draft) !bool {
 
 /// SELinux mode, starting at permissive. NTP and the firewall are
 /// chosen in the services list.
-fn screenOther(ui: *Ui, d: *Draft) !bool {
+fn screenOther(ui: *Ui, p: Probe, d: *Draft) !bool {
     const items = [_]Item{
         .{ .label = "As the image has it", .detail = "leave /etc/selinux/config as the image ships it" },
         .{ .label = "permissive", .detail = "log denials only (the default)" },
@@ -2340,6 +2368,9 @@ fn screenOther(ui: *Ui, d: *Draft) !bool {
     };
     const pick = try menu(ui, "SELinux mode", "Written to /etc/selinux/config in the new system.", &items, if (d.selinux) |m| @as(usize, @backingInt(m)) + 1 else 0) orelse return false;
     d.selinux = if (pick == 0) null else @fromBackingInt(@intCast(pick - 1));
+    if (selinuxService(p)) |i| if (d.svc_on.len == p.services.len) {
+        d.svc_on[i] = d.selinux != .disabled;
+    };
     return true;
 }
 
@@ -3348,6 +3379,41 @@ test "choosing no extra packages forgets a repository the screens mounted" {
     var d: Draft = .{ .packages = &.{"curl"}, .keep_repo = true };
     try std.testing.expect(try screenRepoPick(&ui, &p, .{ .is_root = true, .dry_run = true, .ids = test_ids }, &d));
     try std.testing.expect(p.repo == null and d.packages.len == 0 and !d.keep_repo);
+}
+
+test "services: conflicting ones are red, and unticking selinux is SELinux disabled" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    p.selinux = true;
+    var svcs = [_]probe_mod.Service{ .{ .name = "selinux" }, .{ .name = "chronyd", .enabled = true }, .{ .name = "ntpd", .enabled = true } };
+    p.services = &svcs;
+    // Untick selinux, go to Done, keep the two that conflict.
+    var ui = try testUi(gpa, arena, &([_]Key{.enter} ++ downs(3) ++ [_]Key{ .enter, .up, .enter }));
+    defer ui.screen.deinit(gpa);
+    var d: Draft = .{};
+    try std.testing.expect(try screenServices(&ui, p, &d));
+    try std.testing.expect(!d.svc_on[0]);
+    try std.testing.expectEqual(answers_mod.SelinuxMode.disabled, d.selinux.?);
+    const items = try serviceItems(&ui, p, &d);
+    try std.testing.expect(!items[0].bad and items[0].enabled and items[1].bad and items[2].bad);
+    // The list as drawn has red cells.
+    ui.script = &.{.esc};
+    ui.script_i = 0;
+    try std.testing.expect(!try screenServices(&ui, p, &d));
+    var red = false;
+    for (ui.screen.cells) |c| if (c.attr.fg == .red) {
+        red = true;
+    };
+    try std.testing.expect(red);
+    // Choosing a mode on the SELinux screen ticks the service again.
+    ui.script = &.{ .up, .up, .enter };
+    ui.script_i = 0;
+    try std.testing.expect(try screenOther(&ui, p, &d));
+    try std.testing.expectEqual(answers_mod.SelinuxMode.permissive, d.selinux.?);
+    try std.testing.expect(d.svc_on[0]);
 }
 
 test "a tiny terminal is clipped, not a crash" {

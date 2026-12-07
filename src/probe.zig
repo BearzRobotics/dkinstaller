@@ -288,9 +288,10 @@ const network_services = [_][]const u8{
 
 /// Live-medium services that never belong on an installed system: not listed, so they can't be enabled
 /// (the plan still removes them from the copy).
-const hidden_services = [_][]const u8{"dkinstall-auto"};
+/// Not listed: they are not switches. Another service may depend on one, which is then not "missing".
+const hidden_services = [_][]const u8{ "dkinstall-auto", "elogind-prepare", "selinux-dev" };
 /// Services the system needs to boot and log in: not offered for switching off.
-const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw", "selinux" };
+const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw" };
 
 /// Good to have, so they start ticked, but nothing breaks without them: switching one off asks first.
 const recommended_services = [_][]const u8{ "rootfscheck", "auxfscheck", "fsck", "syslogd", "hwclock", "dbus", "seatd", "dbus-prepare", "sshd-keys" };
@@ -363,7 +364,7 @@ pub fn firstOrdinaryUser(text: []const u8) ?[]const u8 {
 /// among `services`; null if all are there.
 pub fn missingDependency(text: []const u8, services: []const Service) ?[]const u8 {
     var deps: Dependencies = .{ .lines = std.mem.splitScalar(u8, text, '\n') };
-    while (deps.next()) |name| if (findService(services, name) == null) return name;
+    while (deps.next()) |name| if (findService(services, name) == null and !inList(&hidden_services, name)) return name;
     return null;
 }
 
@@ -458,6 +459,8 @@ pub fn applyServiceDefaults(arena: Allocator, io: Io, root: []const u8, services
     for (services) |*sv| {
         const on = asked.get(sv.name) orelse continue;
         if (!on and sv.core) continue;
+        // Whether this one runs is the SELinux mode, which a package default does not decide.
+        if (std.mem.eql(u8, sv.name, "selinux")) continue;
         if (on and !sv.enabled and sv.missing_dep != null) continue;
         sv.preset = on;
     }
@@ -495,6 +498,12 @@ fn ttyOf(name: []const u8) ?struct { n: []const u8, dk: bool } {
     if (rest.len == 0) return null;
     for (rest) |c| if (c < '0' or c > '9') return null;
     return .{ .n = rest, .dk = dk };
+}
+
+test "a hidden service is not a missing dependency" {
+    const none = [_]Service{};
+    try std.testing.expectEqual(null, missingDependency("depends-on: elogind-prepare\nwaits-for: selinux-dev\n", &none));
+    try std.testing.expectEqualStrings("dbus", missingDependency("depends-on: elogind-prepare\ndepends-on: dbus\n", &none).?);
 }
 
 /// Sets `missing_dep` from each service's file (`texts`, in the same order), through any
