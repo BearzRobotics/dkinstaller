@@ -8,6 +8,7 @@ const std = @import("std");
 const fs_mod = @import("fs.zig");
 const bl_mod = @import("bootloader.zig");
 const windows = @import("windows.zig");
+const answers_mod = @import("answers.zig");
 const secure_boot_var = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -106,6 +107,8 @@ pub const Probe = struct {
     accounts: []const []const u8 = &.{},
     /// The dinit services of the system image (the live system is the image).
     services: []const Service = &.{},
+    /// `services.d` drop-ins that could not be used, one line each.
+    bad_service_defaults: []const []const u8 = &.{},
     /// The image has /etc/selinux/config.
     selinux: bool = false,
     /// Network interfaces of the live system (not `lo`).
@@ -262,6 +265,13 @@ pub const Service = struct {
     missing_dep: ?[]const u8 = null,
     /// Worth keeping, not needed: it may be switched off, after a confirmation.
     recommended: bool = false,
+    /// What the image's `services.d` drop-ins ask for; null when they don't name it.
+    preset: ?bool = null,
+
+    /// On or off before the user or the answers file says otherwise.
+    pub fn wanted(self: Service) bool {
+        return self.preset orelse self.enabled;
+    }
 
     /// Where `boot.d/<name>` points when enabled (dkbuild's image step).
     pub fn linkTarget(self: Service, arena: Allocator) ![]const u8 {
@@ -358,7 +368,7 @@ pub fn missingDependency(text: []const u8, services: []const Service) ?[]const u
 }
 
 /// Reads /etc/dinit.d and /usr/lib/dinit.d (files only) and boot.d of the system at `root`.
-pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error![]const Service {
+pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error![]Service {
     var out: std.ArrayList(Service) = .empty;
     const dirs = [_]struct { path: []const u8, usr: bool }{ .{ .path = "/etc/dinit.d", .usr = false }, .{ .path = "/usr/lib/dinit.d", .usr = true } };
     for (dirs) |dd| {
@@ -405,11 +415,73 @@ pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error!
     return out.items;
 }
 
+/// Drop-in directories, in the order they are read: packages first, then the image's own. A later file wins.
+const service_default_dirs = [_][]const u8{ "/usr/lib/dkinstaller/services.d", "/etc/dkinstaller/services.d" };
+
+/// Sets `preset` from the `*.toml` drop-ins of the system at `root`. Names the image has no service for are ignored,
+/// as is switching off a needed service or switching on one with a missing dependency. Returns one line for each
+/// file that could not be used.
+pub fn applyServiceDefaults(arena: Allocator, io: Io, root: []const u8, services: []Service) Allocator.Error![]const []const u8 {
+    var bad: std.ArrayList([]const u8) = .empty;
+    var asked: std.StringArrayHashMapUnmanaged(bool) = .empty;
+    for (service_default_dirs) |dir| {
+        var d = Io.Dir.cwd().openDir(io, try std.fmt.allocPrint(arena, "{s}{s}", .{ root, dir }), .{ .iterate = true }) catch continue;
+        defer d.close(io);
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = d.iterate();
+        while (it.next(io) catch null) |e| {
+            if (std.mem.endsWith(u8, e.name, ".toml")) try names.append(arena, try arena.dupe(u8, e.name));
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        for (names.items) |name| {
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name });
+            const text = readIn(arena, io, root, path) orelse {
+                try bad.append(arena, try std.fmt.allocPrint(arena, "{s}: can't be read", .{path}));
+                continue;
+            };
+            var diag: answers_mod.Diag = .{};
+            const file = answers_mod.parseServiceDefaults(arena, text, &diag) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    try bad.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, diag.message }));
+                    continue;
+                },
+            };
+            for (file.enable) |n| try asked.put(arena, n, true);
+            for (file.disable) |n| try asked.put(arena, n, false);
+        }
+    }
+    for (services) |*sv| {
+        const on = asked.get(sv.name) orelse continue;
+        if (!on and sv.core) continue;
+        if (on and !sv.enabled and sv.missing_dep != null) continue;
+        sv.preset = on;
+    }
+    // A console keeps its agetty when the dkconsole meant to replace it can't be switched on.
+    for (services) |*sv| {
+        if (ttyOf(sv.name) == null or sv.preset != false) continue;
+        var buf: [32]u8 = undefined;
+        const alt = std.fmt.bufPrint(&buf, "dk{s}", .{sv.name}) catch continue;
+        const other = findService(services, alt) orelse continue;
+        if ((asked.get(alt) orelse false) and !other.wanted()) sv.preset = null;
+    }
+    return bad.items;
+}
+
 /// dkconsole supplies `dktty1`..`dktty9`, optional swap-outs for the agetty `tty1`..`tty9`. A `ttyN` is needed for
-/// a login, so it is fixed, unless the image has a `dkttyN` to put on that console instead.
+/// a login, so it is fixed, unless the image has a `dkttyN` to put on that console instead. `tty1` is always fixed
+/// and on: the image's `boot` service starts it itself (`depends-ms`), so it need not be in boot.d.
 pub fn markTtySwaps(services: []Service) void {
     for (services) |*sv| {
         if (!std.mem.startsWith(u8, sv.name, "tty") or sv.name.len == 3) continue;
+        if (std.mem.eql(u8, sv.name, "tty1")) {
+            sv.enabled = true;
+            continue;
+        }
         var buf: [32]u8 = undefined;
         const alt = std.fmt.bufPrint(&buf, "dk{s}", .{sv.name}) catch continue;
         if (findService(services, alt) != null) sv.core = false;
@@ -523,7 +595,7 @@ pub fn serviceConflicts(arena: Allocator, services: []const Service, on: []const
     return out.items;
 }
 
-test "dkconsole: a dkttyN frees the agetty ttyN, and both on the same console conflict" {
+test "dkconsole: tty1 stays fixed and on, a dkttyN frees the other agetty ttyN, and both on the same console conflict" {
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
     const arena = st.allocator();
@@ -531,7 +603,7 @@ test "dkconsole: a dkttyN frees the agetty ttyN, and both on the same console co
         .{ .name = "dktty1" }, .{ .name = "dktty2" }, .{ .name = "tty1", .core = true }, .{ .name = "tty2", .core = true }, .{ .name = "tty3", .core = true },
     };
     markTtySwaps(&svcs);
-    try std.testing.expect(!svcs[2].core and !svcs[3].core and svcs[4].core);
+    try std.testing.expect(svcs[2].core and svcs[2].enabled and !svcs[3].core and svcs[4].core);
     // dkconsole on tty2 and agetty on tty1: fine. Both on tty1: a conflict.
     try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &svcs, &.{ false, true, true, false, true })).len);
     const c = try serviceConflicts(arena, &svcs, &.{ true, false, true, true, true });
@@ -1082,6 +1154,7 @@ fn fixtureServices(arena: Allocator, v: ?json.Value) ![]const Service {
             .core = inList(&core_services, name) or std.mem.startsWith(u8, name, "tty"),
             .recommended = inList(&recommended_services, name),
             .missing_dep = str(o.get("missing_dep")),
+            .preset = if (o.get("preset")) |x| flag(x) else null,
         });
     }
     markTtySwaps(out.items);
@@ -1251,6 +1324,7 @@ pub fn live(arena: Allocator, io: Io) !Probe {
     // it. Without the image mount, the running system is the closest thing.
     const image = imageRoot(io);
     const services = try readServices(arena, io, image);
+    const bad_service_defaults = try applyServiceDefaults(arena, io, image, services);
     const sfs = "/run/live/medium/live/rootfs.sfs";
     const is_live = exists(io, sfs);
     const kernel = if (is_live) findKernel(arena, io, sfs) else null;
@@ -1267,6 +1341,7 @@ pub fn live(arena: Allocator, io: Io) !Probe {
         .live_user = liveUser(arena, io, image),
         .accounts = try readAccounts(arena, io, image),
         .services = services,
+        .bad_service_defaults = bad_service_defaults,
         .selinux = existsIn(arena, io, image, "/etc/selinux/config"),
         .net_ifaces = try readNetIfaces(arena, io),
         .net_stack = detectStack(arena, io, image, services),
@@ -1618,6 +1693,42 @@ test "services and accounts are read from the image tree given" {
     try std.testing.expect(findService(sv, "dk-test-cups").?.enabled);
     try std.testing.expect(!findService(sv, "dk-test-sshd").?.enabled);
     try std.testing.expectEqualStrings("img", liveUser(arena, io, root));
+    // No services.d drop-ins: boot.d alone decides, as before.
+    try std.testing.expectEqual(@as(usize, 0), (try applyServiceDefaults(arena, io, root, sv)).len);
+    for (sv) |s| try std.testing.expect(s.preset == null and s.wanted() == s.enabled);
+}
+
+test "services.d drop-ins: the image's files win, and unusable requests are ignored" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "usr/lib/dkinstaller/services.d");
+    try tmp.dir.createDirPath(io, "etc/dkinstaller/services.d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "usr/lib/dkinstaller/services.d/50-dkconsole.toml", .data =
+        \\[services]
+        \\enable = ["dktty2", "dktty3", "dktty4", "not-in-the-image"]
+        \\disable = ["tty2", "tty3", "tty4", "udevd"]
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/dkinstaller/services.d/10-image.toml", .data = "[services]\ndisable = [\"dktty4\"]\nenable = [\"tty4\"]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/dkinstaller/services.d/90-broken.toml", .data = "[service]\n" });
+    var svcs = [_]Service{
+        .{ .name = "dktty2" },
+        .{ .name = "dktty3", .missing_dep = "gone" },
+        .{ .name = "dktty4" },
+        .{ .name = "tty2", .enabled = true },
+        .{ .name = "tty3", .enabled = true },
+        .{ .name = "tty4", .enabled = true },
+        .{ .name = "udevd", .enabled = true, .core = true },
+    };
+    const bad = try applyServiceDefaults(arena, io, root, &svcs);
+    const want = [_]bool{ true, false, false, false, true, true, true };
+    for (svcs, want) |sv, w| try std.testing.expectEqual(w, sv.wanted());
+    try std.testing.expectEqual(@as(usize, 1), bad.len);
+    try std.testing.expect(std.mem.indexOf(u8, bad[0], "90-broken.toml") != null);
 }
 
 test "a medium's key is trusted only when the system already has the same key" {

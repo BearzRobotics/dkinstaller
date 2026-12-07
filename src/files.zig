@@ -168,9 +168,10 @@ pub const product_name = "FenrirOS";
 /// on, so there the kernel is at the top.
 /// `windows`: add an entry that starts Windows. dklilo finds it itself.
 /// `initrd`: file name of the kernel's initramfs under `/boot` (`initrd.img-X`), when it has one.
-pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u8, separate_boot: bool, windows: bool, microcode: bool, initrd: ?[]const u8) ![]u8 {
+/// `selinux`: add an entry that boots permissive, for a system that does not come up enforcing.
+pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u8, separate_boot: bool, windows: bool, microcode: bool, initrd: ?[]const u8, selinux: bool) ![]u8 {
     const ird = if (initrd) |i| try std.fmt.allocPrint(arena, "    initrd = {s}/{s}\n", .{ if (separate_boot) "" else "/boot", i }) else "";
-    const linux = try std.fmt.allocPrint(arena,
+    var linux: []u8 = try std.fmt.allocPrint(arena,
         \\timeout = 50
         \\default = {[n]s}
         \\
@@ -185,6 +186,14 @@ pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u
         \\{[u]s}{[i]s}    append = "ro rootwait nomodeset"
         \\
     , .{ .u = if (microcode) "    initrd = " ++ microcode_img ++ "\n" else "", .i = ird, .n = product_name, .k = kernel, .r = root_partuuid, .d = if (separate_boot) "" else "/boot" });
+    if (selinux) linux = try std.fmt.allocPrint(arena,
+        \\{[l]s}
+        \\image = {[d]s}/{[k]s}
+        \\    label = {[n]s} (SELinux permissive)
+        \\    root = PARTUUID={[r]s}
+        \\{[u]s}{[i]s}    append = "ro rootwait enforcing=0"
+        \\
+    , .{ .l = linux, .u = if (microcode) "    initrd = " ++ microcode_img ++ "\n" else "", .i = ird, .n = product_name, .k = kernel, .r = root_partuuid, .d = if (separate_boot) "" else "/boot" });
     if (!windows) return linux;
     return std.mem.concat(arena, u8, &.{
         linux,
@@ -257,21 +266,29 @@ test "keymap service" {
     try std.testing.expect(std.mem.indexOf(u8, m, "command = /usr/bin/loadkeys -q de /usr/share/keymaps/fenriros/ctrl-altgr-fn.map\n") != null);
 }
 
+test "dklilo.conf: an image with SELinux gets a permissive entry" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const s = try dkliloConf(st.allocator(), "k", "abc", false, true, true, "initrd.img-k", true);
+    try std.testing.expect(std.mem.indexOf(u8, s, "    label = FenrirOS (SELinux permissive)\n    root = PARTUUID=abc\n    initrd = /boot/microcode.img\n    initrd = /boot/initrd.img-k\n    append = \"ro rootwait enforcing=0\"\n\nother = windows\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "default = FenrirOS\n") != null);
+}
+
 test "dklilo.conf" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const s = try dkliloConf(arena_state.allocator(), "vmlinuz-6.12", "abc", false, false, false, null);
+    const s = try dkliloConf(arena_state.allocator(), "vmlinuz-6.12", "abc", false, false, false, null, false);
     try std.testing.expect(std.mem.indexOf(u8, s, "other") == null);
     try std.testing.expect(std.mem.indexOf(u8, s, "default = FenrirOS\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "label = FenrirOS (safe mode)") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "label = dkrescue") == null);
-    const mc = try dkliloConf(arena_state.allocator(), "k", "abc", false, false, true, "initrd.img-k");
+    const mc = try dkliloConf(arena_state.allocator(), "k", "abc", false, false, true, "initrd.img-k", false);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mc, "    initrd = /boot/microcode.img\n"));
     try std.testing.expect(std.mem.indexOf(u8, s, "initrd") == null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mc, "    initrd = /boot/initrd.img-k\n"));
     try std.testing.expect(std.mem.indexOf(u8, mc, "microcode.img\n    initrd = /boot/initrd.img-k") != null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, s, "ro rootwait "));
-    try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), "k", "abc", false, true, false, null), "\"ro rootwait nomodeset\"\n\nother = windows\n    label = Windows\n"));
+    try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), "k", "abc", false, true, false, null, false), "\"ro rootwait nomodeset\"\n\nother = windows\n    label = Windows\n"));
     try std.testing.expect(std.mem.indexOf(u8, s, "image = /boot/vmlinuz-6.12") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "root = PARTUUID=abc") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "nomodeset") != null);

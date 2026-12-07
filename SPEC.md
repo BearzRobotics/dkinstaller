@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.8). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.9). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -498,6 +498,21 @@ session don't count; without that mount, the running system is read.
   dkbuild's image step does: `ln -sfn ../NAME boot.d/NAME` (service in
   `/etc/dinit.d`) or `ln -sfn /usr/lib/dinit.d/NAME boot.d/NAME`; disabling
   removes the link. Only differences from the image become steps.
+- **Service defaults.** The image may ship `*.toml` drop-ins that say what
+  starts ticked, in `/usr/lib/dkinstaller/services.d/` (from packages) and
+  `/etc/dkinstaller/services.d/` (the image's own):
+
+      [services]
+      enable  = ["dktty2"]
+      disable = ["tty2"]
+
+  They are read in that order, by file name within each directory, and a later
+  file wins. Over them come the user's ticks or the answers file; unattended
+  installs get the defaults too. Ignored: a name the image has no service for,
+  switching off a needed service, and switching on one with a missing
+  dependency (a `ttyN` then stays on if its `dkttyN` can't be). A file that
+  does not parse is skipped whole, with a warning during the install. With no
+  drop-ins, `boot.d` alone decides.
 - **SSH.** Only when sshd is ticked in the services list (which is where it
   is switched on or off; the screens don't ask again): root login (`no` default, `prohibit-password`,
   `yes`), password login, and a key for the new user: pasted, read from a
@@ -515,11 +530,11 @@ session don't count; without that mount, the running system is read.
   half (no passphrase) exists only on the new system. An `[ssh]` section on an
   image without sshd is refused.
 - **Consoles.** dkconsole's `dktty1`..`dktty9` are optional swap-outs for the agetty
-  `tty1`..`tty9`. A `ttyN` is fixed unless the image has a `dkttyN`; both on the same console is a conflict (a warning,
+  `tty1`..`tty9`. `tty1` is always on and fixed (the image's `boot` service starts it). Another `ttyN` is fixed unless the image has a `dkttyN`; both on the same console is a conflict (a warning,
   nothing is unticked). agetty on one console and dkconsole on another is fine.
 - **SELinux.** NTP and the firewall are services, so they are chosen in the
   services list only (the answers file also has `ntp` and `firewall` keys).
-  SELinux mode (`enforcing` is the installer's default, as in AlmaLinux; `permissive`,
+  SELinux mode (`permissive` is the installer's default until the image boots enforcing; `enforcing`,
   `disabled`, or "as the image has it" (answers file without the key): `SELINUX=` in `/etc/selinux/config`, with `sed`).
 - **Timezone** must be a file in the image's `/usr/share/zoneinfo` when it
   has one, for the screens and answers files alike. The screen is a list of the image's
@@ -530,16 +545,17 @@ session don't count; without that mount, the running system is read.
 SELinux labelling: when `/etc/selinux/config` and
 `/etc/selinux/targeted/contexts/files/file_contexts` exist in the new system
 and `setfiles` exists, the last steps run `setfiles -F -r TARGET -e ... 
-file_contexts TARGET` (skipping `/proc /sys /dev /run /tmp` and the ESP).
+file_contexts TARGET` (skipping `/proc /sys /dev /run` and the ESP).
 With the policy but no `setfiles`, the installer writes `/.autorelabel`.
 Without the policy the steps are skipped silently (the dry run says they run
 only if the policy exists). A labelling failure is a warning, never an
 error. When the mode is enforcing it is also fail-safe: if `setfiles` fails, or
 the policy is there but `setfiles` is not, the installer writes
 `SELINUX=permissive` (and `/.autorelabel`) so the system does not boot
-enforcing with unlabelled files. The kernel command line is not touched
-(SELinux is the kernel's default security module; `/etc/selinux/config`
-decides the mode).
+enforcing with unlabelled files. The default boot entry's command line is not
+touched (SELinux is the kernel's default security module;
+`/etc/selinux/config` decides the mode). With dklilo, an image with SELinux also
+gets a "(SELinux permissive)" menu entry that adds `enforcing=0`.
 
 Something has to load the policy at boot, or the mode has no effect (the
 installed system boots with SELinux disabled). The image does that with the

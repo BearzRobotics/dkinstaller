@@ -594,6 +594,25 @@ fn nonEmpty(s: []const u8) bool {
 
 /// Reads typed values out of the parsed document, with errors that name the
 /// section and key.
+/// One `services.d` drop-in of the image: a `[services]` section as in an answers file.
+pub const ServiceDefaults = struct { enable: []const []const u8 = &.{}, disable: []const []const u8 = &.{} };
+
+pub fn parseServiceDefaults(arena: Allocator, text: []const u8, diag: *Diag) !ServiceDefaults {
+    var tdiag: toml.Diagnostic = .{};
+    const doc = toml.Document.parse(arena, text, .{}, &tdiag) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fail(diag, try std.fmt.allocPrint(arena, "line {d}: {s}", .{ tdiag.line, tdiag.message })),
+    };
+    var p: Parser = .{ .arena = arena, .diag = diag };
+    try p.only(doc.root, &.{"services"}, "");
+    const t = try p.section(doc.root, "services") orelse return .{};
+    try p.only(t, &.{ "enable", "disable" }, "services");
+    return .{
+        .enable = try p.strings(t, "services", "enable", validServiceName, "invalid service name"),
+        .disable = try p.strings(t, "services", "disable", validServiceName, "invalid service name"),
+    };
+}
+
 const Parser = struct {
     arena: Allocator,
     diag: *Diag,

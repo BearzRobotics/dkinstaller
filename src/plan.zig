@@ -911,10 +911,10 @@ fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, ker
     const only_ucode = try arena.dupe([]const u8, &.{ucode});
     const only_ird = try arena.dupe([]const u8, &.{ird});
     const both = try arena.dupe([]const u8, &.{ ucode, ird });
-    try b.fileWhen("Write dklilo.conf (with CPU microcode and initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, ird_name), 0o644, .{ .exists = both });
-    try b.fileWhen("Write dklilo.conf (with CPU microcode)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, null), 0o644, .{ .exists = only_ucode, .none_of = only_ird });
-    try b.fileWhen("Write dklilo.conf (with initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, ird_name), 0o644, .{ .exists = only_ird, .none_of = only_ucode });
-    try b.fileWhen("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, null), 0o644, .{ .none_of = both });
+    try b.fileWhen("Write dklilo.conf (with CPU microcode and initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, ird_name, p.selinux), 0o644, .{ .exists = both });
+    try b.fileWhen("Write dklilo.conf (with CPU microcode)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, null, p.selinux), 0o644, .{ .exists = only_ucode, .none_of = only_ird });
+    try b.fileWhen("Write dklilo.conf (with initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, ird_name, p.selinux), 0o644, .{ .exists = only_ird, .none_of = only_ucode });
+    try b.fileWhen("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, null, p.selinux), 0o644, .{ .none_of = both });
     switch (p.firmware) {
         .uefi => {
             const esp = layout.esp_dev.?;
@@ -1080,7 +1080,7 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
     // Enforcing: `sh -c` runs setfiles and, if it fails, drops to permissive.
     if (enforcing) try argv.appendSlice(b.arena, &.{ "sh", "-c", selinux_fallback_script, "sh" });
     try argv.appendSlice(b.arena, &.{ "setfiles", "-F", "-r", target });
-    const skip = [_][]const u8{ "/proc", "/sys", "/dev", "/run", "/tmp" };
+    const skip = [_][]const u8{ "/proc", "/sys", "/dev", "/run" };
     for (skip) |d| try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, d }) });
     if (esp_mounted) try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, esp_at }) });
     // A kept partition's labels are its owner's business; /home is labelled, so that this system can use it.
@@ -1146,6 +1146,15 @@ fn planConfig(b: *Builder, p: Probe, a: Answers) BuildError!void {
     const arena = b.arena;
     var changes: std.ArrayList(SvcChange) = .empty;
     const net_mode: ?answers_mod.NetMode = if (a.network) |n| n.mode else null;
+    // The image's services.d defaults come first; everything below overrides them.
+    for (p.services) |sv| if (sv.preset) |on| {
+        if (net_mode != .@"manual-shell" or !isNetService(sv.name)) try setSvc(b, &changes, sv.name, on);
+    };
+    for (p.bad_service_defaults) |why| try b.steps.append(arena, .{
+        .desc = try b.fmt("Service defaults ignored: {s}", .{why}),
+        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{"false"}) } },
+        .soft = true,
+    });
     // Manual: the network services are off. Manual-shell: the user's session
     // decides, the installer leaves them alone.
     if (net_mode == .manual) for (probe_mod.net_service_names) |n| {
@@ -1161,7 +1170,7 @@ fn planConfig(b: *Builder, p: Probe, a: Answers) BuildError!void {
         const svc = probe_mod.ntpService(p.services) orelse return b.refuse("NTP was chosen but the image has no NTP service (chronyd, ntpd, openntpd, ntpsec)", .{});
         try setSvc(b, &changes, svc.name, on);
     }
-    var ssh_on = if (probe_mod.findService(p.services, "sshd")) |sv| sv.enabled else false;
+    var ssh_on = if (probe_mod.findService(p.services, "sshd")) |sv| sv.wanted() else false;
     if (a.ssh) |ssh| {
         if (probe_mod.findService(p.services, "sshd") == null) return b.refuse("SSH was chosen but the image has no sshd service", .{});
         if (ssh.enable) |on| {

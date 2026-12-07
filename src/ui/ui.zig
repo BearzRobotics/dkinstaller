@@ -649,8 +649,8 @@ const Draft = struct {
     /// Per probe service: switched on at boot (starts as the image has it).
     svc_on: []bool = &.{},
     ssh: ?answers_mod.Ssh = null,
-    /// The installer's default is enforcing, as AlmaLinux has it; null leaves the image's config alone.
-    selinux: ?answers_mod.SelinuxMode = .enforcing,
+    /// The installer's default is permissive until the image boots enforcing; null leaves the image's config alone.
+    selinux: ?answers_mod.SelinuxMode = .permissive,
     domain: ?[]const u8 = null,
     network: ?answers_mod.Network = null,
 
@@ -866,7 +866,7 @@ fn next(ui: *Ui, p: Probe, d: *Draft, from: Scr) Scr {
 /// Whether sshd starts at boot as the services list now stands.
 fn sshdTicked(p: Probe, d: *const Draft) bool {
     for (p.services, 0..) |sv, i| {
-        if (std.mem.eql(u8, sv.name, "sshd")) return if (d.svc_on.len == p.services.len) d.svc_on[i] else sv.enabled;
+        if (std.mem.eql(u8, sv.name, "sshd")) return if (d.svc_on.len == p.services.len) d.svc_on[i] else sv.wanted();
     }
     return false;
 }
@@ -2095,10 +2095,10 @@ fn screenNetwork(ui: *Ui, p: *Probe, d: *Draft) !bool {
     }
 }
 
-/// The services as the image has them, for when the list was never opened.
+/// The services as the image wants them, for when the list was never opened.
 fn serviceStates(ui: *Ui, p: Probe) ![]bool {
     const on = try ui.arena.alloc(bool, p.services.len);
-    for (p.services, on) |sv, *o| o.* = sv.enabled;
+    for (p.services, on) |sv, *o| o.* = sv.wanted();
     return on;
 }
 
@@ -2134,7 +2134,7 @@ fn screenServices(ui: *Ui, p: Probe, d: *Draft) !bool {
     if (d.svc_on.len != p.services.len) {
         d.svc_on = try ui.arena.alloc(bool, p.services.len);
         // Interface names stay the same from one boot to the next only if udev-persist-net runs, so it starts ticked.
-        for (p.services, 0..) |sv, i| d.svc_on[i] = sv.enabled or (std.mem.eql(u8, sv.name, "udev-persist-net") and !sv.core and sv.missing_dep == null);
+        for (p.services, 0..) |sv, i| d.svc_on[i] = sv.preset orelse (sv.enabled or (std.mem.eql(u8, sv.name, "udev-persist-net") and !sv.core and sv.missing_dep == null));
     }
     var cur: usize = 0;
     var top: usize = 0;
@@ -2329,13 +2329,13 @@ fn screenSsh(ui: *Ui, p: *Probe, d: *Draft) !bool {
     }
 }
 
-/// SELinux mode, starting at enforcing. NTP and the firewall are
+/// SELinux mode, starting at permissive. NTP and the firewall are
 /// chosen in the services list.
 fn screenOther(ui: *Ui, d: *Draft) !bool {
     const items = [_]Item{
         .{ .label = "As the image has it", .detail = "leave /etc/selinux/config as the image ships it" },
-        .{ .label = "permissive", .detail = "log denials only" },
-        .{ .label = "enforcing", .detail = "enforce the policy (the default)" },
+        .{ .label = "permissive", .detail = "log denials only (the default)" },
+        .{ .label = "enforcing", .detail = "enforce the policy" },
         .{ .label = "disabled", .detail = "no SELinux" },
     };
     const pick = try menu(ui, "SELinux mode", "Written to /etc/selinux/config in the new system.", &items, if (d.selinux) |m| @as(usize, @backingInt(m)) + 1 else 0) orelse return false;
@@ -2347,7 +2347,7 @@ fn ssh_on_summary(a: answers_mod.Answers, p: Probe) bool {
     if (a.ssh) |sh| if (sh.enable) |e| return e;
     for (a.services_enable) |n| if (std.mem.eql(u8, n, "sshd")) return true;
     for (a.services_disable) |n| if (std.mem.eql(u8, n, "sshd")) return false;
-    if (probe_mod.findService(p.services, "sshd")) |sv| return sv.enabled;
+    if (probe_mod.findService(p.services, "sshd")) |sv| return sv.wanted();
     return false;
 }
 
@@ -2358,7 +2358,7 @@ fn buildAnswers(ui: *Ui, d: *const Draft, p: Probe) !answers_mod.Answers {
     if (d.svc_on.len == p.services.len) for (p.services, 0..) |sv, i| {
         if (netService(sv.name) and (nm == .manual or nm == .@"manual-shell")) continue;
         if (d.svc_on[i] and !sv.enabled) try en.append(ui.arena, sv.name);
-        if (!d.svc_on[i] and sv.enabled) try dis.append(ui.arena, sv.name);
+        if (!d.svc_on[i] and (sv.enabled or sv.wanted())) try dis.append(ui.arena, sv.name);
     };
     const chosen = d.partitioning == .existing;
     return .{
