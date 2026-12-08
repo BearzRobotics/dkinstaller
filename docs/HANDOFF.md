@@ -1,11 +1,17 @@
-# Handoff: dkinstaller 0.0.9-rc.11
+# Handoff: dkinstaller 0.0.9-rc.12
 
-State as of 2026-12-07. Branch `prerelease/0.0.9-rc.3`, tag `v0.0.9-rc.11`. The ISO is built by a separate dkbuild
+State as of 2026-12-07. Branch `prerelease/0.0.9-rc.3`, tag `v0.0.9-rc.12`. The ISO is built by a separate dkbuild
 instance; nothing here builds one.
+
+## What changed since rc.11
+
+- Unattended encryption: `[install] encrypt_public_key` (docs/AUTOINSTALL.md). The ISO needs `age`. dkbuild checked the
+  `age -a -r KEY` command; the installer has never run it, and the save beside the answers file is untested.
+- AUTOINSTALL.md no longer says ZFS is refused.
 
 ## What changed since rc.10
 
-- Encrypted root and ZFS root (SPEC.md 5.3): whole disk and dklilo only. Encryption is screens only.
+- Encrypted root and ZFS root (SPEC.md 5.3): whole disk and dklilo only.
 - ZFS packages are removed from a system with no use for ZFS.
 - Boot entries: `splash` when plymouth is installed; an optional "(text login)" entry.
 - Fixed: with a separate `/boot`, dklilo.conf named the microcode as `/boot/microcode.img`, a path that is not there.
@@ -25,9 +31,11 @@ make enforcing the default again once a fresh install boots and logs in under it
 
 ## Next
 
-1. dkbuild makes an ISO with rc.11 (the user asked it to wait for this release). Check, in QEMU on UEFI and BIOS or on
+1. dkbuild makes an ISO with rc.12. Check, in QEMU on UEFI and BIOS or on
    the test machine:
    - Encrypted install: boots through dklilo and unlocks, with a non-US keymap too.
+   - Unattended encrypted install, answers file on a USB stick: the .age file is on the stick and on /boot, decrypts,
+     and its passphrase unlocks the disk.
    - ZFS install: boots; `/home` is mounted; `rootfscheck` and `rootrw` cope; no new SELinux denials in permissive.
    - The final screen's shell reopens an encrypted or ZFS root.
    - An ext4 install ends without ZFS, and that step gives no warning.

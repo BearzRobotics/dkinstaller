@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.11). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.12). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -358,8 +358,9 @@ asking for the passphrase, which is 8 to 128 printable ASCII characters. It
 goes to `cryptsetup` on stdin without a newline, never in a command line or the
 log. The initramfs step is then required, no boot entry is written without it,
 and every entry has `root = /dev/mapper/luks-UUID` and `rd.luks.uuid=UUID`.
-The mapper is closed at the end and after a failure. An answers file can't ask
-for encryption. Free space, existing partitions, GRUB and systemd-boot are not
+The mapper is closed at the end and after a failure. An answers file asks with
+`encrypt_public_key`: the passphrase is generated, encrypted to that SSH key
+with `age`, and only that form is written (docs/AUTOINSTALL.md). Free space, existing partitions, GRUB and systemd-boot are not
 supported yet.
 
 #### ZFS root

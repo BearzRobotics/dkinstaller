@@ -637,6 +637,8 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         .unusable => |why| return b.refuse("the root filesystem {s} can't be used: {s}", .{ fs_mod.info(a.root_fs).name, why }),
     }
 
+    if (a.encrypt_public_key != null and (a.encrypt_passphrase == null or a.encrypted_passphrase == null))
+        return b.refuse("the passphrase for encrypt_public_key could not be made (is age on the live system, and is the key one it takes?)", .{});
     if (a.encrypt_passphrase) |pw| {
         if (a.partitioning != .auto) return b.refuse("encryption works only when the whole disk is used, so far", .{});
         if (loader != .dklilo) return b.refuse("encryption works only with dklilo, so far", .{});
@@ -655,6 +657,12 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         if (loader != .dklilo) return b.refuse("the text login boot entry is made only with dklilo", .{});
         if (!p.text_boot) return b.refuse("this image has no text-boot service (dinit-services r23 or later), so the text login entry would still start the desktop", .{});
     }
+
+    // First of all: nothing is erased unless the way to get the passphrase back could be written.
+    if (a.encrypt_key_output) |path| if (a.encrypted_passphrase) |blob| {
+        try b.cmd("Create the folder for the encrypted passphrase", &.{ "mkdir", "-p", std.fs.path.dirname(path) orelse "/" });
+        try b.file("Save the encrypted passphrase", path, blob, 0o600);
+    };
 
     const layout: Layout = switch (a.partitioning) {
         .auto => if (a.root_fs == .zfs) try planAutoZfs(b, disk, ids) else if (a.encrypt_passphrase) |pw| try planAutoEncrypted(b, disk, a.root_fs, ids, pw) else try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids),
@@ -731,6 +739,8 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         try b.cmd("Mount the EFI System Partition as /boot", &.{ "mount", "-o", "umask=0077", esp, target ++ "/boot" });
         try b.cmd("Put the kernel files on the EFI System Partition", &.{ "sh", "-c", "cp -r --no-preserve=all " ++ boot_stash ++ "/. " ++ target ++ "/boot/ && rm -rf " ++ boot_stash });
     }
+
+    if (a.encrypted_passphrase) |blob| try b.file("Keep the encrypted passphrase on /boot", target ++ "/boot/disk-passphrase.age", blob, 0o600);
 
     // The initramfs takes this copy, and the pool is imported under it at boot.
     if (layout.zfs) try b.cmd("Make the new system's host id", &.{ "zgenhostid", "-f", "-o", target ++ "/etc/hostid" });
@@ -2849,6 +2859,24 @@ test "ZFS is removed from a system that has no use for it" {
     disks[p.disks.len] = other;
     p.disks = disks;
     try std.testing.expect(!contains(try dryRun(arena, (try build(arena, p, a, test_ids)).plan), "del zfs"));
+}
+
+test "unattended encryption: only the encrypted passphrase is written, before the disk is erased" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    p.luks = true;
+    var a = svcAnswers();
+    a.encrypt_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample";
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "could not be made"));
+    a.encrypt_passphrase = "aaaaa-bbbbb-ccccc";
+    a.encrypted_passphrase = "-----BEGIN AGE ENCRYPTED FILE-----\nxyz\n";
+    a.encrypt_key_output = "/run/keys/host.age";
+    const out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(!contains(out, "aaaaa-bbbbb-ccccc"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "write /run/keys/host.age").? < std.mem.indexOf(u8, out, "wipefs").?);
+    try std.testing.expect(contains(out, "write /run/dkrescue-install/target/boot/disk-passphrase.age"));
 }
 
 test "boot splash and text login entry" {

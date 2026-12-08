@@ -240,8 +240,15 @@ pub const Answers = struct {
     extra_users: []const ExtraUser = &.{},
     timezone: []const u8 = "UTC",
     keymap: ?[]const u8 = null,
-    /// Encrypt the root with this passphrase (LUKS2). Set by the screens only: an answers file can't ask for it.
+    /// Encrypt the root with this passphrase (LUKS2); null: no encryption. Typed on the screens, or generated for
+    /// `encrypt_public_key`: an answers file never holds it.
     encrypt_passphrase: ?[]const u8 = null,
+    /// Answers file: encrypt, with a generated passphrase that only this SSH key's owner can read back.
+    encrypt_public_key: ?[]const u8 = null,
+    /// Also write the encrypted passphrase here (a path on the live system).
+    encrypt_key_output: ?[]const u8 = null,
+    /// The generated passphrase encrypted to `encrypt_public_key` (age, armored). Set by the program, not read.
+    encrypted_passphrase: ?[]const u8 = null,
     /// dklilo: an extra boot menu entry that stops at a text login.
     text_login_entry: bool = false,
     /// Autoinstall: the disk (path, kernel name or by-id link) the file allows to be erased.
@@ -305,6 +312,43 @@ pub fn passphraseError(s: []const u8) ?[]const u8 {
     if (s.len > 128) return "Use at most 128 characters.";
     for (s) |c| if (c < 0x20 or c > 0x7e) return "Only plain letters, digits, punctuation and spaces.";
     return null;
+}
+
+/// 32 characters that are hard to mistake for each other, so each random byte picks one without bias.
+const passphrase_alphabet = "abcdefghijkmnopqrstuvwxz23456789";
+
+/// Random bytes `generatePassphrase` needs.
+pub const passphrase_entropy = 30;
+
+/// 30 characters (150 bits) in groups of five.
+pub fn generatePassphrase(arena: Allocator, random: *const [passphrase_entropy]u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (random, 0..) |r, i| {
+        if (i > 0 and i % 5 == 0) try out.append(arena, '-');
+        try out.append(arena, passphrase_alphabet[r % passphrase_alphabet.len]);
+    }
+    return out.items;
+}
+
+test "a generated passphrase, and the keys an answers file may name" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    try std.testing.expectEqual(@as(usize, 32), passphrase_alphabet.len);
+    const random: [passphrase_entropy]u8 = @splat(33);
+    const pw = try generatePassphrase(arena, &random);
+    try std.testing.expectEqualStrings("bbbbb-bbbbb-bbbbb-bbbbb-bbbbb-bbbbb", pw);
+    try std.testing.expect(passphraseError(pw) == null);
+    const system = "[system]\nroot_hash = \"$6$saltsalt$rootrootrootroot\"\nuser = \"u\"\nuser_hash = \"$6$saltsalt$useruseruseruser\"\n";
+    const install = "[install]\ndisk = \"sda\"\npartitioning = \"auto\"\n";
+    const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample me";
+    var diag: Diag = .{};
+    const a = try parse(arena, install ++ "encrypt_public_key = \"" ++ key ++ "\"\n" ++ system, &diag);
+    try std.testing.expectEqualStrings(key, a.encrypt_public_key.?);
+    try std.testing.expect(a.encrypt_passphrase == null);
+    try std.testing.expect(std.meta.isError(parse(arena, install ++ "encrypt_public_key = \"ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHA\"\n" ++ system, &diag)));
+    try std.testing.expect(std.meta.isError(parse(arena, install ++ "encrypt_passphrase = \"correct horse\"\n" ++ system, &diag)));
+    try std.testing.expect(std.meta.isError(parse(arena, install ++ "encrypt_key_output = \"/x\"\n" ++ system, &diag)));
 }
 
 /// `useradd`'s default rule: `[a-z_][a-z0-9_-]*$?`, 32 characters at most.
@@ -386,7 +430,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     };
 
     const install = try p.section(root, "install") orelse return fail(diag, "[install] is required");
-    try p.only(install, &.{ "disk", "partitioning", "firmware", "root_fs", "bootloader", "confirm_erase", "erase_windows", "replace_windows_boot_code", "when_done", "text_login_entry" }, "install");
+    try p.only(install, &.{ "disk", "partitioning", "firmware", "root_fs", "bootloader", "confirm_erase", "erase_windows", "replace_windows_boot_code", "when_done", "text_login_entry", "encrypt_public_key", "encrypt_key_output" }, "install");
     a.disk = try p.str(install, "install", "disk") orelse return fail(diag, "[install] disk is required");
     a.partitioning = try p.enumv(Partitioning, install, "install", "partitioning", "auto, free-space or existing") orelse
         return fail(diag, "[install] partitioning is required");
@@ -397,6 +441,17 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     if (try p.boolean(install, "install", "erase_windows")) |v| a.erase_windows = v;
     if (try p.boolean(install, "install", "replace_windows_boot_code")) |v| a.replace_windows_boot_code = v;
     if (try p.boolean(install, "install", "text_login_entry")) |v| a.text_login_entry = v;
+    if (try p.str(install, "install", "encrypt_public_key")) |v| {
+        // What `age` encrypts to; it refuses ecdsa and hardware (sk-) keys.
+        if (!validPubKey(v) or !(std.mem.startsWith(u8, v, "ssh-ed25519 ") or std.mem.startsWith(u8, v, "ssh-rsa ")))
+            return fail(diag, "[install] encrypt_public_key must be an ssh-ed25519 or ssh-rsa public key line");
+        a.encrypt_public_key = v;
+    }
+    if (try p.str(install, "install", "encrypt_key_output")) |v| {
+        if (a.encrypt_public_key == null) return fail(diag, "[install] encrypt_key_output goes with encrypt_public_key");
+        if (v.len < 2 or v[0] != '/') return fail(diag, "[install] encrypt_key_output must be an absolute path");
+        a.encrypt_key_output = v;
+    }
     if (try p.enumv(WhenDone, install, "install", "when_done", "reboot, poweroff or shell")) |v| a.when_done = v;
     if (try p.enumv(FirmwareChoice, install, "install", "firmware", "auto or bios")) |v| a.firmware = v;
     if (try p.enumv(fs_mod.Fs, install, "install", "root_fs", "ext4, ext3, ext2, btrfs, xfs or zfs")) |v| a.root_fs = v;

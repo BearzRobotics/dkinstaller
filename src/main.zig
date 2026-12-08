@@ -221,6 +221,19 @@ pub fn main(init: std.process.Init) !u8 {
         };
     }
 
+    // Unattended encryption: the passphrase is made here and kept only encrypted to the given key. A failure leaves
+    // both fields empty, and the plan refuses.
+    if (file_answers) |*fa| if (fa.encrypt_public_key) |key| {
+        var random: [dk.answers.passphrase_entropy]u8 = undefined;
+        io.random(&random);
+        const passphrase = try dk.answers.generatePassphrase(arena, &random);
+        const blob = if (dry_run) "(a dry run does not run age)\n" else dk.execute.ageEncrypt(arena, io, key, passphrase);
+        if (blob) |b| {
+            fa.encrypt_passphrase = passphrase;
+            fa.encrypted_passphrase = b;
+        }
+    };
+
     // Probe
     var probe: dk.probe.Probe = if (probe_path) |pp| blk: {
         const t = Io.Dir.cwd().readFileAlloc(io, pp, arena, .limited(8 << 20)) catch |e| {
@@ -371,6 +384,14 @@ pub fn main(init: std.process.Init) !u8 {
     // The answers are parsed and the plan built: let go of the medium read for them,
     // so it isn't left mounted (and its directory left behind) during and after the install.
     if (mounted_for_answers) {
+        // A copy beside the answers file, where it can be read without starting the new system.
+        if (!dry_run) if (run_answers) |ra| if (ra.encrypted_passphrase) |blob| {
+            const path = try std.fmt.allocPrint(arena, "{s}/disk-passphrase-{s}.age", .{ dk.auto.mount_point, ra.hostname });
+            const rw = std.process.run(arena, io, .{ .argv = &.{ "mount", "-o", "remount,rw", dk.auto.mount_point } }) catch null;
+            const saved = rw != null and rw.?.term.success() and if (Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = blob })) |_| true else |_| false;
+            try err.print("{s}\n", .{if (saved) "autoinstall: the encrypted passphrase is beside the answers file" else "warning: the encrypted passphrase could not be saved beside the answers file"});
+            try err.flush();
+        };
         _ = std.process.run(arena, io, .{ .argv = &.{ "umount", dk.auto.mount_point } }) catch {};
         Io.Dir.cwd().deleteDir(io, dk.auto.mount_point) catch {};
         mounted_for_answers = false;
@@ -425,6 +446,7 @@ pub fn main(init: std.process.Init) !u8 {
         };
         terminal.deinit();
         have_term = false;
+        if (end != .quit) try showEncryptedPassphrase(io, run_answers.?);
         switch (end) {
             .reboot => {
                 var child = std.process.spawn(io, .{ .argv = &.{"reboot"} }) catch return 0;
@@ -462,6 +484,7 @@ pub fn main(init: std.process.Init) !u8 {
             }
             try out_w.interface.print("Installation complete.\n", .{});
             try out_w.interface.flush();
+            try showEncryptedPassphrase(io, run_answers.?);
             if (auto_mode) {
                 const what: []const []const u8 = switch (run_answers.?.when_done) {
                     .reboot => &.{"reboot"},
@@ -497,6 +520,22 @@ pub fn main(init: std.process.Init) !u8 {
             return 1;
         },
     }
+}
+
+/// The encrypted passphrase on the console (or serial line): safe to show, only the key's owner can read it.
+fn showEncryptedPassphrase(io: Io, a: dk.answers.Answers) !void {
+    const blob = a.encrypted_passphrase orelse return;
+    var buf: [4096]u8 = undefined;
+    var w: Io.File.Writer = .init(.stdout(), io, &buf);
+    try w.interface.print(
+        \\
+        \\The disk passphrase, encrypted to your SSH key (also in /boot/disk-passphrase.age):
+        \\{s}
+        \\Read it with:  age -d -i ~/.ssh/id_ed25519 disk-passphrase.age
+        \\Then change it (cryptsetup luksChangeKey) and delete the file.
+        \\
+    , .{blob});
+    try w.interface.flush();
 }
 
 /// Mounts each candidate medium read-only (never anything already mounted, the

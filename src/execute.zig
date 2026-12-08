@@ -652,6 +652,22 @@ fn openLuks(io: Io, l: plan_mod.Luks) bool {
     return term.success();
 }
 
+/// `plaintext` encrypted to the SSH public key with `age`, armored; null when age is missing or refuses. The
+/// plaintext goes on stdin. (age warns on stderr about post-quantum keys: that is not a failure.)
+pub fn ageEncrypt(arena: Allocator, io: Io, public_key: []const u8, plaintext: []const u8) ?[]const u8 {
+    var child = std.process.spawn(io, .{ .argv = &.{ "age", "-a", "-r", public_key }, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore }) catch return null;
+    child.stdin.?.writeStreamingAll(io, plaintext) catch {};
+    child.stdin.?.close(io);
+    child.stdin = null;
+    var buf: [4096]u8 = undefined;
+    var reader = child.stdout.?.readerStreaming(io, &buf);
+    const out = reader.interface.allocRemaining(arena, .limited(64 * 1024)) catch null;
+    const term = child.wait(io) catch return null;
+    if (!term.success()) return null;
+    const text = out orelse return null;
+    return if (std.mem.startsWith(u8, text, "-----BEGIN AGE ENCRYPTED FILE-----")) text else null;
+}
+
 /// `mount` as the install did it: with the asked-for options, if any.
 fn mountQuiet(io: Io, dev: []const u8, at: []const u8, options: ?[]const u8) bool {
     const o = options orelse return runQuiet(io, &.{ "mount", dev, at });

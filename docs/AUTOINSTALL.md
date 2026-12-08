@@ -81,9 +81,9 @@ partitioning = "auto"
 # auto (the default): install for the way the live system booted. bios: install for BIOS/legacy boot
 # even when the live system booted with UEFI. (There is no "uefi": a BIOS boot cannot make UEFI boot entries.)
 #firmware = "auto"
-# The root filesystem: ext4 (the default), ext3, ext2, btrfs or xfs (not with dklilo, which cannot read it).
-# zfs is refused (it needs an initramfs), as is a filesystem whose tools are not on the live disc, or that
-# the installed kernel cannot mount without one, with the reason (SPEC.md 5.3.4).
+# The root filesystem: ext4 (the default), ext3, ext2, btrfs, xfs (not with dklilo, which cannot read it) or
+# zfs (partitioning = "auto" with dklilo, on an image with the ZFS packages). A filesystem whose tools are not on
+# the live disc, or that the installed system cannot boot from, is refused with the reason (SPEC.md 5.3.4).
 #root_fs = "ext4"
 # REQUIRED for an autoinstall. Must name the disk the plan erases: its path, its
 # kernel name, or a /dev/disk/by-id/... link to it. A selector is not enough.
@@ -97,8 +97,13 @@ confirm_erase = "/dev/nvme0n1"
 # erase_windows.
 #replace_windows_boot_code = false
 # dklilo only: an extra boot menu entry that stops at a text login instead of the desktop (the image needs its
-# text-boot service). An encrypted root can't be asked for here; only the screens do that.
+# text-boot service).
 #text_login_entry = false
+# Encrypt the root (LUKS2): partitioning = "auto" with dklilo, not zfs, on an image with cryptsetup-initramfs
+# and age. The installer makes the passphrase and keeps it only encrypted to this key (ssh-ed25519 or ssh-rsa).
+#encrypt_public_key = "ssh-ed25519 AAAA... you@example"
+# Also write the encrypted passphrase to this path on the live system.
+#encrypt_key_output = "/run/disk-passphrase.age"
 # reboot (default), poweroff or shell, after everything is unmounted.
 when_done = "reboot"
 
@@ -200,6 +205,25 @@ doesn't count; set `[ssh] allow_lockout = true` to go on).
 
 The WiFi passphrase is the one secret in plain text (it has no hash form); it
 is never printed or logged, but keep the file private.
+
+## Encrypted root
+
+No passphrase goes in the answers file. With `encrypt_public_key` the installer
+generates one (30 characters, groups of five), encrypts it to your SSH public key
+with `age`, and writes the result:
+
+- to `/boot/disk-passphrase.age` on the new system;
+- beside the answers file as `disk-passphrase-<hostname>.age`, when that file was
+  found on a removable drive;
+- to `encrypt_key_output`, if set;
+- on the console or serial line at the end.
+
+The machine asks for the passphrase at every boot, so the first boot needs
+someone who has decrypted it:
+
+    age -d -i ~/.ssh/id_ed25519 disk-passphrase.age
+
+Then change it with `cryptsetup luksChangeKey` and delete the file.
 
 ## Try it without erasing anything
 
