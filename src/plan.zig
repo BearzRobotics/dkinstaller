@@ -842,7 +842,8 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try b.steps.append(arena, .{
         .desc = "Set up the new system's caches and databases (dksysconf; this can take a few minutes)",
         .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "dksysconf", "--root", target, "run", "--all" }) } },
-        .when = .{ .exists = &.{ "/usr/bin/dksysconf", target ++ "/usr/bin/dksysconf" } },
+        // The new system is a copy of the live one, so what it has is here to run.
+        .when = .{ .any_of = &dksysconf_paths },
         .soft = true,
     });
     try unbindMounts(b);
@@ -983,14 +984,16 @@ fn planUser(b: *Builder, name: []const u8, pw: answers_mod.Password, admin: bool
     try b.cmdStdin(try b.fmt("Set the password of {s}", .{name}), chpasswdArgv(pw), try b.fmt("{s}:{s}\n", .{ name, pwText(pw) }), true);
 }
 
+const dkinitramfs_paths = [_][]const u8{ target ++ "/usr/sbin/dkinitramfs", target ++ "/usr/bin/dkinitramfs" };
+const dksysconf_paths = [_][]const u8{ target ++ "/usr/sbin/dksysconf", target ++ "/usr/bin/dksysconf" };
+
 fn planInitramfs(b: *Builder, kernel: []const u8, required: bool) !void {
-    const dk = target ++ "/usr/bin/dkinitramfs";
     try bindMounts(b);
     try b.steps.append(b.arena, .{
         .desc = "Make the initramfs",
         .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "chroot", target, "dkinitramfs", "--name", kernel["vmlinuz-".len..] }) } },
         // An encrypted or ZFS root can't be mounted without it: then it has to be there and work.
-        .when = if (required) .{} else .{ .exists = try b.arena.dupe([]const u8, &.{dk}) },
+        .when = if (required) .{} else .{ .any_of = &dkinitramfs_paths },
         .soft = !required,
     });
     if (required) try b.cmd("Check the initramfs was made", &.{ "test", "-s", try b.fmt("{s}/boot/initrd.img-{s}", .{ target, kernel["vmlinuz-".len..] }) });
@@ -1218,6 +1221,10 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
     // A kept partition's labels are its owner's business; /home is labelled, so that this system can use it.
     for (extra) |x| if (x.fat or (x.kept and !std.mem.eql(u8, x.at, "/home"))) try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, x.at }) });
     try argv.appendSlice(b.arena, &.{ selinux_file_contexts, target });
+    // setfiles stops where another filesystem is mounted, so each one is named. Not the FAT ones (no labels) or the
+    // kept ones left alone above.
+    for (extra) |x| if (!x.fat and !(x.kept and !std.mem.eql(u8, x.at, "/home"))) try argv.appendSlice(b.arena, &.{try b.fmt("{s}{s}", .{ target, x.at })});
+    if (b.zfs) try argv.appendSlice(b.arena, &.{target ++ "/home"});
     try b.steps.append(b.arena, .{
         .desc = if (enforcing) "SELinux: label the new system (only when its policy is installed); on failure the system is set permissive" else "SELinux: label the new system (only when its policy is installed)",
         .action = .{ .command = .{ .argv = argv.items } },
@@ -2877,6 +2884,53 @@ test "unattended encryption: only the encrypted passphrase is written, before th
     try std.testing.expect(!contains(out, "aaaaa-bbbbb-ccccc"));
     try std.testing.expect(std.mem.indexOf(u8, out, "write /run/keys/host.age").? < std.mem.indexOf(u8, out, "wipefs").?);
     try std.testing.expect(contains(out, "write /run/dkrescue-install/target/boot/disk-passphrase.age"));
+}
+
+/// The arguments of the setfiles step after the file_contexts path: what gets labelled.
+fn labelled(plan: Plan) []const []const u8 {
+    for (plan.steps) |s| switch (s.action) {
+        .command => |c| {
+            var seen = false;
+            for (c.argv) |arg| if (std.mem.eql(u8, arg, "setfiles")) {
+                seen = true;
+            };
+            if (!seen) continue;
+            for (c.argv, 0..) |arg, i| if (std.mem.eql(u8, arg, selinux_file_contexts)) return c.argv[i + 1 ..];
+        },
+        else => {},
+    };
+    return &.{};
+}
+
+test "every filesystem of the new system is named for labelling, and the sbin programs are looked for" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    var a = svcAnswers();
+    const plain = (try build(arena, p, a, test_ids)).plan;
+    try std.testing.expectEqual(@as(usize, 1), labelled(plain).len);
+    const out = try dryRun(arena, plain);
+    try std.testing.expect(contains(out, "/run/dkrescue-install/target/usr/sbin/dkinitramfs"));
+    try std.testing.expect(contains(out, "/run/dkrescue-install/target/usr/sbin/dksysconf"));
+    // An encrypted root has its own /boot.
+    p.luks = true;
+    a.encrypt_passphrase = "correct horse";
+    var got = labelled((try build(arena, p, a, test_ids)).plan);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("/run/dkrescue-install/target/boot", got[1]);
+    // ZFS: /boot and the /home dataset.
+    a.encrypt_passphrase = null;
+    a.root_fs = .zfs;
+    p.zfs = true;
+    p.tools = &.{ "zpool", "zfs" };
+    const svcs = try arena.alloc(probe_mod.Service, p.services.len + 1);
+    @memcpy(svcs[0..p.services.len], p.services);
+    svcs[p.services.len] = .{ .name = "zfs" };
+    p.services = svcs;
+    got = labelled((try build(arena, p, a, test_ids)).plan);
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    try std.testing.expectEqualStrings("/run/dkrescue-install/target/home", got[2]);
 }
 
 test "boot splash and text login entry" {

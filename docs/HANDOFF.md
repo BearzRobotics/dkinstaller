@@ -1,7 +1,14 @@
-# Handoff: dkinstaller 0.0.9-rc.12
+# Handoff: dkinstaller 0.0.9-rc.13
 
-State as of 2026-12-07. Branch `prerelease/0.0.9-rc.3`, tag `v0.0.9-rc.12`. The ISO is built by a separate dkbuild
+State as of 2026-12-08. Branch `prerelease/0.0.9-rc.3`. Tag `v0.0.9-rc.13`. The ISO is built by a separate dkbuild
 instance; nothing here builds one.
+
+## What changed in rc.13
+
+- Fixed: `dkinitramfs` and `dksysconf` were looked for in `/usr/bin`; they are in `/usr/sbin`. So every encrypted and ZFS
+  install was refused, ordinary installs kept the image's prebuilt initramfs (rc.4 to rc.12), and `dksysconf` never ran
+  (rc.10 to rc.12). **Both steps run on an install for the first time from this release.**
+- Fixed: SELinux labelling stopped at the root filesystem; separate partitions and the ZFS `/home` are now named.
 
 ## What changed since rc.11
 
@@ -31,7 +38,7 @@ make enforcing the default again once a fresh install boots and logs in under it
 
 ## Next
 
-1. dkbuild makes an ISO with rc.12. Check, in QEMU on UEFI and BIOS or on
+1. dkbuild makes an ISO with rc.13. Check, in QEMU on UEFI and BIOS or on
    the test machine:
    - Encrypted install: boots through dklilo and unlocks, with a non-US keymap too.
    - Unattended encrypted install, answers file on a USB stick: the .age file is on the stick and on /boot, decrypts,
@@ -42,15 +49,38 @@ make enforcing the default again once a fresh install boots and logs in under it
    - The splash and the "(text login)" entries.
    - Services screen: conflicts are red and readable; unticking `selinux` preselects "disabled".
    - The installed `/etc/apk/repositories` is the image's target repository; the dksysconf step has no warning.
+   - The initramfs and dksysconf steps run (not "skipped"), and an ordinary ext4 install still boots.
+   - `ls -Z /boot /home` on a ZFS or separate-partition install shows labels.
    - An enforcing install boots and logs in. "(SELinux permissive)" is the way back.
 2. If enforcing works, ask whether to make it the screens' default again (`src/ui/ui.zig`, `Draft.selinux`).
 
+## What the installer looks for in an image (dkbuild's side)
+
+An option that is missing on the screens usually means one of these is not in the image.
+
+| Feature | Needs |
+|---|---|
+| Encrypted root | `pre-mount.d/30-luks` (cryptsetup-initramfs), `cryptsetup`, `dkinitramfs` |
+| Unattended encryption | the above, and `age` on the live system |
+| ZFS root | `pre-mount.d/40-zfs` (zfs-initramfs), `zpool`, `extra/zfs.ko` for the kernel, `dkinitramfs`, the `zfs` service |
+| Text login question | `/etc/dinit.d/text-boot` (dinit-services r23), and greetd or sddm |
+| Splash | `/usr/sbin/plymouthd` in the new system |
+
+The hooks are under `/usr/lib/dkinitramfs/hooks/`. On an install without ZFS, check that `zfs-kmod` really goes when
+`zfs` and `zfs-initramfs` are removed: it holds kernel upgrades back.
+
+## Not supported yet
+
+Encryption or ZFS with free space, existing partitions, GRUB or systemd-boot; encryption of a ZFS root; unlocking at
+boot without typing (TPM or key file).
+
 ## Test machine
 
-A LAN machine the user said may be broken by testing; ask for its address and login. Left by this work, all of it
-gone after a fresh install: a hand-loaded SELinux module `dk_initramfs`, a hand-written `file_contexts.local`
-(delete the file; `semanage` does not know it), a static IP, extra dklilo entries, and backups in `/root`. dkconsole
-had an unreleased build on it for the user to check: ask before wiping it.
+A LAN machine the user said may be broken by testing; ask for its address and login. Its SSH host key had changed on
+the evening of 2026-12-07, which fits a fresh install but was not confirmed with the user. If it was **not**
+reinstalled, it still has this work's leftovers: a hand-loaded SELinux module `dk_initramfs`, a hand-written
+`file_contexts.local` (delete the file; `semanage` does not know it), a static IP, extra dklilo entries, and backups
+in `/root`.
 
 ## Open issues
 
@@ -69,10 +99,13 @@ had an unreleased build on it for the user to check: ask before wiping it.
 
 - Build: Zig 0.17.1. Release build: `zig build -Dtarget=x86_64-linux-musl -Dcpu=x86_64 -Doptimize=ReleaseSafe --prefix OUT`.
   `[_]Key{.down} ** 25` does not compile; use the `downs(n)` helper in `src/ui/ui.zig`.
+- `zig build test` does not compile `src/main.zig`: run the release build before tagging. Some tests flush to disk, so
+  on a busy machine a run has taken 25 minutes while doing nothing; check the load before calling it stuck.
 - The doc-sync test requires the toml block in `docs/AUTOINSTALL.md` to match `tests/auto/example.toml` exactly.
 - QEMU harness: `tests/qemu/qemu_test.py` (pexpect). Live login is user `live`, then `sudo -s`. The test ISO may carry
   `dkrescue-install` at its root; the harness overlays it. Put VM disks on `/mnt/scratch` (the user asked), and delete
   them afterwards. The host is often under heavy load, so installs and builds can take 30 minutes or more.
 - Release convention: version in `build.zig.zon` and `SPEC.md` line 3; commit "Version 0.0.9-rc.N: ..."; tag
-  `v0.0.9-rc.N`. Never commit the Windows ISO in the repo root. Test ISOs are in `/mnt/dkbuild/out`.
+  `v0.0.9-rc.N`; push both; a GitHub pre-release (`gh release create --prerelease --latest=false`, no files);
+  send dkbuild the tag archive's URL and sha256. Releasing needs the user's OK. Never commit the Windows ISO in the repo root. Test ISOs are in `/mnt/dkbuild/out`.
 - Do not `pkill` by pattern; it can hit the user's own VMs. Use `TaskStop` on background jobs instead.

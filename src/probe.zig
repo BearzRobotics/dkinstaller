@@ -1361,10 +1361,10 @@ pub fn live(arena: Allocator, io: Io) !Probe {
         .services = services,
         .bad_service_defaults = bad_service_defaults,
         .selinux = existsIn(arena, io, image, "/etc/selinux/config"),
-        .luks = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/30-luks") and existsIn(arena, io, image, "/usr/bin/dkinitramfs") and
+        .luks = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/30-luks") and hasProgram(arena, io, image, "dkinitramfs") and
             (existsIn(arena, io, image, "/usr/sbin/cryptsetup") or existsIn(arena, io, image, "/usr/bin/cryptsetup")),
         .text_boot = existsIn(arena, io, image, "/etc/dinit.d/text-boot"),
-        .zfs = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs") and existsIn(arena, io, image, "/usr/bin/dkinitramfs") and
+        .zfs = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs") and hasProgram(arena, io, image, "dkinitramfs") and
             existsIn(arena, io, image, "/usr/sbin/zpool") and hasZfsModule(arena, io, image, kernel),
         .net_ifaces = try readNetIfaces(arena, io),
         .net_stack = detectStack(arena, io, image, services),
@@ -1499,6 +1499,24 @@ fn livePaths(arena: Allocator, io: Io) ![]const []const u8 {
 /// Which of `fs.kernel_symbols` are `=y` in `/boot/config-<version>` of the live system
 /// (the system image the new system is copied from has the same file). None if the
 /// config is not there: nothing is then claimed to be built in.
+/// In /usr/sbin (where the packages put the programs that run as root) or /usr/bin.
+fn hasProgram(arena: Allocator, io: Io, root: []const u8, comptime name: []const u8) bool {
+    return existsIn(arena, io, root, "/usr/sbin/" ++ name) or existsIn(arena, io, root, "/usr/bin/" ++ name);
+}
+
+test "a program in /usr/sbin or /usr/bin of the image is found" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.createDirPath(std.testing.io, "usr/sbin");
+    try std.testing.expect(!hasProgram(arena, std.testing.io, root, "dkinitramfs"));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "usr/sbin/dkinitramfs", .data = "" });
+    try std.testing.expect(hasProgram(arena, std.testing.io, root, "dkinitramfs"));
+}
+
 /// Whether a module directory of the kernel's series (`vmlinuz-7.3-...` has `7.3.x-...`) holds `extra/zfs.ko`.
 fn hasZfsModule(arena: Allocator, io: Io, root: []const u8, kernel: ?[]const u8) bool {
     const k = kernel orelse return false;

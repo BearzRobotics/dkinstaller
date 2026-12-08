@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.12). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.13). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -593,7 +593,9 @@ session don't count; without that mount, the running system is read.
 SELinux labelling: when `/etc/selinux/config` and
 `/etc/selinux/targeted/contexts/files/file_contexts` exist in the new system
 and `setfiles` exists, the last steps run `setfiles -F -r TARGET -e ... 
-file_contexts TARGET` (skipping `/proc /sys /dev /run` and the ESP).
+file_contexts TARGET` (skipping `/proc /sys /dev /run` and the ESP). `setfiles` does not cross into
+another filesystem, so every other one mounted there (a separate `/boot` or
+`/home`, the ZFS `/home` dataset) is named after `TARGET`.
 With the policy but no `setfiles`, the installer writes `/.autorelabel`.
 Without the policy the steps are skipped silently (the dry run says they run
 only if the policy exists). A labelling failure is a warning, never an
