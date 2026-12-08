@@ -27,6 +27,9 @@ confirm_erase = "/dev/nvme0n1"
 # the boot loader: its startup code is replaced, and a BIOS Windows may then not start. Separate from
 # erase_windows.
 #replace_windows_boot_code = false
+# dklilo only: an extra boot menu entry that stops at a text login instead of the desktop (the image needs its
+# text-boot service). An encrypted root can't be asked for here; only the screens do that.
+#text_login_entry = false
 # reboot (default), poweroff or shell, after everything is unmounted.
 when_done = "reboot"
 

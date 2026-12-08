@@ -605,10 +605,12 @@ const Scr = enum {
     user,
     timezone,
     keymap,
+    encrypt,
     network,
     services,
     ssh,
     other,
+    boot_entry,
     repo_pick,
     packages,
     summary,
@@ -644,6 +646,9 @@ const Draft = struct {
     extra_users: []const answers_mod.ExtraUser = &.{},
     timezone: []const u8 = "UTC",
     keymap: []const u8 = "us",
+    /// Encrypt the root with this (null: don't).
+    passphrase: ?[]const u8 = null,
+    text_login_entry: bool = false,
     packages: []const []const u8 = &.{},
     keep_repo: bool = false,
     trust_medium_key: bool = false,
@@ -810,6 +815,15 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                     go = next(ui, p, &d, .keymap);
                 }
             },
+            .encrypt => {
+                if (try screenEncrypt(ui, &d)) go = next(ui, p, &d, .encrypt);
+            },
+            .boot_entry => {
+                if (try yesNo(ui, "Text login boot entry", "Add a boot menu entry that stops at a text login instead of the desktop? The normal entry stays the default.", "add the entry", "no extra entry", d.text_login_entry)) |v| {
+                    d.text_login_entry = v;
+                    go = next(ui, p, &d, .boot_entry);
+                }
+            },
             .network => {
                 if (try screenNetwork(ui, &p, &d)) go = next(ui, p, &d, .network);
             },
@@ -843,20 +857,24 @@ fn next(ui: *Ui, p: Probe, d: *Draft, from: Scr) Scr {
     var cur = from;
     while (true) {
         cur = switch (cur) {
-            .keymap => .network,
+            .keymap => .encrypt,
+            .encrypt => .network,
             .network => .services,
             .services => .ssh,
             .ssh => .other,
-            .other => .repo_pick,
+            .other => .boot_entry,
+            .boot_entry => .repo_pick,
             else => .summary,
         };
         switch (cur) {
+            .encrypt => if (mayEncrypt(p, d)) return cur,
             .network => if (p.net_stack != .none) return cur,
             .services => if (p.services.len > 0) return cur,
             .ssh => if (sshdTicked(p, d)) return cur else {
                 d.ssh = null; // sshd may have been unticked after the SSH screens
             },
             .other => if (p.selinux) return cur,
+            .boot_entry => if (mayAddTextEntry(p, d)) return cur,
             .repo_pick => {
                 const online = liveOnline(ui);
                 if (p.repo != null and !online) return .packages;
@@ -865,6 +883,42 @@ fn next(ui: *Ui, p: Probe, d: *Draft, from: Scr) Scr {
             },
             else => return cur,
         }
+    }
+}
+
+/// Encryption: the whole disk, dklilo, and an image that can unlock it.
+fn mayEncrypt(p: Probe, d: *const Draft) bool {
+    return p.luks and d.partitioning == .auto and d.bootloader == .dklilo and d.root_fs != .zfs;
+}
+
+/// The text login entry is worth asking about when there is a login screen to skip.
+fn mayAddTextEntry(p: Probe, d: *const Draft) bool {
+    return p.text_boot and d.bootloader == .dklilo and (probe_mod.findService(p.services, "greetd") != null or probe_mod.findService(p.services, "sddm") != null);
+}
+
+/// Asks whether to encrypt, loads the chosen keymap on this console (the passphrase has to be typed the way the
+/// boot prompt will read it), then asks for the passphrase twice.
+fn screenEncrypt(ui: *Ui, d: *Draft) !bool {
+    while (true) {
+        const want = try yesNo(ui, "Encryption", "Encrypt the root partition? A passphrase is then needed at every boot, and without it the data is gone. /boot (kernels) is not encrypted.", "encrypt the root", "no encryption", d.passphrase != null) orelse return false;
+        if (!want) {
+            d.passphrase = null;
+            return true;
+        }
+        if (ui.io) |io| {
+            const ok = if (std.process.run(ui.arena, io, .{ .argv = &.{ "loadkeys", "-q", d.keymap } })) |r| r.term.success() else |_| false;
+            if (!ok) {
+                const why = ui.fmt("The keymap {s} could not be loaded here, so the passphrase would be typed in another layout than the boot prompt may use. Go on anyway?", .{d.keymap});
+                if (!(try yesNo(ui, "Keymap not loaded", why, "go on", "go back", false) orelse false)) continue;
+            }
+        }
+        var f = [_]Field{
+            .{ .label = "Passphrase", .secret = true, .text = d.passphrase orelse "", .validate = answers_mod.passphraseError },
+            .{ .label = "Confirm", .secret = true, .text = d.passphrase orelse "", .same_as = 0, .mismatch = "The two passphrases don't match." },
+        };
+        if (!try form(ui, "Disk passphrase", ui.fmt("At least 8 characters. It is typed with the {s} keymap, now and at boot.", .{d.keymap}), &f, null)) continue;
+        d.passphrase = f[0].text;
+        return true;
     }
 }
 
@@ -1151,7 +1205,7 @@ fn screenRootFs(ui: *Ui, p: Probe, d: *Draft) !bool {
     var items: std.ArrayList(Item) = .empty;
     for (fs_mod.all) |f| {
         const i = fs_mod.info(f);
-        const bc: fs_mod.BootCheck = .{ .readable = bl_mod.canReadRoot(d.bootloader, f), .loader = bl_mod.info(d.bootloader).name };
+        const bc: fs_mod.BootCheck = .{ .readable = bl_mod.canReadRoot(d.bootloader, f), .loader = bl_mod.info(d.bootloader).name, .zfs = p.zfs and d.partitioning == .auto and d.bootloader == .dklilo };
         const av = try fs_mod.availability(ui.arena, f, p.tools, p.kernel_builtin, bc);
         switch (av) {
             .ok => try items.append(ui.arena, .{
@@ -2138,15 +2192,16 @@ fn serviceItems(ui: *Ui, p: Probe, d: *Draft) ![]const Item {
     for (p.services, 0..) |sv, i| {
         const net_svc = netService(sv.name);
         const note: []const u8 = if (net_svc and mode == .@"manual-shell") "   (set by hand)" else if (net_svc and mode == .manual) "   (off: manual network)" else if (sv.network) "   (network server)" else if (sv.missing_dep != null) "   (missing dependency)" else if (sv.core) "   (needed)" else if (sv.recommended) "   (recommended)" else if (selinuxService(p) == i) "   (off = SELinux disabled)" else "";
+        const zfs_needed = d.root_fs == .zfs and std.mem.eql(u8, sv.name, "zfs");
         const clash: []const u8 = for (conflicts) |c| {
             if (std.mem.eql(u8, c.a, sv.name)) break ui.fmt("   (conflicts with {s})", .{c.b});
             if (std.mem.eql(u8, c.b, sv.name)) break ui.fmt("   (conflicts with {s})", .{c.a});
         } else "";
         try items.append(ui.arena, .{
-            .label = ui.fmt("[{c}] {s}{s}{s}", .{ @as(u8, if (on[i]) 'x' else ' '), sv.name, note, clash }),
+            .label = ui.fmt("[{c}] {s}{s}{s}", .{ @as(u8, if (on[i]) 'x' else ' '), sv.name, if (zfs_needed) "   (needed: ZFS root)" else note, clash }),
             .detail = sv.label,
             .bad = clash.len > 0,
-            .enabled = !sv.core and (sv.enabled or sv.missing_dep == null) and !(net_svc and (mode == .manual or mode == .@"manual-shell")),
+            .enabled = !zfs_needed and !sv.core and (sv.enabled or sv.missing_dep == null) and !(net_svc and (mode == .manual or mode == .@"manual-shell")),
         });
     }
     try items.append(ui.arena, .{ .label = "Done", .detail = "keep these choices" });
@@ -2161,6 +2216,10 @@ fn screenServices(ui: *Ui, p: Probe, d: *Draft) !bool {
         for (p.services, 0..) |sv, i| d.svc_on[i] = sv.preset orelse (sv.enabled or (std.mem.eql(u8, sv.name, "udev-persist-net") and !sv.core and sv.missing_dep == null));
         if (selinuxService(p)) |i| d.svc_on[i] = d.selinux != .disabled;
     }
+    // A ZFS root needs its service, whatever was chosen before the filesystem was.
+    if (d.root_fs == .zfs) for (p.services, 0..) |sv, i| if (std.mem.eql(u8, sv.name, "zfs")) {
+        d.svc_on[i] = true;
+    };
     var cur: usize = 0;
     var top: usize = 0;
     while (true) {
@@ -2399,6 +2458,8 @@ fn buildAnswers(ui: *Ui, d: *const Draft, p: Probe) !answers_mod.Answers {
         .services_disable = dis.items,
         .ssh = d.ssh,
         .selinux = d.selinux,
+        .encrypt_passphrase = if (mayEncrypt(p, d)) d.passphrase else null,
+        .text_login_entry = mayAddTextEntry(p, d) and d.text_login_entry,
         .disk = d.disk.?.name,
         .partitioning = d.partitioning,
         .root_fs = d.root_fs,
@@ -2459,7 +2520,12 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
         if (describeContents(ui.arena, disk)) |c| {
             try lines.append(ui.arena, .{ .text = ui.fmt("  found: {s}", .{c}), .attr = danger });
         } else try lines.append(ui.arena, .{ .text = "  (nothing found on it)", .attr = dim });
-        try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP (FAT32), rest root ({s})", .{fs_mod.info(d.root_fs).name}) });
+        if (a.encrypt_passphrase != null) {
+            try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP, 2 GiB /boot, rest encrypted root ({s})", .{fs_mod.info(d.root_fs).name}) });
+            try lines.append(ui.arena, .{ .text = "The root is ENCRYPTED. Lose the passphrase and the data is gone.", .attr = warn });
+        } else if (d.root_fs == .zfs) {
+            try lines.append(ui.arena, .{ .text = "Layout: 1 MiB BIOS boot, 512 MiB ESP, 2 GiB /boot, rest ZFS pool rpool (/home its own dataset)" });
+        } else try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP (FAT32), rest root ({s})", .{fs_mod.info(d.root_fs).name}) });
     } else if (d.partitioning == .@"free-space") {
         const s = (try plan_mod.freeSpace(ui.arena, planFirmware(p, d), disk, null)).ok;
         for ([_][]const u8{
@@ -3414,6 +3480,29 @@ test "services: conflicting ones are red, and unticking selinux is SELinux disab
     try std.testing.expect(try screenOther(&ui, p, &d));
     try std.testing.expectEqual(answers_mod.SelinuxMode.permissive, d.selinux.?);
     try std.testing.expect(d.svc_on[0]);
+}
+
+test "the encryption screen: offered for the whole disk with dklilo, passphrase typed twice" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    var d: Draft = .{};
+    try std.testing.expect(!mayEncrypt(p, &d));
+    p.luks = true;
+    try std.testing.expect(mayEncrypt(p, &d));
+    d.partitioning = .existing;
+    try std.testing.expect(!mayEncrypt(p, &d));
+    d.partitioning = .auto;
+    const keys = [_]Key{ .up, .enter } ++ testKeys("longenough") ++ [_]Key{.enter} ++ testKeys("longenough") ++ [_]Key{.enter};
+    var ui = try testUi(gpa, arena, &keys);
+    defer ui.screen.deinit(gpa);
+    var scr: Scr = .keymap;
+    scr = next(&ui, p, &d, scr);
+    try std.testing.expectEqual(Scr.encrypt, scr);
+    try std.testing.expect(try screenEncrypt(&ui, &d));
+    try std.testing.expectEqualStrings("longenough", d.passphrase.?);
 }
 
 test "a tiny terminal is clipped, not a crash" {

@@ -240,6 +240,10 @@ pub const Answers = struct {
     extra_users: []const ExtraUser = &.{},
     timezone: []const u8 = "UTC",
     keymap: ?[]const u8 = null,
+    /// Encrypt the root with this passphrase (LUKS2). Set by the screens only: an answers file can't ask for it.
+    encrypt_passphrase: ?[]const u8 = null,
+    /// dklilo: an extra boot menu entry that stops at a text login.
+    text_login_entry: bool = false,
     /// Autoinstall: the disk (path, kernel name or by-id link) the file allows to be erased.
     confirm_erase: ?[]const u8 = null,
     /// Windows, BitLocker or NTFS volumes may be erased or formatted.
@@ -292,6 +296,15 @@ pub fn validHostname(name: []const u8) bool {
         for (l) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
     }
     return true;
+}
+
+/// Why `s` can't be the disk passphrase, or null. Printable ASCII only: it is typed again at boot, before anything
+/// that could compose other characters.
+pub fn passphraseError(s: []const u8) ?[]const u8 {
+    if (s.len < 8) return "Use at least 8 characters.";
+    if (s.len > 128) return "Use at most 128 characters.";
+    for (s) |c| if (c < 0x20 or c > 0x7e) return "Only plain letters, digits, punctuation and spaces.";
+    return null;
 }
 
 /// `useradd`'s default rule: `[a-z_][a-z0-9_-]*$?`, 32 characters at most.
@@ -373,7 +386,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     };
 
     const install = try p.section(root, "install") orelse return fail(diag, "[install] is required");
-    try p.only(install, &.{ "disk", "partitioning", "firmware", "root_fs", "bootloader", "confirm_erase", "erase_windows", "replace_windows_boot_code", "when_done" }, "install");
+    try p.only(install, &.{ "disk", "partitioning", "firmware", "root_fs", "bootloader", "confirm_erase", "erase_windows", "replace_windows_boot_code", "when_done", "text_login_entry" }, "install");
     a.disk = try p.str(install, "install", "disk") orelse return fail(diag, "[install] disk is required");
     a.partitioning = try p.enumv(Partitioning, install, "install", "partitioning", "auto, free-space or existing") orelse
         return fail(diag, "[install] partitioning is required");
@@ -383,6 +396,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     }
     if (try p.boolean(install, "install", "erase_windows")) |v| a.erase_windows = v;
     if (try p.boolean(install, "install", "replace_windows_boot_code")) |v| a.replace_windows_boot_code = v;
+    if (try p.boolean(install, "install", "text_login_entry")) |v| a.text_login_entry = v;
     if (try p.enumv(WhenDone, install, "install", "when_done", "reboot, poweroff or shell")) |v| a.when_done = v;
     if (try p.enumv(FirmwareChoice, install, "install", "firmware", "auto or bios")) |v| a.firmware = v;
     if (try p.enumv(fs_mod.Fs, install, "install", "root_fs", "ext4, ext3, ext2, btrfs, xfs or zfs")) |v| a.root_fs = v;

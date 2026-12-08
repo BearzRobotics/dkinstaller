@@ -71,6 +71,8 @@ fn has(list: []const []const u8, name: []const u8) bool {
 pub const BootCheck = struct {
     readable: bool,
     loader: []const u8,
+    /// A ZFS root can be booted here: the whole disk (with its own /boot), dklilo, and the image's initramfs hook.
+    zfs: bool = false,
 };
 
 /// SPEC.md 5.3.4: the tools first (so a missing tool is what the user is told,
@@ -88,7 +90,8 @@ pub fn availability(arena: Allocator, fs: Fs, tools: []const []const u8, kernel_
     if (n > 0) {
         return .{ .unusable = try std.fmt.allocPrint(arena, "the live disc is missing {s} (package {s})", .{ missing.items, i.package }) };
     }
-    if (fs == .zfs) return .{ .unusable = "ZFS needs an initramfs with the ZFS module, which installed systems do not have yet" };
+    // The loader never reads a ZFS root: /boot is its own partition.
+    if (fs == .zfs) return if (boot.zfs) .ok else .{ .unusable = "ZFS needs the whole disk, dklilo, and an image with zfs, its kernel module and zfs-initramfs" };
     if (i.kernel_symbol) |sym| {
         if (!has(kernel_builtin, sym)) {
             return .{ .unusable = try std.fmt.allocPrint(arena, "{s} is a module in this kernel, so it needs an initramfs, which installed systems do not have yet (it is built in from linux r4)", .{i.name}) };
@@ -136,7 +139,7 @@ pub fn mkfsArgv(arena: Allocator, fs: Fs, label: ?[]const u8, uuid: []const u8, 
             if (label) |l| try a.appendSlice(arena, &.{ "-L", l });
             try a.appendSlice(arena, &.{ "-m", try std.fmt.allocPrint(arena, "uuid={s}", .{uuid}), dev });
         },
-        // Not selectable (availability): the pool is made by a later release.
+        // Only as the root of the automatic layout, which makes the pool itself (plan.planAutoZfs).
         .zfs => try a.appendSlice(arena, &.{ "zpool", "create", dev }),
     }
     return a.items;

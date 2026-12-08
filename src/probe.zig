@@ -111,6 +111,12 @@ pub const Probe = struct {
     bad_service_defaults: []const []const u8 = &.{},
     /// The image has /etc/selinux/config.
     selinux: bool = false,
+    /// The image can boot an encrypted root: cryptsetup, dkinitramfs and the unlock hook.
+    luks: bool = false,
+    /// The image can boot a ZFS root: zpool, the module for its kernel, dkinitramfs and the import hook.
+    zfs: bool = false,
+    /// The image honours `fenriros.text` on the kernel command line (the `text-boot` service).
+    text_boot: bool = false,
     /// Network interfaces of the live system (not `lo`).
     net_ifaces: []const NetIface = &.{},
     /// Which network stack the image has (the target is a copy of it).
@@ -289,7 +295,7 @@ const network_services = [_][]const u8{
 /// Live-medium services that never belong on an installed system: not listed, so they can't be enabled
 /// (the plan still removes them from the copy).
 /// Not listed: they are not switches. Another service may depend on one, which is then not "missing".
-const hidden_services = [_][]const u8{ "dkinstall-auto", "elogind-prepare", "selinux-dev" };
+const hidden_services = [_][]const u8{ "dkinstall-auto", "elogind-prepare", "selinux-dev", "text-boot" };
 /// Services the system needs to boot and log in: not offered for switching off.
 const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw" };
 
@@ -1104,6 +1110,9 @@ pub fn fromFixture(arena: Allocator, text: []const u8) !Probe {
         .disks = try fixtureFree(arena, o.get("sfdisk"), try parseLsblk(arena, lsblk_text)),
         .services = try fixtureServices(arena, o.get("services")),
         .selinux = if (o.get("selinux")) |v| flag(v) else false,
+        .luks = if (o.get("luks")) |v| flag(v) else false,
+        .text_boot = if (o.get("text_boot")) |v| flag(v) else false,
+        .zfs = if (o.get("zfs")) |v| flag(v) else false,
         .live_user = str(o.get("live_user")) orelse "rescue",
         .accounts = try fixtureStrings(arena, o.get("accounts")),
         .net_ifaces = try fixtureIfaces(arena, o.get("net_ifaces")),
@@ -1352,6 +1361,11 @@ pub fn live(arena: Allocator, io: Io) !Probe {
         .services = services,
         .bad_service_defaults = bad_service_defaults,
         .selinux = existsIn(arena, io, image, "/etc/selinux/config"),
+        .luks = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/30-luks") and existsIn(arena, io, image, "/usr/bin/dkinitramfs") and
+            (existsIn(arena, io, image, "/usr/sbin/cryptsetup") or existsIn(arena, io, image, "/usr/bin/cryptsetup")),
+        .text_boot = existsIn(arena, io, image, "/etc/dinit.d/text-boot"),
+        .zfs = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs") and existsIn(arena, io, image, "/usr/bin/dkinitramfs") and
+            existsIn(arena, io, image, "/usr/sbin/zpool") and hasZfsModule(arena, io, image, kernel),
         .net_ifaces = try readNetIfaces(arena, io),
         .net_stack = detectStack(arena, io, image, services),
         .live_connections = try readConnections(arena, io),
@@ -1485,6 +1499,28 @@ fn livePaths(arena: Allocator, io: Io) ![]const []const u8 {
 /// Which of `fs.kernel_symbols` are `=y` in `/boot/config-<version>` of the live system
 /// (the system image the new system is copied from has the same file). None if the
 /// config is not there: nothing is then claimed to be built in.
+/// Whether a module directory of the kernel's series (`vmlinuz-7.3-...` has `7.3.x-...`) holds `extra/zfs.ko`.
+fn hasZfsModule(arena: Allocator, io: Io, root: []const u8, kernel: ?[]const u8) bool {
+    const k = kernel orelse return false;
+    if (!std.mem.startsWith(u8, k, "vmlinuz-")) return false;
+    const rest = k["vmlinuz-".len..];
+    const series = rest[0 .. std.mem.indexOfScalar(u8, rest, '-') orelse rest.len];
+    const path = std.fmt.allocPrint(arena, "{s}/usr/lib/modules", .{root}) catch return false;
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        if (!std.mem.startsWith(u8, e.name, series)) continue;
+        // Not "7.30" for the series "7.3".
+        if (e.name.len > series.len and std.ascii.isDigit(e.name[series.len])) continue;
+        for ([_][]const u8{ "zfs.ko", "zfs.ko.zst", "zfs.ko.xz", "zfs.ko.gz" }) |name| {
+            const module = std.fmt.allocPrint(arena, "/usr/lib/modules/{s}/extra/{s}", .{ e.name, name }) catch return false;
+            if (existsIn(arena, io, root, module)) return true;
+        }
+    }
+    return false;
+}
+
 fn kernelBuiltin(arena: Allocator, io: Io, root: []const u8, kernel: ?[]const u8) ![]const []const u8 {
     const k = kernel orelse return &.{};
     const prefix = "vmlinuz-";

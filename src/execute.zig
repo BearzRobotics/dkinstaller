@@ -70,6 +70,10 @@ pub const Runner = struct {
     observer: Observer = .{},
     /// Mount points made by this run, newest last.
     mounted: std.ArrayList([]const u8) = .empty,
+    /// Names of the encrypted volumes this run opened and has not closed.
+    opened: std.ArrayList([]const u8) = .empty,
+    /// ZFS pools this run made and has not exported.
+    pools: std.ArrayList([]const u8) = .empty,
     tail: std.ArrayList([]const u8) = .empty,
     /// Soft failures so far (owned by `gpa`, freed by `deinit`).
     warnings: std.ArrayList(Warning) = .empty,
@@ -95,6 +99,10 @@ pub const Runner = struct {
         if (self.log) |f| f.close(self.io);
         for (self.mounted.items) |m| self.gpa.free(m);
         self.mounted.deinit(self.gpa);
+        for (self.opened.items) |m| self.gpa.free(m);
+        self.opened.deinit(self.gpa);
+        for (self.pools.items) |m| self.gpa.free(m);
+        self.pools.deinit(self.gpa);
         for (self.warnings.items) |w| {
             self.gpa.free(w.desc);
             self.gpa.free(w.reason);
@@ -235,6 +243,28 @@ pub const Runner = struct {
             defer self.gpa.free(res.stderr);
             if (!res.term.success()) self.logPrint("-- umount failed: {s}", .{res.stderr});
         }
+        while (self.pools.pop()) |name| {
+            defer self.gpa.free(name);
+            self.logPrint("\n== cleanup: zpool export {s}\n", .{name});
+            const res = std.process.run(self.gpa, self.io, .{ .argv = &.{ "zpool", "export", name } }) catch |e| {
+                self.logPrint("-- export failed: {s}\n", .{@errorName(e)});
+                continue;
+            };
+            defer self.gpa.free(res.stdout);
+            defer self.gpa.free(res.stderr);
+            if (!res.term.success()) self.logPrint("-- export failed: {s}", .{res.stderr});
+        }
+        while (self.opened.pop()) |name| {
+            defer self.gpa.free(name);
+            self.logPrint("\n== cleanup: cryptsetup close {s}\n", .{name});
+            const res = std.process.run(self.gpa, self.io, .{ .argv = &.{ "cryptsetup", "close", name } }) catch |e| {
+                self.logPrint("-- close failed: {s}\n", .{@errorName(e)});
+                continue;
+            };
+            defer self.gpa.free(res.stdout);
+            defer self.gpa.free(res.stderr);
+            if (!res.term.success()) self.logPrint("-- close failed: {s}", .{res.stderr});
+        }
     }
 
     fn stepText(self: *Runner, step: Step) ![]const u8 {
@@ -261,6 +291,43 @@ pub const Runner = struct {
             else => return,
         };
         const prog = std.fs.path.basename(c.argv[0]);
+        if (std.mem.eql(u8, prog, "zpool") and c.argv.len >= 3) {
+            if (std.mem.eql(u8, c.argv[1], "create")) {
+                // The pool's name comes before its device.
+                const copy = self.gpa.dupe(u8, c.argv[c.argv.len - 2]) catch return;
+                self.pools.append(self.gpa, copy) catch self.gpa.free(copy);
+            } else if (std.mem.eql(u8, c.argv[1], "export")) {
+                for (self.pools.items, 0..) |o, i| if (std.mem.eql(u8, o, c.argv[c.argv.len - 1])) {
+                    self.gpa.free(self.pools.orderedRemove(i));
+                    break;
+                };
+                // The export unmounted the root dataset.
+                for (self.mounted.items, 0..) |m, i| if (std.mem.eql(u8, m, plan_mod.target)) {
+                    self.gpa.free(self.mounted.orderedRemove(i));
+                    break;
+                };
+            }
+            return;
+        }
+        if (std.mem.eql(u8, prog, "zfs") and c.argv.len >= 3 and std.mem.eql(u8, c.argv[1], "mount")) {
+            // The root dataset, mounted at the target by the pool's altroot.
+            const mp = self.gpa.dupe(u8, plan_mod.target) catch return;
+            self.mounted.append(self.gpa, mp) catch self.gpa.free(mp);
+            return;
+        }
+        if (std.mem.eql(u8, prog, "cryptsetup") and c.argv.len >= 3) {
+            const name = c.argv[c.argv.len - 1];
+            if (std.mem.eql(u8, c.argv[1], "open")) {
+                const copy = self.gpa.dupe(u8, name) catch return;
+                self.opened.append(self.gpa, copy) catch self.gpa.free(copy);
+            } else if (std.mem.eql(u8, c.argv[1], "close")) {
+                for (self.opened.items, 0..) |o, i| if (std.mem.eql(u8, o, name)) {
+                    self.gpa.free(self.opened.orderedRemove(i));
+                    break;
+                };
+            }
+            return;
+        }
         // `--make-rslave` changes a mount that is already recorded.
         if (std.mem.eql(u8, prog, "mount") and c.argv.len >= 3 and !std.mem.startsWith(u8, c.argv[1], "--make-")) {
             const mp = self.gpa.dupe(u8, c.argv[c.argv.len - 1]) catch return;
@@ -531,7 +598,21 @@ pub fn isMountPoint(arena: Allocator, io: Io, path: []const u8) bool {
 pub fn shellInInstalled(gpa: Allocator, io: Io, plan: plan_mod.Plan, argv: []const []const u8) ?[]const u8 {
     const t = plan_mod.target;
     Io.Dir.cwd().createDirPath(io, t) catch {};
-    if (!mountQuiet(io, plan.root_dev, t, plan.root_options)) return "can't mount the new system";
+    if (plan.luks) |l| if (!openLuks(io, l)) return "can't open the encrypted root";
+    // Runs last: the mounts below are undone first.
+    defer if (plan.luks) |l| {
+        _ = runQuiet(io, &.{ "cryptsetup", "close", l.name });
+    };
+    if (plan.zfs) {
+        if (!runQuiet(io, &.{ "zpool", "import", "-f", "-N", "-R", t, plan_mod.zfs_pool })) return "can't import the new system's pool";
+    }
+    // Runs last: exporting hands the pool back to the new system.
+    defer if (plan.zfs) {
+        _ = runQuiet(io, &.{ "zpool", "export", plan_mod.zfs_pool });
+    };
+    if (plan.zfs) {
+        if (!runQuiet(io, &.{ "zfs", "mount", plan.root_dev }) or !runQuiet(io, &.{ "zfs", "mount", plan_mod.zfs_home })) return "can't mount the new system's datasets";
+    } else if (!mountQuiet(io, plan.root_dev, t, plan.root_options)) return "can't mount the new system";
     // The other partitions, parents first, so that files written in the shell land on them.
     var mounted: usize = 0;
     var path_buf: [512]u8 = undefined;
@@ -541,7 +622,8 @@ pub fn shellInInstalled(gpa: Allocator, io: Io, plan: plan_mod.Plan, argv: []con
             const at = std.fmt.bufPrint(&path_buf, "{s}{s}", .{ t, plan.mounts[mounted].at }) catch continue;
             _ = runQuiet(io, &.{ "umount", at });
         }
-        _ = runQuiet(io, &.{ "umount", t });
+        // The export does this for a pool.
+        if (!plan.zfs) _ = runQuiet(io, &.{ "umount", t });
     }
     for (plan.mounts) |m| {
         const at = std.fmt.bufPrint(&path_buf, "{s}{s}", .{ t, m.at }) catch return "a mount point is too long";
@@ -559,6 +641,15 @@ pub fn shellInInstalled(gpa: Allocator, io: Io, plan: plan_mod.Plan, argv: []con
     // Before the deferred unmounts: the ESP may be inside one of them.
     if (plan.esp_dev != null) _ = runQuiet(io, &.{ "umount", esp_mnt });
     return r;
+}
+
+fn openLuks(io: Io, l: plan_mod.Luks) bool {
+    var child = std.process.spawn(io, .{ .argv = &.{ "cryptsetup", "open", "--key-file", "-", l.dev, l.name }, .stdin = .pipe }) catch return false;
+    child.stdin.?.writeStreamingAll(io, l.passphrase) catch {};
+    child.stdin.?.close(io);
+    child.stdin = null;
+    const term = child.wait(io) catch return false;
+    return term.success();
 }
 
 /// `mount` as the install did it: with the asked-for options, if any.

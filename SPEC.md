@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.10). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.11). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -38,7 +38,7 @@ halfway, the log shows exactly where, and the rest can be finished by hand.
 
 - Shrinking or moving another system's partitions to make room (free-space
   installing, 5.3.6, uses only space that is already unused).
-- Encrypted root, LVM or RAID as the install target.
+- LVM or RAID as the install target. (Encrypted root: only as in 5.3, "Encrypted root".)
 - A graphical installer.
 - Network installs. The system itself comes from the live medium. Extra packages and an upgrade (5.10) come from a mounted package repository (a disc or USB stick) or, only when the user chooses it and the live system is online, from the live system's own repositories. (WiFi and DHCP settings written to the new system, 5.9, are configuration, not a download.)
 
@@ -266,7 +266,7 @@ and cannot be picked. A filesystem is available when all three checks pass:
 | ext2 | `mkfs.ext2` | e2fsprogs | built in (the ext4 driver) | on root |
 | btrfs | `mkfs.btrfs` | btrfs-progs | built in from linux r4 (a module before) | on root |
 | XFS | `mkfs.xfs` | xfsprogs | built in from linux r4 | on root with GRUB, on the ESP with systemd-boot; not with dklilo |
-| ZFS | `zpool`, `zfs` | zfs | module (linux-lts only); needs an initramfs with ZFS | **not selectable yet** |
+| ZFS | `zpool`, `zfs` | zfs | module; needs an initramfs with ZFS | see "ZFS root" |
 | FAT32 | `mkfs.vfat` | dosfstools | built in | the ESP only (never the root) |
 
 `mkfs.vfat` (the ESP, 5.3.1) and `mkfs.ext4` are required programs, on every
@@ -276,11 +276,7 @@ Formatting: `mkfs.ext{2,3,4} -U <uuid>`, `mkfs.btrfs -f -U
 <uuid>`, `mkfs.xfs -f -m uuid=<uuid>`. When GRUB is the boot loader, XFS is made
 with `-i nrext64=0,exchange=0 -n parent=0` (since 0.0.7): GRUB 2.12 cannot read
 XFS with those features, which `mkfs.xfs` 7.x turns on by default. The fstab line carries the type
-and `0 0` as the fsck pass for btrfs, XFS and ZFS (`1 1` for ext2/3/4). With ZFS
-the installer would create the pool and dataset itself (`zpool create`, one
-`ROOT/fenriros` dataset, `bootfs`), set the hostid and write the cache file; that
-part is **not implemented** until the initramfs exists, which is why ZFS is
-listed but not selectable.
+and `0 0` as the fsck pass for btrfs, XFS and ZFS (`1 1` for ext2/3/4). With ZFS the root has no `fstab` line ("ZFS root", below).
 
 The choice is `root_fs` in the answers file (`ext4` by default) and a screen
 after the partitioning choice.
@@ -348,6 +344,47 @@ nothing else in the table. For a computer that keeps Windows. Answers file:
   --wipe-partitions always`, which refuses a partition overlapping another.
 - systemd-boot needs an ESP of at least 256 MiB, because it keeps kernels there.
 - The advice screen for kept Windows (section 3) applies.
+
+#### Encrypted root
+
+Offered after the keymap screen when the whole disk is used, the boot loader is
+dklilo, and the image has `cryptsetup`, `dkinitramfs` and the hook
+`/usr/lib/dkinitramfs/hooks/pre-mount.d/30-luks` (package
+`cryptsetup-initramfs`). Layout: BIOS boot, ESP, 2 GiB `/boot` (ext4, not
+encrypted: dklilo reads the kernel there), and the root in LUKS2.
+
+The screens load the chosen keymap on the live console (`loadkeys`) before
+asking for the passphrase, which is 8 to 128 printable ASCII characters. It
+goes to `cryptsetup` on stdin without a newline, never in a command line or the
+log. The initramfs step is then required, no boot entry is written without it,
+and every entry has `root = /dev/mapper/luks-UUID` and `rd.luks.uuid=UUID`.
+The mapper is closed at the end and after a failure. An answers file can't ask
+for encryption. Free space, existing partitions, GRUB and systemd-boot are not
+supported yet.
+
+#### ZFS root
+
+Selectable when the whole disk is used, the boot loader is dklilo, and the image
+has `zpool` and `zfs`, the module for its kernel, `dkinitramfs`, the hook
+`/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs` and the `zfs` service. Layout:
+BIOS boot, ESP, 2 GiB `/boot` (ext4), and a pool `rpool` (`ashift=12`, lz4,
+`acltype=posixacl`, `xattr=sa`, `relatime=on`) with `rpool/ROOT/fenriros` as `/`
+and `rpool/home` as `/home`. `/etc/hostid` is made in the new system before the
+initramfs, `fstab` has no line for `/`, the entries have
+`root = ZFS=rpool/ROOT/fenriros`, the `zfs` service is enabled, and the pool is
+exported at the end (also after a failure). Encryption is not offered with ZFS
+yet.
+
+A system that has no use for ZFS has `zfs` and `zfs-initramfs` removed (soft,
+before dksysconf and the initramfs): `zfs-kmod` is built for one kernel and holds
+kernel upgrades back. It stays when the root is ZFS, the `zfs` service or a
+`zfs*` package was asked for, or a partition that is kept holds a pool.
+
+#### Extra boot entries (dklilo)
+
+With `/usr/sbin/plymouthd` in the new system the default entry gets `splash`.
+`text_login_entry` (a question, default no, when the image has the `text-boot`
+service and greetd or sddm) adds "(text login)" with `nosplash fenriros.text`.
 
 ### 5.4 System settings
 

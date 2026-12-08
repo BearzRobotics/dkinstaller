@@ -138,6 +138,12 @@ pub const Plan = struct {
     /// Where the new system mounts the ESP: /boot/efi, or /boot under systemd-boot.
     esp_at: []const u8 = "/boot/efi",
 
+    /// Set when the root is encrypted: `root_dev` has to be opened first.
+    luks: ?Luks = null,
+
+    /// The root is the ZFS dataset `root_dev`: the pool has to be imported first.
+    zfs: bool = false,
+
     /// The other partitions mounted there, in mounting order (before the ESP).
     mounts: []const Extra = &.{},
     /// Partitions on other disks than the target that are formatted.
@@ -239,6 +245,22 @@ const Layout = struct {
     esp_fresh: bool = false,
     /// Further partitions, parents first.
     extra: []const PlannedMount = &.{},
+    /// An encrypted root: `root_dev` is the opened mapper, and the system boots only through its initramfs.
+    luks: ?Luks = null,
+    /// A ZFS root: `root_dev` is the root dataset. It too boots only through its initramfs.
+    zfs: bool = false,
+};
+
+pub const zfs_pool = "rpool";
+pub const zfs_root = zfs_pool ++ "/ROOT/fenriros";
+pub const zfs_home = zfs_pool ++ "/home";
+
+/// An encrypted root, with what it takes to open it again (the final screen's shell).
+pub const Luks = struct {
+    dev: []const u8,
+    uuid: []const u8,
+    name: []const u8,
+    passphrase: []const u8,
 };
 
 const PlannedMount = struct {
@@ -430,6 +452,8 @@ const Builder = struct {
     windows_lost: []const []const u8 = &.{},
     other_formats: []const []const u8 = &.{},
     root_options: ?[]const u8 = null,
+    luks: ?Luks = null,
+    zfs: bool = false,
 
     fn refuse(self: *Builder, comptime f: []const u8, args: anytype) error{Refused} {
         self.refusal = std.fmt.allocPrint(self.arena, f, args) catch "out of memory";
@@ -532,6 +556,8 @@ pub fn build(arena: Allocator, p: Probe, a: Answers, ids: files.Ids) Allocator.E
             .esp_at = b.esp_at,
             .mounts = b.mounts,
             .root_options = b.root_options,
+            .luks = b.luks,
+            .zfs = b.zfs,
             .other_formats = b.other_formats,
             .windows_lost = b.windows_lost,
             .boot_code_risk = b.boot_code_risk,
@@ -603,7 +629,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         .ok => {},
         .unusable => |why| return b.refuse("the boot loader {s} can't be used: {s}", .{ bl_mod.info(loader).name, why }),
     }
-    const boot_check: fs_mod.BootCheck = .{ .readable = bl_mod.canReadRoot(loader, a.root_fs), .loader = bl_mod.info(loader).name };
+    const boot_check: fs_mod.BootCheck = .{ .readable = bl_mod.canReadRoot(loader, a.root_fs), .loader = bl_mod.info(loader).name, .zfs = p.zfs and a.partitioning == .auto and loader == .dklilo };
     // A kept root needs no mkfs.
     const tools = if (keep_root) fs_mod.info(a.root_fs).tools else p.tools;
     switch (try fs_mod.availability(arena, a.root_fs, tools, p.kernel_builtin, boot_check)) {
@@ -611,13 +637,34 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         .unusable => |why| return b.refuse("the root filesystem {s} can't be used: {s}", .{ fs_mod.info(a.root_fs).name, why }),
     }
 
+    if (a.encrypt_passphrase) |pw| {
+        if (a.partitioning != .auto) return b.refuse("encryption works only when the whole disk is used, so far", .{});
+        if (loader != .dklilo) return b.refuse("encryption works only with dklilo, so far", .{});
+        if (!p.luks) return b.refuse("this image can't boot an encrypted root: it needs cryptsetup, cryptsetup-initramfs and dkinitramfs", .{});
+        if (answers_mod.passphraseError(pw)) |why| return b.refuse("the passphrase: {s}", .{why});
+        if (a.root_fs == .zfs) return b.refuse("encryption is not offered with ZFS yet", .{});
+    }
+    if (a.encrypt_passphrase != null or a.root_fs == .zfs) {
+        if (p.rootfs_size) |rs| if (disk.size < probe_mod.minDiskSize(rs) + 2048 * MiB) return b.refuse("{s} is too small: an encrypted or ZFS root needs 2 GiB more for /boot", .{disk.path});
+    }
+    // The pool's other datasets (/home) are mounted by this service.
+    const zfs_service: ?probe_mod.Service = if (a.root_fs != .zfs) null else probe_mod.findService(p.services, "zfs") orelse
+        return b.refuse("a ZFS root needs the image's zfs service, which it does not have", .{});
+    if (a.root_fs == .zfs and hasName(a.services_disable, "zfs")) return b.refuse("a ZFS root needs the zfs service, which is in the services to disable", .{});
+    if (a.text_login_entry) {
+        if (loader != .dklilo) return b.refuse("the text login boot entry is made only with dklilo", .{});
+        if (!p.text_boot) return b.refuse("this image has no text-boot service (dinit-services r23 or later), so the text login entry would still start the desktop", .{});
+    }
+
     const layout: Layout = switch (a.partitioning) {
-        .auto => try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids),
+        .auto => if (a.root_fs == .zfs) try planAutoZfs(b, disk, ids) else if (a.encrypt_passphrase) |pw| try planAutoEncrypted(b, disk, a.root_fs, ids, pw) else try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids),
         .@"free-space" => try planFreeSpace(b, p, disk, a, ids),
         .existing => try planExisting(b, p, disk, a, ids),
     };
 
     b.root_dev = layout.root_dev;
+    b.luks = layout.luks;
+    b.zfs = layout.zfs;
     b.esp_dev = layout.esp_dev;
     if (a.root_options) |o| {
         if (mounts_mod.optionsError(o)) |why| return b.refuse("options for /: {s}", .{why});
@@ -634,7 +681,10 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
 
     // 2. Mount
     try b.cmd("Create the mount point", &.{ "mkdir", "-p", target });
-    try mountCmd(b, "Mount the root filesystem", layout.root_dev, target, a.root_options);
+    if (layout.zfs) {
+        try b.cmd("Mount the root dataset", &.{ "zfs", "mount", zfs_root });
+        try b.cmd("Create the /home dataset", &.{ "zfs", "create", "-o", "mountpoint=/home", zfs_home });
+    } else try mountCmd(b, "Mount the root filesystem", layout.root_dev, target, a.root_options);
     b.root_options = a.root_options;
     // systemd-boot reads only the ESP, so the kernels live on it: it is /boot. The others
     // keep /boot on the root and mount the ESP at /boot/efi.
@@ -681,6 +731,9 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         try b.cmd("Mount the EFI System Partition as /boot", &.{ "mount", "-o", "umask=0077", esp, target ++ "/boot" });
         try b.cmd("Put the kernel files on the EFI System Partition", &.{ "sh", "-c", "cp -r --no-preserve=all " ++ boot_stash ++ "/. " ++ target ++ "/boot/ && rm -rf " ++ boot_stash });
     }
+
+    // The initramfs takes this copy, and the pool is imported under it at boot.
+    if (layout.zfs) try b.cmd("Make the new system's host id", &.{ "zgenhostid", "-f", "-o", target ++ "/etc/hostid" });
 
     // 4. fstab
     var lines: std.ArrayList(files.FstabEntry) = .empty;
@@ -764,6 +817,15 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     // 7b. Extra packages from a repository medium
     try planRepoPackages(b, p, a, kernel);
 
+    // zfs-kmod is built for one exact kernel and holds its upgrades back: a system that does not use ZFS goes
+    // without it (before dksysconf's module index and the initramfs).
+    if (!usesZfs(p, a, disk)) try b.steps.append(arena, .{
+        .desc = "Remove ZFS, which this system does not use (the zfs package brings it back)",
+        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "sh", "-c", remove_zfs, "sh", target }) } },
+        .when = .{ .exists = &.{target ++ "/usr/sbin/zpool"} },
+        .soft = true,
+    });
+
     // 7b1. Databases and caches for what is now installed: before the initramfs (module index) and the labelling.
     // `--root` leaves out the tasks that need a running system.
     try bindMounts(b);
@@ -787,6 +849,10 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
 
     // 7c. Services, SSH, NTP, firewall
     try planConfig(b, p, a);
+    if (zfs_service) |sv| {
+        try b.cmd("Create /etc/dinit.d/boot.d", &.{ "mkdir", "-p", target ++ "/etc/dinit.d/boot.d" });
+        try b.cmd("Start the zfs service at boot (it mounts the datasets)", &.{ "ln", "-sfn", try sv.linkTarget(arena), target ++ "/etc/dinit.d/boot.d/zfs" });
+    }
     // Network files are soft (SPEC.md 5.8): a failure warns, the install goes on.
     const first_net = b.steps.items.len;
     try planNetwork(b, p, a, ids);
@@ -802,7 +868,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     if (a.post.len > 0) try unbindMounts(b);
 
     // 7d. The initramfs, before the boot loader looks for it
-    try planInitramfs(b, kernel);
+    try planInitramfs(b, kernel, layout.luks != null or layout.zfs);
 
     // 8. Bootloader
     switch (loader) {
@@ -826,7 +892,12 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         const at = layout.extra[i].mount.at;
         try b.cmd(try b.fmt("Unmount {s}", .{at}), &.{ "umount", try b.fmt("{s}{s}", .{ target, at }) });
     }
-    try b.cmd("Unmount the root filesystem", &.{ "umount", target });
+    // A pool that is not exported still belongs to the live system, and the first boot refuses it.
+    if (layout.zfs) try b.cmd("Export the ZFS pool", &.{ "zpool", "export", zfs_pool }) else try b.cmd("Unmount the root filesystem", &.{ "umount", target });
+    if (layout.luks) |l| {
+        try b.cmd("Close the encrypted root", &.{ "cryptsetup", "close", l.name });
+        b.softenLast();
+    }
 }
 
 /// `sh -c` script for a desktop live image's greetd config `$1`: removes `[initial_session]` (a
@@ -902,21 +973,22 @@ fn planUser(b: *Builder, name: []const u8, pw: answers_mod.Password, admin: bool
     try b.cmdStdin(try b.fmt("Set the password of {s}", .{name}), chpasswdArgv(pw), try b.fmt("{s}:{s}\n", .{ name, pwText(pw) }), true);
 }
 
-fn planInitramfs(b: *Builder, kernel: []const u8) !void {
+fn planInitramfs(b: *Builder, kernel: []const u8, required: bool) !void {
     const dk = target ++ "/usr/bin/dkinitramfs";
     try bindMounts(b);
     try b.steps.append(b.arena, .{
         .desc = "Make the initramfs",
         .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "chroot", target, "dkinitramfs", "--name", kernel["vmlinuz-".len..] }) } },
-        .when = .{ .exists = &.{dk} },
-        .soft = true,
+        // An encrypted or ZFS root can't be mounted without it: then it has to be there and work.
+        .when = if (required) .{} else .{ .exists = try b.arena.dupe([]const u8, &.{dk}) },
+        .soft = !required,
     });
+    if (required) try b.cmd("Check the initramfs was made", &.{ "test", "-s", try b.fmt("{s}/boot/initrd.img-{s}", .{ target, kernel["vmlinuz-".len..] }) });
     try unbindMounts(b);
 }
 
 fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, kernel: []const u8) BuildError!void {
     const arena = b.arena;
-    _ = a;
     var boot_part: ?PlannedMount = null;
     for (layout.extra) |x| if (std.mem.eql(u8, x.mount.at, "/boot")) {
         boot_part = x;
@@ -933,10 +1005,34 @@ fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, ker
     const only_ucode = try arena.dupe([]const u8, &.{ucode});
     const only_ird = try arena.dupe([]const u8, &.{ird});
     const both = try arena.dupe([]const u8, &.{ ucode, ird });
-    try b.fileWhen("Write dklilo.conf (with CPU microcode and initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, ird_name, p.selinux), 0o644, .{ .exists = both });
-    try b.fileWhen("Write dklilo.conf (with CPU microcode)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, true, null, p.selinux), 0o644, .{ .exists = only_ucode, .none_of = only_ird });
-    try b.fileWhen("Write dklilo.conf (with initramfs)", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, ird_name, p.selinux), 0o644, .{ .exists = only_ird, .none_of = only_ucode });
-    try b.fileWhen("Write dklilo.conf", target ++ "/boot/dklilo.conf", try files.dkliloConf(arena, kernel, layout.root_partuuid, sep, win, false, null, p.selinux), 0o644, .{ .none_of = both });
+    const conf = target ++ "/boot/dklilo.conf";
+    var boot: files.Boot = .{
+        .kernel = kernel,
+        .root = if (layout.zfs) "ZFS=" ++ zfs_root else if (layout.luks) |l| try b.fmt("/dev/mapper/{s}", .{l.name}) else try b.fmt("PARTUUID={s}", .{layout.root_partuuid}),
+        .root_args = if (layout.luks) |l| try b.fmt(" rd.luks.uuid={s}", .{l.uuid}) else "",
+        .separate_boot = sep,
+        .windows = win,
+        .selinux = p.selinux,
+        .text_login = a.text_login_entry,
+        .microcode = true,
+        .initrd = ird_name,
+    };
+    try b.fileWhen("Write dklilo.conf (with CPU microcode and initramfs)", conf, try files.dkliloConf(arena, boot), 0o644, .{ .exists = both });
+    boot.microcode = false;
+    try b.fileWhen("Write dklilo.conf (with initramfs)", conf, try files.dkliloConf(arena, boot), 0o644, .{ .exists = only_ird, .none_of = only_ucode });
+    // An encrypted or ZFS root never gets an entry without the initramfs.
+    if (layout.luks == null and !layout.zfs) {
+        boot.initrd = null;
+        try b.fileWhen("Write dklilo.conf", conf, try files.dkliloConf(arena, boot), 0o644, .{ .none_of = both });
+        boot.microcode = true;
+        try b.fileWhen("Write dklilo.conf (with CPU microcode)", conf, try files.dkliloConf(arena, boot), 0o644, .{ .exists = only_ucode, .none_of = only_ird });
+    }
+    try b.steps.append(arena, .{
+        .desc = "Show the boot splash (plymouth) on the default boot entry",
+        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "sed", "-i", "/ quiet\"$/s/\"$/ splash\"/", conf }) } },
+        .when = .{ .exists = &.{target ++ "/usr/sbin/plymouthd"} },
+        .soft = true,
+    });
     switch (p.firmware) {
         .uefi => {
             const esp = layout.esp_dev.?;
@@ -1604,6 +1700,100 @@ fn espBootx64(_: Probe, disk: Disk, esp_dev: []const u8) bool {
 /// udev removes and re-adds the partition nodes while the kernel re-reads a
 /// new table; formatting straight after `sfdisk` can find /dev/vda2 missing
 /// (seen in QEMU on the dkde image). Wait for udev when it is there.
+/// The automatic layout with the root encrypted (LUKS2): BIOS boot, ESP, an unencrypted /boot, and the root.
+/// The passphrase goes to cryptsetup on stdin, without a newline (as the boot prompt reads it), and is never logged.
+fn planAutoEncrypted(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, ids: files.Ids, passphrase: []const u8) BuildError!Layout {
+    const arena = b.arena;
+    const esp_dev = try files.partitionPath(arena, disk.name, 2);
+    const boot_dev = try files.partitionPath(arena, disk.name, 3);
+    const luks_dev = try files.partitionPath(arena, disk.name, 4);
+    const luks_uuid = try extraUuid(arena, ids, "luks");
+    const boot_uuid = try extraUuid(arena, ids, boot_dev);
+    const name = try b.fmt("luks-{s}", .{luks_uuid});
+    const mapper = try b.fmt("/dev/mapper/{s}", .{name});
+    try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
+    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, try extraUuid(arena, ids, "boot-partition"), files.guid_linux), false);
+    try waitForDevices(b);
+    try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev });
+    try b.cmd("Format /boot (ext4, not encrypted)", try fs_mod.mkfsArgv(arena, .ext4, null, boot_uuid, boot_dev, true, false));
+    try b.cmdStdin("Encrypt the root partition (LUKS2)", &.{ "cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode", "--uuid", luks_uuid, "--key-file", "-", luks_dev }, passphrase, true);
+    try b.cmdStdin("Open the encrypted root", &.{ "cryptsetup", "open", "--key-file", "-", luks_dev, name }, passphrase, true);
+    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(root_fs).name}), try fs_mod.mkfsArgv(arena, root_fs, null, ids.root_fs_uuid, mapper, true, false));
+    return .{
+        .root_dev = mapper,
+        .root_partuuid = ids.root_partuuid,
+        .root_uuid = ids.root_fs_uuid,
+        .esp_dev = esp_dev,
+        .esp_uuid = try files.volIdToUuid(arena, ids.esp_vol_id),
+        .esp_fresh = true,
+        .luks = .{ .dev = luks_dev, .uuid = luks_uuid, .name = name, .passphrase = passphrase },
+        .extra = try bootMount(arena, boot_dev, boot_uuid),
+    };
+}
+
+/// Whether the new system has a use for ZFS: its root, the zfs service or packages asked for, or a pool already on
+/// a partition that the install leaves alone.
+fn usesZfs(p: Probe, a: Answers, target_disk: Disk) bool {
+    if (a.root_fs == .zfs or hasName(a.services_enable, "zfs")) return true;
+    for (a.packages) |n| if (std.mem.startsWith(u8, n, "zfs")) return true;
+    for (p.disks) |d| {
+        if (a.partitioning == .auto and std.mem.eql(u8, d.path, target_disk.path)) continue;
+        for (d.partitions) |q| if (q.fstype) |t| if (std.mem.eql(u8, t, "zfs_member")) return true;
+    }
+    return false;
+}
+
+/// $1 the target. Offline: only removes. A boot.d link left behind would stop dinit at boot.
+const remove_zfs =
+    \\apk --no-network --no-progress --repositories-file /dev/null --root "$1" del zfs zfs-initramfs || exit 1
+    \\[ -e "$1/usr/sbin/zpool" ] && exit 1
+    \\rm -f "$1/etc/dinit.d/boot.d/zfs" "$1/etc/dinit.d/boot.d/zed"
+;
+
+/// The ext4 /boot of the layouts whose root the boot loader can't read.
+fn bootMount(arena: Allocator, dev: []const u8, uuid: []const u8) ![]const PlannedMount {
+    const ext4 = fs_mod.info(.ext4);
+    return arena.dupe(PlannedMount, &.{.{
+        .mount = .{ .dev = dev, .at = "/boot", .fat = false, .kept = false, .options = null },
+        .fstab = .{ .uuid = uuid, .at = "/boot", .fstype = ext4.fstab_type, .options = ext4.fstab_options, .pass = 2 },
+        .asked_options = null,
+        .format = null,
+        .number = 3,
+    }});
+}
+
+/// The automatic layout with a ZFS root: BIOS boot, ESP, an ext4 /boot, and the pool. The pool is made with the
+/// target as its altroot, so its datasets mount under it and no cache file is written.
+fn planAutoZfs(b: *Builder, disk: Disk, ids: files.Ids) BuildError!Layout {
+    const arena = b.arena;
+    const esp_dev = try files.partitionPath(arena, disk.name, 2);
+    const boot_dev = try files.partitionPath(arena, disk.name, 3);
+    const boot_uuid = try extraUuid(arena, ids, boot_dev);
+    // A name that stays the same when disks are renumbered.
+    const pool_dev = try b.fmt("/dev/disk/by-partuuid/{s}", .{ids.root_partuuid});
+    try b.cmd("Load the ZFS module", &.{ "modprobe", "zfs" });
+    try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
+    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, try extraUuid(arena, ids, "boot-partition"), files.guid_zfs), false);
+    try waitForDevices(b);
+    try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev });
+    try b.cmd("Format /boot (ext4)", try fs_mod.mkfsArgv(arena, .ext4, null, boot_uuid, boot_dev, true, false));
+    try b.cmd("Create the mount point for the pool", &.{ "mkdir", "-p", target });
+    // -f: the partition may still carry an old pool's labels.
+    try b.cmd("Create the ZFS pool", &.{ "zpool", "create", "-f", "-o", "ashift=12", "-O", "compression=lz4", "-O", "acltype=posixacl", "-O", "xattr=sa", "-O", "relatime=on", "-O", "mountpoint=none", "-R", target, zfs_pool, pool_dev });
+    try b.cmd("Create the dataset for system roots", &.{ "zfs", "create", "-o", "mountpoint=none", zfs_pool ++ "/ROOT" });
+    try b.cmd("Create the root dataset", &.{ "zfs", "create", "-o", "mountpoint=/", "-o", "canmount=noauto", zfs_root });
+    return .{
+        .root_dev = zfs_root,
+        .root_partuuid = ids.root_partuuid,
+        .root_uuid = ids.root_fs_uuid,
+        .esp_dev = esp_dev,
+        .esp_uuid = try files.volIdToUuid(arena, ids.esp_vol_id),
+        .esp_fresh = true,
+        .zfs = true,
+        .extra = try bootMount(arena, boot_dev, boot_uuid),
+    };
+}
+
 fn waitForDevices(b: *Builder) !void {
     const paths = [_][]const u8{ "/usr/sbin/udevadm", "/sbin/udevadm", "/usr/bin/udevadm", "/bin/udevadm" };
     try b.steps.append(b.arena, .{
@@ -2557,6 +2747,125 @@ test "target-repositories and dksysconf: conditional, soft, before the initramfs
     for (r.plan.programs) |prog| try std.testing.expect(!std.mem.eql(u8, prog, "dksysconf"));
 }
 
+test "encrypted root: the layout, a hidden passphrase, a required initramfs and the mapper in dklilo.conf" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    var a = svcAnswers();
+    a.encrypt_passphrase = "correct horse";
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "can't boot an encrypted root"));
+    p.luks = true;
+    const r = try build(arena, p, a, test_ids);
+    const out = try dryRun(arena, r.plan);
+    try std.testing.expect(!contains(out, "correct horse"));
+    try std.testing.expect(contains(out, "size=2GiB"));
+    try std.testing.expect(contains(out, "cryptsetup luksFormat --type luks2 --batch-mode --uuid "));
+    try std.testing.expect(contains(out, "--key-file - /dev/nvme0n1p4"));
+    const name = r.plan.luks.?.name;
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "/dev/mapper/{s}", .{name}), r.plan.root_dev);
+    try std.testing.expect(contains(out, try std.fmt.allocPrint(arena, "root = /dev/mapper/{s}\n", .{name})));
+    try std.testing.expect(contains(out, "rd.luks.uuid="));
+    try std.testing.expect(!contains(out, "root = PARTUUID="));
+    try std.testing.expect(contains(out, "image = /vmlinuz-"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "cryptsetup close").? > std.mem.lastIndexOf(u8, out, "umount /run/dkrescue-install/target\n").?);
+    var stdin_ok = false;
+    for (r.plan.steps) |s| switch (s.action) {
+        .command => |c| {
+            if (std.mem.eql(u8, c.argv[0], "cryptsetup") and c.stdin != null) {
+                // Not a byte more than was typed.
+                try std.testing.expectEqualStrings("correct horse", c.stdin.?);
+                try std.testing.expect(c.secret_stdin);
+                stdin_ok = true;
+            }
+            if (c.argv.len > 2 and std.mem.eql(u8, c.argv[2], "dkinitramfs")) try std.testing.expect(!s.soft and s.when.isEmpty());
+        },
+        else => {},
+    };
+    try std.testing.expect(stdin_ok);
+    // Only the whole disk with dklilo, and a passphrase worth the name.
+    a.encrypt_passphrase = "short";
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "at least 8"));
+    a.encrypt_passphrase = "correct horse";
+    p.rootfs_size = 1 << 30;
+    const disks = try arena.dupe(Disk, p.disks);
+    for (disks) |*d| d.size = probe_mod.minDiskSize(1 << 30);
+    p.disks = disks;
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "is too small"));
+}
+
+test "ZFS root: pool and datasets, host id before the initramfs, no fstab line for /, exported at the end" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    p.tools = &.{ "zpool", "zfs" };
+    var a = svcAnswers();
+    a.root_fs = .zfs;
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "zfs-initramfs"));
+    p.zfs = true;
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "zfs service"));
+    const svcs = try arena.alloc(probe_mod.Service, p.services.len + 1);
+    @memcpy(svcs[0..p.services.len], p.services);
+    svcs[p.services.len] = .{ .name = "zfs" };
+    p.services = svcs;
+    const r = try build(arena, p, a, test_ids);
+    const out = try dryRun(arena, r.plan);
+    try std.testing.expect(r.plan.zfs);
+    try std.testing.expect(contains(out, "zpool create -f -o ashift=12 -O compression=lz4"));
+    try std.testing.expect(contains(out, "-R /run/dkrescue-install/target rpool /dev/disk/by-partuuid/"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "zfs mount rpool/ROOT/fenriros").? < std.mem.indexOf(u8, out, "unsquashfs").?);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zgenhostid -f -o /run/dkrescue-install/target/etc/hostid").? < std.mem.indexOf(u8, out, "dkinitramfs").?);
+    try std.testing.expect(contains(out, "root = ZFS=rpool/ROOT/fenriros\n"));
+    try std.testing.expect(contains(out, "image = /vmlinuz-"));
+    try std.testing.expect(contains(out, "boot.d/zfs"));
+    try std.testing.expect(!contains(out, "  /          zfs"));
+    try std.testing.expect(!contains(out, "umount /run/dkrescue-install/target\n"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "zpool export rpool").? > std.mem.indexOf(u8, out, "setfiles").?);
+    a.encrypt_passphrase = "correct horse";
+    p.luks = true;
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "not offered with ZFS"));
+}
+
+test "ZFS is removed from a system that has no use for it" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    const a = svcAnswers();
+    const r = try build(arena, p, a, test_ids);
+    const out = try dryRun(arena, r.plan);
+    const del = std.mem.indexOf(u8, out, "del zfs zfs-initramfs").?;
+    try std.testing.expect(del < std.mem.indexOf(u8, out, "dksysconf --root").?);
+    try std.testing.expect(del < std.mem.indexOf(u8, out, "dkinitramfs").?);
+    // A pool on another disk stays usable.
+    const disks = try arena.alloc(Disk, p.disks.len + 1);
+    @memcpy(disks[0..p.disks.len], p.disks);
+    var other = p.disks[0];
+    other.name = "sdz";
+    other.path = "/dev/sdz";
+    const parts = try arena.dupe(Partition, &.{.{ .name = "sdz1", .path = "/dev/sdz1", .number = 1, .size = 1 << 30, .fstype = "zfs_member" }});
+    other.partitions = parts;
+    disks[p.disks.len] = other;
+    p.disks = disks;
+    try std.testing.expect(!contains(try dryRun(arena, (try build(arena, p, a, test_ids)).plan), "del zfs"));
+}
+
+test "boot splash and text login entry" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    var a = svcAnswers();
+    const plain = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(!contains(plain, "fenriros.text"));
+    try std.testing.expect(contains(plain, "runs only if all of these exist: /run/dkrescue-install/target/usr/sbin/plymouthd"));
+    a.text_login_entry = true;
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "no text-boot service"));
+    p.text_boot = true;
+    try std.testing.expect(contains(try dryRun(arena, (try build(arena, p, a, test_ids)).plan), "nosplash fenriros.text"));
+}
+
 test "SELinux: switching the selinux service off is the mode disabled" {
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
@@ -2921,7 +3230,8 @@ test "repository: an upgrade, and the online source" {
     out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
     try std.testing.expect(contains(out, "apk --root /run/dkrescue-install/target --no-progress --no-cache --repositories-file /etc/apk/repositories --keys-dir /etc/apk/keys upgrade"));
     try std.testing.expect(contains(out, "--keys-dir /etc/apk/keys add curl"));
-    try std.testing.expect(!contains(out, "--no-network"));
+    // (The removal of unused ZFS is offline on purpose: it only removes.)
+    try std.testing.expect(!contains(out, "apk --root /run/dkrescue-install/target --no-network"));
     // Without it, the same answers have no repository to use.
     a.online = false;
     try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "no repository"));
