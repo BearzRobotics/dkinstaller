@@ -47,7 +47,7 @@ pub fn info(fs: Fs) Info {
 
 /// The optional programs the probe looks for on the live disc (ext4's mkfs and
 /// mkfs.vfat are required programs, checked by 5.1).
-pub const candidate_tools = [_][]const u8{ "mkfs.ext2", "mkfs.ext3", "mkfs.btrfs", "mkfs.xfs", "zpool", "zfs" };
+pub const candidate_tools = [_][]const u8{ "mkfs.ext2", "mkfs.ext3", "mkfs.btrfs", "btrfs", "mkfs.xfs", "zpool", "zfs" };
 
 /// The kernel config symbols the probe looks for (`CONFIG_<name>=y`).
 pub const kernel_symbols = [_][]const u8{ "BTRFS_FS", "XFS_FS" };

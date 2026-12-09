@@ -623,6 +623,7 @@ const Scr = enum {
     ssh,
     other,
     boot_entry,
+    snapshots,
     repo_pick,
     packages,
     summary,
@@ -648,6 +649,7 @@ const Draft = struct {
     set_bios_boot_type: bool = false,
     /// Manual partitioning only: further mount points, and the root's fstab options.
     mounts: []const answers_mod.Mount = &.{},
+    system_snapshots: bool = true,
     root_options: ?[]const u8 = null,
     hostname: []const u8 = "dkrescue",
     root_pw: []const u8 = "",
@@ -845,6 +847,12 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                     go = next(ui, p, &d, .boot_entry);
                 }
             },
+            .snapshots => {
+                if (try yesNo(ui, "System snapshots", "The disk is laid out so that the system can be rolled back to an earlier state, leaving home folders and logs as they are. Take system snapshots?", "yes", "no (can be turned on later)", d.system_snapshots)) |v| {
+                    d.system_snapshots = v;
+                    go = next(ui, p, &d, .snapshots);
+                }
+            },
             .network => {
                 if (try screenNetwork(ui, &p, &d)) go = next(ui, p, &d, .network);
             },
@@ -884,7 +892,8 @@ fn next(ui: *Ui, p: Probe, d: *Draft, from: Scr) Scr {
             .services => .ssh,
             .ssh => .other,
             .other => .boot_entry,
-            .boot_entry => .repo_pick,
+            .boot_entry => .snapshots,
+            .snapshots => .repo_pick,
             else => .summary,
         };
         switch (cur) {
@@ -896,6 +905,7 @@ fn next(ui: *Ui, p: Probe, d: *Draft, from: Scr) Scr {
             },
             .other => if (p.selinux) return cur,
             .boot_entry => if (mayAddTextEntry(p, d)) return cur,
+            .snapshots => if (plan_mod.snapshotLayout(p, d.partitioning, d.bootloader, d.root_fs)) return cur,
             .repo_pick => {
                 const online = liveOnline(ui);
                 if (p.repo != null and !online) return .packages;
@@ -1525,7 +1535,9 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
             why = ui.fmt("Another partition is already mounted at {s}.", .{at});
         };
         if (p.live_user.len > 0 and mounts_mod.within(at, ui.fmt("/home/{s}", .{p.live_user}))) why = "That is in the live disc's user's home directory, which is removed. Mount /home instead.";
-        if (d.root_fs == .zfs and !std.mem.eql(u8, at, "/home") and mounts_mod.within(at, "/home")) why = "With ZFS, /home is a dataset that would cover it. Use /home or another place.";
+        if (d.root_fs == .zfs) for ([_][]const u8{ "/home", "/var/log", "/var/cache" }) |ds| {
+            if (!std.mem.eql(u8, at, ds) and mounts_mod.within(at, ds)) why = ui.fmt("With ZFS, {s} is a dataset that would cover it. Use {s} or another place.", .{ ds, ds });
+        };
         if (std.mem.eql(u8, at, "/boot") and d.partitioning != .existing) why = "/boot can be chosen only with existing partitions.";
         if (std.mem.eql(u8, at, "/boot")) {
             if (d.bootloader == .@"systemd-boot") why = "With systemd-boot, /boot is the EFI System Partition.";
@@ -2581,6 +2593,7 @@ fn buildAnswers(ui: *Ui, d: *const Draft, p: Probe) !answers_mod.Answers {
         .firmware = if (d.force_bios) .bios else .auto,
         .root_options = if (d.partitioning == .existing) d.root_options else null,
         .mounts = d.mounts,
+        .system_snapshots = d.system_snapshots,
         .hostname = d.hostname,
         .root_pw = .{ .plain = d.root_pw },
         .user = d.user,
@@ -2668,6 +2681,8 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
         .{ .text = ui.fmt("{s} will be FORMATTED ({s}) and mounted at {s}.", .{ m.device, fs_mod.info(m.fs).name, m.at }), .attr = danger }
     else
         .{ .text = ui.fmt("{s} is NOT BEING FORMATTED; it is kept as it is and mounted at {s}.", .{ m.device, m.at }) });
+    if (plan_mod.snapshotLayout(p, a.partitioning, a.bootloader, a.root_fs))
+        try lines.append(ui.arena, .{ .text = ui.fmt("Layout for snapshots: /home, /var/log and /var/cache are kept apart; /boot is its own partition. Snapshots: {s}.", .{if (a.system_snapshots) "on" else "off"}) });
     if (a.mounts.len > 0 and a.encrypt_passphrase != null) try lines.append(ui.arena, .{ .text = "The other drives are NOT encrypted; only / is.", .attr = warn });
     try lines.append(ui.arena, .{ .text = ui.fmt("Boot loader: {s}   Root filesystem: {s}", .{ bl_mod.info(d.bootloader).name, fs_mod.info(d.root_fs).name }) });
     try lines.append(ui.arena, .{ .text = ui.fmt("Hostname: {s}   User: {s}   Timezone: {s}   Keymap: {s}", .{ d.hostname, d.user, d.timezone, d.keymap }) });

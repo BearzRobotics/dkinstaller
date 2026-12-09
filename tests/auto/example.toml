@@ -35,6 +35,10 @@ confirm_erase = "/dev/nvme0n1"
 #encrypt_public_key = "ssh-ed25519 AAAA... you@example"
 # Also write the encrypted passphrase to this path on the live system.
 #encrypt_key_output = "/run/disk-passphrase.age"
+# btrfs or zfs on the whole disk with dklilo is laid out for system snapshots. false: same layout,
+# but the new system is told not to take any. Default true.
+# system_snapshots = false
+
 # reboot (default), poweroff or shell, after everything is unmounted.
 when_done = "reboot"
 

@@ -611,7 +611,8 @@ pub fn shellInInstalled(gpa: Allocator, io: Io, plan: plan_mod.Plan, argv: []con
         _ = runQuiet(io, &.{ "zpool", "export", plan_mod.zfs_pool });
     };
     if (plan.zfs) {
-        if (!runQuiet(io, &.{ "zfs", "mount", plan.root_dev }) or !runQuiet(io, &.{ "zfs", "mount", plan_mod.zfs_home })) return "can't mount the new system's datasets";
+        if (!runQuiet(io, &.{ "zfs", "mount", plan.root_dev })) return "can't mount the new system's datasets";
+        for (plan.datasets) |ds| if (!runQuiet(io, &.{ "zfs", "mount", ds.name })) return "can't mount the new system's datasets";
     } else if (!mountQuiet(io, plan.root_dev, t, plan.root_options)) return "can't mount the new system";
     // The other partitions, parents first, so that files written in the shell land on them.
     var mounted: usize = 0;

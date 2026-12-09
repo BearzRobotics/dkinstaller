@@ -1,7 +1,15 @@
-# Handoff: dkinstaller 0.0.9-rc.15
+# Handoff: dkinstaller 0.0.9-rc.16
 
-State as of 2026-12-08. Branch `prerelease/0.0.9-rc.3`. Tag `v0.0.9-rc.15`. The ISO is built by a separate dkbuild
+State as of 2026-12-08. Branch `prerelease/0.0.9-rc.3`. Tag `v0.0.9-rc.16`. The ISO is built by a separate dkbuild
 instance; nothing here builds one.
+
+## What changed in rc.16
+
+- A freshly formatted data drive is given to the first user.
+- Snapshot layout for btrfs and ZFS (SPEC.md 5.3.7); the `snapshot` tool is dkbuild's and not written. dkbuild also has to
+  order the `zfs` service before anything that logs to `/var/log`. Never booted.
+- Cleanup (SPEC.md 5.3.8). The removal script was run with the image's apk on a copy of its package database (scripts
+  off): the right packages go. Not run in a real install.
 
 ## What changed in rc.15
 
@@ -54,7 +62,7 @@ fallback entries for GRUB and systemd-boot. Only dklilo gets the "(SELinux permi
 
 ## Next
 
-1. dkbuild makes an ISO with rc.15.
+1. dkbuild makes an ISO with rc.16.
 2. Still to check: encrypted and ZFS roots on UEFI and real hardware; an encrypted install under enforcing; the keymap
    at the unlock prompt with a non-US layout; the final screen's shell on an encrypted or ZFS root; the "(text login)"
    and splash entries; red conflicts on the services screen; the DNS screen at 80x24.

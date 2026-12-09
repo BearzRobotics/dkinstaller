@@ -143,6 +143,8 @@ pub const Plan = struct {
 
     /// The root is the ZFS dataset `root_dev`: the pool has to be imported first.
     zfs: bool = false,
+    /// The datasets to mount after the root one.
+    datasets: []const Dataset = &.{},
 
     /// The other partitions mounted there, in mounting order (before the ESP).
     mounts: []const Extra = &.{},
@@ -249,11 +251,32 @@ const Layout = struct {
     luks: ?Luks = null,
     /// A ZFS root: `root_dev` is the root dataset. It too boots only through its initramfs.
     zfs: bool = false,
+    /// A btrfs root in the subvolume `@` (the snapshot layout).
+    subvolumes: bool = false,
 };
 
 pub const zfs_pool = "rpool";
 pub const zfs_root = zfs_pool ++ "/ROOT/fenriros";
 pub const zfs_home = zfs_pool ++ "/home";
+
+/// What a rollback of the root leaves alone: its own btrfs subvolume or ZFS dataset.
+const Separate = struct { at: []const u8, subvolume: []const u8, dataset: ?[]const u8 = null };
+const separate = [_]Separate{
+    .{ .at = "/.snapshots", .subvolume = "@snapshots" },
+    .{ .at = "/home", .subvolume = "@home", .dataset = zfs_home },
+    .{ .at = "/var/cache", .subvolume = "@cache", .dataset = zfs_pool ++ "/var/cache" },
+    .{ .at = "/var/log", .subvolume = "@log", .dataset = zfs_pool ++ "/var/log" },
+};
+
+/// A ZFS dataset besides the root, and where it is mounted.
+pub const Dataset = struct { name: []const u8, at: []const u8 };
+
+/// Whether the install gets the layout for system snapshots and rollback (SPEC.md 5.3.7): the whole disk with
+/// dklilo, on ZFS, or on btrfs when the live system can make subvolumes.
+pub fn snapshotLayout(p: Probe, partitioning: answers_mod.Partitioning, loader: bl_mod.Bootloader, root_fs: fs_mod.Fs) bool {
+    if (partitioning != .auto or loader != .dklilo) return false;
+    return root_fs == .zfs or (root_fs == .btrfs and hasName(p.tools, "btrfs"));
+}
 
 /// An encrypted root, with what it takes to open it again (the final screen's shell).
 pub const Luks = struct {
@@ -476,6 +499,7 @@ const Builder = struct {
     mounts: []const Extra = &.{},
     boot_code_risk: []const []const u8 = &.{},
     windows_lost: []const []const u8 = &.{},
+    datasets: []const Dataset = &.{},
     other_formats: []const []const u8 = &.{},
     root_options: ?[]const u8 = null,
     luks: ?Luks = null,
@@ -584,6 +608,7 @@ pub fn build(arena: Allocator, p: Probe, a: Answers, ids: files.Ids) Allocator.E
             .root_options = b.root_options,
             .luks = b.luks,
             .zfs = b.zfs,
+            .datasets = b.datasets,
             .other_formats = b.other_formats,
             .windows_lost = b.windows_lost,
             .boot_code_risk = b.boot_code_risk,
@@ -672,9 +697,12 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         if (answers_mod.passphraseError(pw)) |why| return b.refuse("the passphrase: {s}", .{why});
         if (a.root_fs == .zfs) return b.refuse("encryption is not offered with ZFS yet", .{});
     }
-    if (a.encrypt_passphrase != null or a.root_fs == .zfs) {
-        if (p.rootfs_size) |rs| if (disk.size < probe_mod.minDiskSize(rs) + 2048 * MiB) return b.refuse("{s} is too small: an encrypted or ZFS root needs 2 GiB more for /boot", .{disk.path});
+    const snapshots = snapshotLayout(p, a.partitioning, loader, a.root_fs);
+    if (a.encrypt_passphrase != null or a.root_fs == .zfs or snapshots) {
+        if (p.rootfs_size) |rs| if (disk.size < probe_mod.minDiskSize(rs) + 2048 * MiB) return b.refuse("{s} is too small: this layout needs 2 GiB more for a separate /boot", .{disk.path});
     }
+    if (snapshots) for (a.mounts) |m| if (mounts_mod.within(m.at, "/.snapshots"))
+        return b.refuse("{s} can't be a mount point: /.snapshots is where the system's snapshots go", .{m.at});
     // The pool's other datasets (/home) are mounted by this service.
     const zfs_service: ?probe_mod.Service = if (a.root_fs != .zfs) null else probe_mod.findService(p.services, "zfs") orelse
         return b.refuse("a ZFS root needs the image's zfs service, which it does not have", .{});
@@ -706,16 +734,24 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         // While nothing has been changed yet.
         for (drives) |x| if (x.mount.kept and std.mem.eql(u8, x.mount.at, "/home")) try checkKeptHome(b, p, a, x);
     }
-    // With ZFS, /home is a dataset unless a drive is mounted there.
-    var home_drive = false;
-    for (a.mounts) |m| if (std.mem.eql(u8, m.at, "/home")) {
-        home_drive = true;
+    // A ZFS dataset is made unless a drive is mounted there (or above it). Nothing can be mounted inside one: the
+    // datasets are mounted by their own service, in no order with fstab.
+    var datasets: std.ArrayList(Dataset) = .empty;
+    if (a.root_fs == .zfs) for (separate) |sep_part| {
+        const name = sep_part.dataset orelse continue;
+        var covered = false;
+        for (a.mounts) |m| if (mounts_mod.within(sep_part.at, m.at)) {
+            covered = true;
+        };
+        if (covered) continue;
+        for (a.mounts) |m| if (mounts_mod.within(m.at, sep_part.at))
+            return b.refuse("{s} can't be a mount point: with ZFS, {s} is a dataset that would cover it. Mount a drive at {s} or elsewhere", .{ m.at, sep_part.at, sep_part.at });
+        try datasets.append(arena, .{ .name = name, .at = sep_part.at });
     };
-    if (a.root_fs == .zfs and !home_drive) for (a.mounts) |m| if (mounts_mod.within(m.at, "/home"))
-        return b.refuse("{s} can't be a mount point: with ZFS, /home is a dataset that would cover it. Mount a drive at /home or elsewhere", .{m.at});
+    b.datasets = datasets.items;
 
     var layout: Layout = switch (a.partitioning) {
-        .auto => if (a.root_fs == .zfs) try planAutoZfs(b, disk, ids) else if (a.encrypt_passphrase) |pw| try planAutoEncrypted(b, disk, a.root_fs, ids, pw) else try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids),
+        .auto => if (a.root_fs == .zfs) try planAutoZfs(b, disk, ids) else if (a.encrypt_passphrase) |pw| try planAutoEncrypted(b, disk, a.root_fs, ids, pw) else if (snapshots) try planAutoBoot(b, disk, a.root_fs, ids) else try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids),
         .@"free-space" => try planFreeSpace(b, p, disk, a, ids),
         .existing => try planExisting(b, p, disk, a, ids),
     };
@@ -723,6 +759,13 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         for (drives) |x| try formatMount(b, x);
         layout.extra = try std.mem.concat(arena, PlannedMount, &.{ layout.extra, drives });
     }
+    const subvolumes = snapshots and a.root_fs == .btrfs;
+    if (subvolumes) {
+        layout.extra = try planSubvolumes(b, layout, a.mounts);
+        layout.subvolumes = true;
+    }
+    // The root's options: as typed (existing partitions), or the subvolume of the snapshot layout.
+    const root_options: ?[]const u8 = if (subvolumes) "subvol=@" else a.root_options;
 
     b.root_dev = layout.root_dev;
     b.luks = layout.luks;
@@ -745,9 +788,19 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try b.cmd("Create the mount point", &.{ "mkdir", "-p", target });
     if (layout.zfs) {
         try b.cmd("Mount the root dataset", &.{ "zfs", "mount", zfs_root });
-        if (!home_drive) try b.cmd("Create the /home dataset", &.{ "zfs", "create", "-o", "mountpoint=/home", zfs_home });
-    } else try mountCmd(b, "Mount the root filesystem", layout.root_dev, target, a.root_options);
-    b.root_options = a.root_options;
+        var var_made = false;
+        for (b.datasets) |ds| {
+            if (std.mem.eql(u8, ds.name, zfs_home)) {
+                try b.cmd("Create the /home dataset", &.{ "zfs", "create", "-o", "mountpoint=/home", zfs_home });
+                continue;
+            }
+            // Only a parent: /var itself belongs to the root, and is rolled back with it.
+            if (!var_made) try b.cmd("Create the parent of the /var datasets", &.{ "zfs", "create", "-o", "canmount=off", "-o", "mountpoint=/var", zfs_pool ++ "/var" });
+            var_made = true;
+            try b.cmd(try b.fmt("Create the {s} dataset", .{ds.at}), &.{ "zfs", "create", try arena.dupe(u8, ds.name) });
+        }
+    } else try mountCmd(b, "Mount the root filesystem", layout.root_dev, target, root_options);
+    b.root_options = root_options;
     // systemd-boot reads only the ESP, so the kernels live on it: it is /boot. The others
     // keep /boot on the root and mount the ESP at /boot/efi.
     const esp_at: []const u8 = if (loader == .@"systemd-boot") "/boot" else "/boot/efi";
@@ -804,7 +857,11 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     // 4. fstab
     var lines: std.ArrayList(files.FstabEntry) = .empty;
     for (layout.extra) |x| try lines.append(arena, x.fstab);
-    try b.file("Write fstab", target ++ "/etc/fstab", try files.fstabWith(arena, a.root_fs, layout.root_uuid, a.root_options, lines.items, layout.esp_uuid, esp_at), 0o644);
+    try b.file("Write fstab", target ++ "/etc/fstab", try files.fstabWith(arena, a.root_fs, layout.root_uuid, if (subvolumes) "defaults,noatime,subvol=@" else a.root_options, lines.items, layout.esp_uuid, esp_at), 0o644);
+    if (snapshots and !a.system_snapshots) {
+        try b.cmd("Create /etc/dksysconf", &.{ "mkdir", "-p", target ++ "/etc/dksysconf" });
+        try b.file("Turn system snapshots off", target ++ "/etc/dksysconf/snapshots.toml", "enabled = \"no\"\n", 0o644);
+    }
 
     // 5. Identity
     try b.file("Set the hostname", target ++ "/etc/hostname", try files.hostnameFile(arena, a.hostname), 0o644);
@@ -839,6 +896,9 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     };
     try planUser(b, a.user, a.user_pw, a.user_admin, kept_home);
     for (a.extra_users) |u| try planUser(b, u.name, u.pw, u.admin, kept_home);
+    // A new filesystem belongs to root. A data drive is given to the first user; a kept one is left as it is.
+    for (layout.extra) |x| if (x.format != null and !mounts_mod.systemMount(x.mount.at))
+        try b.cmd(try b.fmt("Give {s} to {s}", .{ x.mount.at, a.user }), &.{ "chroot", target, "chown", a.user, x.mount.at });
     try b.cmd("Unmount /proc again", &.{ "umount", target ++ "/proc" });
     // The image logs the live user in on tty1 by itself (`agetty --autologin <user>` in /etc/dinit.d/tty1). In the new
     // system that user is gone (or is the chosen user, who now has a password): a plain login prompt instead.
@@ -891,6 +951,20 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         .when = .{ .exists = &.{target ++ "/usr/sbin/zpool"} },
         .soft = true,
     });
+
+    // 7b0. What only the live disc needed, and the boot loaders not chosen (before dksysconf and the initramfs).
+    var gone: std.ArrayList([]const u8) = .empty;
+    try gone.appendSlice(arena, &.{ "sh", "-c", remove_unused, "sh", target });
+    for ([_][]const u8{ "rescue-tools", "dkinstaller", "live-initramfs" }) |n| if (!hasName(a.packages, n)) try gone.append(arena, n);
+    for (unusedLoaders(loader, p.firmware)) |n| if (!hasName(a.packages, n)) try gone.append(arena, n);
+    if (layout.luks == null and !hasName(a.packages, "cryptsetup-initramfs")) try gone.append(arena, "cryptsetup-initramfs");
+    try b.steps.append(arena, .{
+        .desc = "Remove the live disc's own packages and the boot loaders not chosen",
+        .action = .{ .command = .{ .argv = gone.items } },
+        .when = .{ .exists = &.{target ++ "/usr/lib/apk/db/installed"} },
+        .soft = true,
+    });
+    try b.cmd("Remove the installer's settings from the new system", &.{ "rm", "-rf", target ++ "/etc/dkinstaller" });
 
     // 7b1. Databases and caches for what is now installed: before the initramfs (module index) and the labelling.
     // `--root` leaves out the tasks that need a running system.
@@ -1079,7 +1153,10 @@ fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, ker
     var boot: files.Boot = .{
         .kernel = kernel,
         .root = if (layout.zfs) "ZFS=" ++ zfs_root else if (layout.luks) |l| try b.fmt("/dev/mapper/{s}", .{l.name}) else try b.fmt("PARTUUID={s}", .{layout.root_partuuid}),
-        .root_args = if (layout.luks) |l| try b.fmt(" rd.luks.uuid={s}", .{l.uuid}) else "",
+        .root_args = try b.fmt("{s}{s}", .{
+            if (layout.luks) |l| try b.fmt(" rd.luks.uuid={s}", .{l.uuid}) else "",
+            if (layout.subvolumes) " rootflags=subvol=@" else "",
+        }),
         .separate_boot = sep,
         .windows = win,
         .selinux = p.selinux,
@@ -1281,11 +1358,7 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
     // setfiles stops where another filesystem is mounted, so each one is named. Not the FAT ones (no labels) or the
     // kept ones left alone above.
     for (extra) |x| if (!x.fat and !(x.kept and !std.mem.eql(u8, x.at, "/home"))) try argv.appendSlice(b.arena, &.{try b.fmt("{s}{s}", .{ target, x.at })});
-    var home_mounted = false;
-    for (extra) |x| if (std.mem.eql(u8, x.at, "/home")) {
-        home_mounted = true;
-    };
-    if (b.zfs and !home_mounted) try argv.appendSlice(b.arena, &.{target ++ "/home"});
+    for (b.datasets) |ds| try argv.appendSlice(b.arena, &.{try b.fmt("{s}{s}", .{ target, ds.at })});
     try b.steps.append(b.arena, .{
         .desc = if (enforcing) "SELinux: label the new system (only when its policy is installed); on failure the system is set permissive" else "SELinux: label the new system (only when its policy is installed)",
         .action = .{ .command = .{ .argv = argv.items } },
@@ -1809,6 +1882,65 @@ fn planAutoEncrypted(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, ids: files.Ids
     };
 }
 
+/// The subvolumes of the snapshot layout, and `layout.extra` with their mounts added, parents first. One that a
+/// drive is mounted over is not made.
+fn planSubvolumes(b: *Builder, layout: Layout, drives: []const mounts_mod.Mount) BuildError![]const PlannedMount {
+    const arena = b.arena;
+    const top = "/run/dkrescue-install/btrfs-top";
+    try b.cmd("Create a directory for the filesystem's top level", &.{ "mkdir", "-p", top });
+    try b.cmd("Mount the top level of the root filesystem", &.{ "mount", layout.root_dev, top });
+    try b.cmd("Create the root subvolume", &.{ "btrfs", "subvolume", "create", top ++ "/@" });
+    var out: std.ArrayList(PlannedMount) = .empty;
+    try out.appendSlice(arena, layout.extra);
+    for (separate) |part| {
+        var covered = false;
+        for (drives) |m| if (std.mem.eql(u8, part.at, m.at)) {
+            covered = true;
+        };
+        if (covered) continue;
+        try b.cmd(try b.fmt("Create the subvolume for {s}", .{part.at}), &.{ "btrfs", "subvolume", "create", try b.fmt("{s}/{s}", .{ top, part.subvolume }) });
+        const subvol = try b.fmt("subvol={s}", .{part.subvolume});
+        try out.append(arena, .{
+            .mount = .{ .dev = layout.root_dev, .at = part.at, .options = subvol },
+            .fstab = .{ .uuid = layout.root_uuid, .at = part.at, .fstype = "btrfs", .options = try b.fmt("defaults,noatime,{s}", .{subvol}), .pass = 0 },
+            .asked_options = null,
+            .format = null,
+            .number = null,
+        });
+    }
+    try b.cmd("Unmount the top level", &.{ "umount", top });
+    std.mem.sort(PlannedMount, out.items, {}, mountsBefore);
+    return out.items;
+}
+
+fn mountsBefore(_: void, x: PlannedMount, y: PlannedMount) bool {
+    return std.mem.lessThan(u8, x.mount.at, y.mount.at);
+}
+
+/// The automatic layout with a separate ext4 /boot, which a rollback of the root leaves alone.
+fn planAutoBoot(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, ids: files.Ids) BuildError!Layout {
+    const arena = b.arena;
+    const esp_dev = try files.partitionPath(arena, disk.name, 2);
+    const boot_dev = try files.partitionPath(arena, disk.name, 3);
+    const root_dev = try files.partitionPath(arena, disk.name, 4);
+    const boot_uuid = try extraUuid(arena, ids, boot_dev);
+    try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
+    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, try extraUuid(arena, ids, "boot-partition"), files.guid_linux), false);
+    try waitForDevices(b);
+    try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev });
+    try b.cmd("Format /boot (ext4)", try fs_mod.mkfsArgv(arena, .ext4, null, boot_uuid, boot_dev, true, false));
+    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(root_fs).name}), try fs_mod.mkfsArgv(arena, root_fs, null, ids.root_fs_uuid, root_dev, true, false));
+    return .{
+        .root_dev = root_dev,
+        .root_partuuid = ids.root_partuuid,
+        .root_uuid = ids.root_fs_uuid,
+        .esp_dev = esp_dev,
+        .esp_uuid = try files.volIdToUuid(arena, ids.esp_vol_id),
+        .esp_fresh = true,
+        .extra = try bootMount(arena, boot_dev, boot_uuid),
+    };
+}
+
 /// Whether the new system has a use for ZFS: its root, the zfs service or packages asked for, or a pool already on
 /// a partition that the install leaves alone.
 fn usesZfs(p: Probe, a: Answers, target_disk: Disk) bool {
@@ -1821,6 +1953,43 @@ fn usesZfs(p: Probe, a: Answers, target_disk: Disk) bool {
     }
     return false;
 }
+
+/// The boot loader packages the new system has no use for. efibootmgr is not one: it stays.
+fn unusedLoaders(loader: bl_mod.Bootloader, firmware: probe_mod.Firmware) []const []const u8 {
+    return switch (loader) {
+        .dklilo => &.{ "grub", "grub-i386-pc", "grub-x86_64-efi", "systemd-boot" },
+        .grub => if (firmware == .uefi) &.{ "dklilo", "grub-i386-pc", "systemd-boot" } else &.{ "dklilo", "grub-x86_64-efi", "systemd-boot" },
+        .@"systemd-boot" => &.{ "dklilo", "grub", "grub-i386-pc", "grub-x86_64-efi" },
+    };
+}
+
+/// $1 the target, then packages to remove. Offline. rescue-tools is a bundle and dkinstaller has dependencies the
+/// system needs (openssh, sudo, the SELinux tools): what they pulled in is kept by name first, or it would all go.
+const remove_unused =
+    \\r=$1
+    \\shift
+    \\a() { apk --no-network --no-progress --repositories-file /dev/null --root "$r" "$@"; }
+    \\# A failing apk must not look like "nothing to remove".
+    \\a info -e apk-tools > /dev/null || exit 1
+    \\gone=" $* "
+    \\have=
+    \\keep=
+    \\for p in "$@"; do
+    \\    a info -e "$p" > /dev/null 2>&1 || continue
+    \\    have="$have $p"
+    \\    case $p in
+    \\    rescue-tools | dkinstaller)
+    \\        deps=$(a info -q -R "$p") || exit 1
+    \\        for d in $deps; do
+    \\            case $gone in *" $d "*) ;; *) keep="$keep $d" ;; esac
+    \\        done
+    \\        ;;
+    \\    esac
+    \\done
+    \\[ -n "$have" ] || exit 0
+    \\if [ -n "$keep" ]; then a add $keep || exit 1; fi
+    \\a del $have
+;
 
 /// $1 the target. Offline: only removes. A boot.d link left behind would stop dinit at boot.
 const remove_zfs =
@@ -2396,7 +2565,7 @@ test "GRUB on BIOS: a drop-in for root=PARTUUID, grub-install into the disk, upd
     try std.testing.expect(contains(out, "mount --rbind /sys /run/dkrescue-install/target/sys"));
     try std.testing.expect(contains(out, "umount -R /run/dkrescue-install/target/sys"));
     try std.testing.expect(std.mem.indexOf(u8, out, "mount --make-rslave /run/dkrescue-install/target/sys").? > std.mem.indexOf(u8, out, "mount --rbind /sys").?);
-    try std.testing.expect(!contains(out, "dklilo"));
+    try std.testing.expect(!contains(out, "dklilo install"));
     try std.testing.expect(!contains(out, "dklilo.conf"));
     try std.testing.expect(contains(out, "GRUB_DISABLE_OS_PROBER=false"));
     // /run/udev only, read-only, around update-grub
@@ -2991,8 +3160,9 @@ test "every filesystem of the new system is named for labelling, and the sbin pr
     svcs[p.services.len] = .{ .name = "zfs" };
     p.services = svcs;
     got = labelled((try build(arena, p, a, test_ids)).plan);
-    try std.testing.expectEqual(@as(usize, 3), got.len);
+    try std.testing.expectEqual(@as(usize, 5), got.len);
     try std.testing.expectEqualStrings("/run/dkrescue-install/target/home", got[2]);
+    try std.testing.expectEqualStrings("/run/dkrescue-install/target/var/log", got[4]);
 }
 
 test "other drives beside a whole-disk install" {
@@ -3024,6 +3194,8 @@ test "other drives beside a whole-disk install" {
     a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/data", .format = true }};
     const formatted = (try build(arena, p, a, test_ids)).plan;
     try std.testing.expectEqualStrings("/dev/sdz1", formatted.other_formats[0]);
+    a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/var", .format = true }};
+    try std.testing.expect(!contains(try dryRun(arena, (try build(arena, p, a, test_ids)).plan), "chown dakota /var"));
     // Windows data on that drive is not formatted unless that was asked for.
     parts[0].fstype = "ntfs";
     a.erase_windows = false;
@@ -3040,7 +3212,7 @@ test "other drives beside a whole-disk install" {
     a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/home" }};
     const zfs = (try build(arena, p, a, test_ids)).plan;
     try std.testing.expect(!contains(try dryRun(arena, zfs), "mountpoint=/home"));
-    try std.testing.expectEqual(@as(usize, 3), labelled(zfs).len);
+    try std.testing.expectEqual(@as(usize, 5), labelled(zfs).len);
     a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/home/x" }};
     try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
 }
@@ -3064,6 +3236,9 @@ test "other drives: a blank drive gets a partition, NTFS is only put in fstab" {
     try std.testing.expect(contains(out, "wipefs -a /dev/sdy\n"));
     try std.testing.expect(contains(out, "Format /dev/sdy1 for /data (ext4)"));
     try std.testing.expectEqualStrings("/dev/sdy", plan.other_formats[0]);
+    // The new data filesystem goes to the first user; the kept NTFS one is not touched.
+    try std.testing.expect(contains(out, "chroot /run/dkrescue-install/target chown dakota /data\n"));
+    try std.testing.expect(!contains(out, "chown dakota /mnt/windows"));
     try std.testing.expect(contains(out, "UUID=1234ABCD1234ABCD  /mnt/windows  ntfs3  defaults,noatime,nofail,uid=1000,umask=022  0 0"));
     // Never mounted or unmounted by the install.
     try std.testing.expect(!contains(out, "Mount /mnt/windows") and !contains(out, "Unmount /mnt/windows"));
@@ -3078,6 +3253,82 @@ test "other drives: a blank drive gets a partition, NTFS is only put in fstab" {
     a.erase_windows = false;
     a.mounts = &.{.{ .device = "/dev/sdy", .at = "/data", .format = true }};
     try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
+}
+
+test "snapshot layout: btrfs subvolumes, ZFS datasets, and the off switch" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    var a = svcAnswers();
+    a.root_fs = .btrfs;
+    p.tools = &.{ "mkfs.btrfs", "btrfs" };
+    p.kernel_builtin = &.{"BTRFS_FS"};
+    var plan = (try build(arena, p, a, test_ids)).plan;
+    var out = try dryRun(arena, plan);
+    for ([_][]const u8{ "@", "@home", "@log", "@cache", "@snapshots" }) |v|
+        try std.testing.expect(contains(out, try std.fmt.allocPrint(arena, "btrfs subvolume create /run/dkrescue-install/btrfs-top/{s}\n", .{v})));
+    try std.testing.expect(contains(out, "  /          btrfs  defaults,noatime,subvol=@    0 0"));
+    try std.testing.expect(contains(out, "  /var/log  btrfs  defaults,noatime,subvol=@log  0 0"));
+    try std.testing.expect(contains(out, "rootflags=subvol=@"));
+    try std.testing.expect(!contains(out, "snapshots.toml"));
+    try std.testing.expectEqualStrings("subvol=@", plan.root_options.?);
+    try std.testing.expectEqual(@as(usize, 5), plan.mounts.len); // /boot and four subvolumes
+    try std.testing.expectEqualStrings("/.snapshots", plan.mounts[0].at);
+    // Off: the same layout, and the file that says so.
+    a.system_snapshots = false;
+    out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(out, "target/etc/dksysconf/snapshots.toml") and contains(out, "@snapshots"));
+    // Without the btrfs program, or with another boot loader or filesystem: the plain layout.
+    p.tools = &.{"mkfs.btrfs"};
+    out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(!contains(out, "subvol") and !contains(out, "snapshots.toml"));
+    // ZFS.
+    p.zfs = true;
+    p.tools = &.{ "zpool", "zfs" };
+    const svcs = try arena.alloc(probe_mod.Service, p.services.len + 1);
+    @memcpy(svcs[0..p.services.len], p.services);
+    svcs[p.services.len] = .{ .name = "zfs" };
+    p.services = svcs;
+    a.root_fs = .zfs;
+    plan = (try build(arena, p, a, test_ids)).plan;
+    out = try dryRun(arena, plan);
+    try std.testing.expect(contains(out, "zfs create -o canmount=off -o mountpoint=/var rpool/var\n"));
+    try std.testing.expect(contains(out, "zfs create rpool/var/log\n") and contains(out, "zfs create rpool/var/cache\n"));
+    try std.testing.expectEqual(@as(usize, 3), plan.datasets.len);
+    try std.testing.expect(contains(out, "snapshots.toml"));
+}
+
+test "unused boot loaders and the live disc's packages are removed" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    var a = svcAnswers();
+    const removed = struct {
+        fn f(plan: Plan) []const []const u8 {
+            for (plan.steps) |step| switch (step.action) {
+                .command => |c| if (c.argv.len > 5 and std.mem.eql(u8, c.argv[2], remove_unused)) return c.argv[5..],
+                else => {},
+            };
+            return &.{};
+        }
+    }.f;
+    var got = removed((try build(arena, p, a, test_ids)).plan);
+    for ([_][]const u8{ "rescue-tools", "dkinstaller", "live-initramfs", "grub", "grub-x86_64-efi", "systemd-boot", "cryptsetup-initramfs" }) |n| try std.testing.expect(hasName(got, n));
+    try std.testing.expect(!hasName(got, "dklilo") and !hasName(got, "efibootmgr"));
+    // An encrypted root keeps its unlock hook, and a package asked for is not removed.
+    p.luks = true;
+    a.encrypt_passphrase = "correct horse";
+    a.packages = &.{"rescue-tools"};
+    p.repo = (try probe_mod.findRepo(arena, std.testing.io, "tests/repos/with-sets", "x86_64")).?;
+    p.repo.?.keys_trusted = false;
+    a.trust_medium_key = true;
+    got = removed((try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(!hasName(got, "cryptsetup-initramfs") and !hasName(got, "rescue-tools"));
+    try std.testing.expect(hasName(got, "dkinstaller") and hasName(got, "grub"));
+    try std.testing.expect(!hasName(unusedLoaders(.grub, .uefi), "grub-x86_64-efi"));
+    try std.testing.expect(!hasName(unusedLoaders(.grub, .bios), "grub-i386-pc") and hasName(unusedLoaders(.grub, .bios), "dklilo"));
 }
 
 test "boot splash and text login entry" {
@@ -3445,7 +3696,7 @@ test "repository: an upgrade, and the online source" {
     a.trust_medium_key = true;
     var out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
     try std.testing.expect(contains(out, "--no-network --no-progress --repositories-file /dev/null --repository tests/repos/no-sets/apks/x86_64 --keys-dir tests/repos/no-sets/apks/x86_64 upgrade"));
-    try std.testing.expect(!contains(out, " add "));
+    try std.testing.expect(!contains(out, "no-sets/apks/x86_64 add "));
     try std.testing.expect(contains(out, "Keep the kernel's file names"));
     try std.testing.expect(std.mem.indexOf(u8, out, " upgrade").? < std.mem.indexOf(u8, out, "Keep the kernel's file names").?);
     try std.testing.expect(std.mem.indexOf(u8, out, "Keep the kernel's file names").? < std.mem.indexOf(u8, out, "dklilo").?);

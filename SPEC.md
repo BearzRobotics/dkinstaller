@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.15). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.16). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -291,6 +291,10 @@ on that disk are only kept. There `/boot` and options for `/` are not offered,
 a ZFS root has no `/home` dataset when a drive is mounted at `/home`, and the
 drives are not encrypted.
 
+A formatted data drive (not `/boot`, `/var`, `/opt`, `/root`, `/home` or `/tmp`)
+is given to the first user (`chown` of its top directory); a kept one is left as
+it is.
+
 A drive with no partitions is offered whole. Kept, its filesystem is mounted as
 it is; formatted, it first gets a GPT table with one partition. An NTFS
 filesystem can be kept (not formatted as NTFS), not on `/boot`, `/var`, `/opt`,
@@ -342,6 +346,34 @@ beforehand. Answers file: `[partitions] root_options` and
 - The summary lists every one, and the typed confirmation names those formatted
   on other disks. With no typed confirmation (autoinstall,
   `--yes-really-erase`), formatting on another disk is refused.
+
+#### 5.3.8 What is removed from the new system
+
+After the copy and the extra packages, offline: `live-initramfs`, `dkinstaller`
+and `/etc/dkinstaller`, `rescue-tools` (the bundle; its tools stay),
+`cryptsetup-initramfs` unless the root is encrypted, and the boot loaders not
+chosen (GRUB keeps only this firmware's platform package; `efibootmgr` stays).
+A package named among the extra packages stays. The initramfs is made after.
+
+#### 5.3.7 Layout for system snapshots
+
+Made when the whole disk is used with dklilo, on ZFS, or on btrfs when the live
+system has the `btrfs` program. The root can then be rolled back (by
+`dksysconf snapshot`, in the image) without losing home folders or logs.
+
+- `/boot` is its own ext4 partition (2 GiB), as with an encrypted root.
+- btrfs: subvolumes `@` (`/`, booted with `rootflags=subvol=@`), `@home`,
+  `@log` (`/var/log`), `@cache` (`/var/cache`) and `@snapshots`
+  (`/.snapshots`), each mounted from `fstab` by `subvol=`.
+- ZFS: `rpool/ROOT/fenriros` (`/`), `rpool/home`, `rpool/var` (not mounted),
+  `rpool/var/log` and `rpool/var/cache`.
+- Another drive mounted at one of these places takes it instead. Nothing can be
+  mounted at or under `/.snapshots`.
+- A "system snapshots" screen (`[install] system_snapshots`, default true).
+  Off, the layout is the same and `/etc/dksysconf/snapshots.toml` gets
+  `enabled = "no"`; on, no file is written.
+
+Free space, existing partitions, GRUB and systemd-boot keep the plain layout.
 
 #### 5.3.6 Unused space (0.0.9)
 

@@ -251,6 +251,8 @@ pub const Answers = struct {
     encrypted_passphrase: ?[]const u8 = null,
     /// dklilo: an extra boot menu entry that stops at a text login.
     text_login_entry: bool = false,
+    /// Off: the new system is told not to take snapshots. The layout for them is made either way.
+    system_snapshots: bool = true,
     /// Autoinstall: the disk (path, kernel name or by-id link) the file allows to be erased.
     confirm_erase: ?[]const u8 = null,
     /// Windows, BitLocker or NTFS volumes may be erased or formatted.
@@ -430,7 +432,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     };
 
     const install = try p.section(root, "install") orelse return fail(diag, "[install] is required");
-    try p.only(install, &.{ "disk", "partitioning", "firmware", "root_fs", "bootloader", "confirm_erase", "erase_windows", "replace_windows_boot_code", "when_done", "text_login_entry", "encrypt_public_key", "encrypt_key_output" }, "install");
+    try p.only(install, &.{ "disk", "partitioning", "firmware", "root_fs", "bootloader", "confirm_erase", "erase_windows", "replace_windows_boot_code", "when_done", "text_login_entry", "system_snapshots", "encrypt_public_key", "encrypt_key_output" }, "install");
     a.disk = try p.str(install, "install", "disk") orelse return fail(diag, "[install] disk is required");
     a.partitioning = try p.enumv(Partitioning, install, "install", "partitioning", "auto, free-space or existing") orelse
         return fail(diag, "[install] partitioning is required");
@@ -441,6 +443,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     if (try p.boolean(install, "install", "erase_windows")) |v| a.erase_windows = v;
     if (try p.boolean(install, "install", "replace_windows_boot_code")) |v| a.replace_windows_boot_code = v;
     if (try p.boolean(install, "install", "text_login_entry")) |v| a.text_login_entry = v;
+    if (try p.boolean(install, "install", "system_snapshots")) |v| a.system_snapshots = v;
     if (try p.str(install, "install", "encrypt_public_key")) |v| {
         // What `age` encrypts to; it refuses ecdsa and hardware (sk-) keys.
         if (!validPubKey(v) or !(std.mem.startsWith(u8, v, "ssh-ed25519 ") or std.mem.startsWith(u8, v, "ssh-rsa ")))
