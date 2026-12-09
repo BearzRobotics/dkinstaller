@@ -582,7 +582,7 @@ session don't count; without that mount, the running system is read.
   nothing is unticked). agetty on one console and dkconsole on another is fine.
 - **SELinux.** NTP and the firewall are services, so they are chosen in the
   services list only (the answers file also has `ntp` and `firewall` keys).
-  SELinux mode (`permissive` is the installer's default until the image boots enforcing; `enforcing`,
+  SELinux mode (`enforcing` is the installer's default, as in AlmaLinux; `permissive`,
   `disabled`, or "as the image has it" (answers file without the key): `SELINUX=` in `/etc/selinux/config`, with `sed`).
 - **Timezone** must be a file in the image's `/usr/share/zoneinfo` when it
   has one, for the screens and answers files alike. The screen is a list of the image's

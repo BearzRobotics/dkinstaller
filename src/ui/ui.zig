@@ -273,6 +273,8 @@ pub const InputOpts = struct {
     /// Enter is only accepted when the text equals this.
     expect: ?[]const u8 = null,
     mismatch: []const u8 = "That doesn't match.",
+    /// Reference text under the field, not wrapped; Up and Down scroll it.
+    below: []const []const u8 = &.{},
 };
 
 /// A one-line text field. Returns the text, or null for Esc.
@@ -281,8 +283,9 @@ pub fn input(ui: *Ui, title: []const u8, intro: []const u8, initial: []const u8,
     try buf.appendSlice(ui.arena, initial);
     var pos: usize = buf.items.len;
     var err_msg: ?[]const u8 = null;
+    var top: usize = 0;
     while (true) {
-        const r = ui.frame(title, "Enter: accept   Esc: back");
+        const r = ui.frame(title, if (opts.below.len > 0) "Enter: accept   Up/Down: scroll list   Esc: back" else "Enter: accept   Esc: back");
         var y = r.y;
         for (try wrap(ui.arena, intro, @intCast(r.w))) |l| {
             _ = ui.screen.text(r.x, y, l, normal, @intCast(r.w));
@@ -302,8 +305,17 @@ pub fn input(ui: *Ui, title: []const u8, intro: []const u8, initial: []const u8,
         _ = ui.screen.text(r.x + 1, y, shown[term.byteAtColumn(shown, off)..], selected, view_w);
         ui.screen.cursor = .{ .x = @intCast(r.x + 1 + @as(i32, @intCast(col - off))), .y = @intCast(y) };
         if (err_msg) |m| _ = ui.screen.text(r.x, y + 2, m, danger, @intCast(r.w));
+        const first = y + 4;
+        const room: usize = @intCast(@max(0, r.y + r.h - first));
+        const last_top = opts.below.len -| room;
+        top = @min(top, last_top);
+        for (opts.below[top..@min(opts.below.len, top + room)], 0..) |l, i| {
+            _ = ui.screen.text(r.x, first + @as(i32, @intCast(i)), l, normal, @intCast(r.w));
+        }
 
         switch (try ui.key()) {
+            .up => top -|= 1,
+            .down => top = @min(top + 1, last_top),
             .char => |c| {
                 if (c < 0x20 or c > 0x10ffff) continue;
                 var tmp: [4]u8 = undefined;
@@ -659,8 +671,8 @@ const Draft = struct {
     /// Per probe service: switched on at boot (starts as the image has it).
     svc_on: []bool = &.{},
     ssh: ?answers_mod.Ssh = null,
-    /// The installer's default is permissive until the image boots enforcing; null leaves the image's config alone.
-    selinux: ?answers_mod.SelinuxMode = .permissive,
+    /// The installer's default is enforcing, as AlmaLinux has it; null leaves the image's config alone.
+    selinux: ?answers_mod.SelinuxMode = .enforcing,
     domain: ?[]const u8 = null,
     network: ?answers_mod.Network = null,
 
@@ -1919,6 +1931,46 @@ fn optIpError(s: []const u8) ?[]const u8 {
     return if (answers_mod.validIp(s)) null else "Not an IP address.";
 }
 
+/// Public resolvers shown under the DNS field. Only ones that answer plain DNS; checked against each provider's own
+/// pages in December 2026.
+const public_dns = [_][]const u8{
+    "Public DNS servers (IPv4)",
+    "Google                    8.8.8.8          8.8.4.4",
+    "Cloudflare                1.1.1.1          1.0.0.1",
+    "Cloudflare, no malware    1.1.1.2          1.0.0.2",
+    "Quad9, no malware         9.9.9.9          149.112.112.112",
+    "OpenDNS                   208.67.222.222   208.67.220.220",
+    "AdGuard, no ads           94.140.14.14     94.140.15.15",
+    "AdGuard, unfiltered       94.140.14.140    94.140.14.141",
+    "DNS.SB, no logging        185.222.222.222  45.11.45.11",
+    "CleanBrowsing, security   185.228.168.9    185.228.169.9",
+    "Control D, unfiltered     76.76.2.0        76.76.10.0",
+    "",
+    "The same ones over IPv6",
+    "Google                    2001:4860:4860::8888  2001:4860:4860::8844",
+    "Cloudflare                2606:4700:4700::1111  2606:4700:4700::1001",
+    "Cloudflare, no malware    2606:4700:4700::1112  2606:4700:4700::1002",
+    "Quad9, no malware         2620:fe::fe           2620:fe::9",
+    "OpenDNS                   2620:119:35::35       2620:119:53::53",
+    "AdGuard, no ads           2a10:50c0::ad1:ff     2a10:50c0::ad2:ff",
+    "AdGuard, unfiltered       2a10:50c0::1:ff       2a10:50c0::2:ff",
+    "DNS.SB, no logging        2a09::                2a11::",
+    "CleanBrowsing, security   2a0d:2a00:1::2        2a0d:2a00:2::2",
+    "Control D, unfiltered     2606:1a40::           2606:1a40:1::",
+};
+
+test "every listed public DNS address is one the field accepts" {
+    var rows: usize = 0;
+    for (public_dns) |line| {
+        try std.testing.expect(line.len <= 74);
+        if (line.len < 27 or line[25] != ' ') continue;
+        var it = std.mem.tokenizeScalar(u8, line[26..], ' ');
+        while (it.next()) |address| try std.testing.expectEqual(@as(?[]const u8, null), dnsError(address));
+        rows += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 20), rows);
+}
+
 fn dnsError(s: []const u8) ?[]const u8 {
     var it = std.mem.tokenizeAny(u8, s, " \t,");
     while (it.next()) |t| if (!answers_mod.validIp(t)) return "Not a list of IP addresses (separated by spaces or commas).";
@@ -2089,7 +2141,7 @@ fn screenNetwork(ui: *Ui, p: *Probe, d: *Draft) !bool {
             },
             2 => {
                 const joined = try std.mem.join(ui.arena, " ", net.dns);
-                const v = try input(ui, "DNS servers", "DNS servers for these connections, IPv4 or IPv6, all on this line, separated by a space or comma (e.g. 8.8.8.8 8.8.4.4). Leave empty to take them from DHCP.", joined, .{ .validate = dnsError }) orelse {
+                const v = try input(ui, "DNS servers", "DNS servers for these connections, IPv4 or IPv6, all on this line, separated by a space or comma (e.g. 8.8.8.8 8.8.4.4). Leave empty to take them from DHCP.", joined, .{ .validate = dnsError, .below = &public_dns }) orelse {
                     // With no wired interface, step 1 asks nothing and would come straight back.
                     var any_wired = false;
                     for (p.net_ifaces) |ifc| any_wired = any_wired or !ifc.wireless;
@@ -2240,7 +2292,7 @@ fn screenServices(ui: *Ui, p: Probe, d: *Draft) !bool {
         };
         d.svc_on[pick] = !d.svc_on[pick];
         if (selinuxService(p) == pick) {
-            if (!d.svc_on[pick]) d.selinux = .disabled else if (d.selinux == .disabled) d.selinux = .permissive;
+            if (!d.svc_on[pick]) d.selinux = .disabled else if (d.selinux == .disabled) d.selinux = .enforcing;
         }
     }
 }
@@ -2416,13 +2468,13 @@ fn screenSsh(ui: *Ui, p: *Probe, d: *Draft) !bool {
     }
 }
 
-/// SELinux mode, starting at permissive. NTP and the firewall are
+/// SELinux mode, starting at enforcing. NTP and the firewall are
 /// chosen in the services list.
 fn screenOther(ui: *Ui, p: Probe, d: *Draft) !bool {
     const items = [_]Item{
         .{ .label = "As the image has it", .detail = "leave /etc/selinux/config as the image ships it" },
-        .{ .label = "permissive", .detail = "log denials only (the default)" },
-        .{ .label = "enforcing", .detail = "enforce the policy" },
+        .{ .label = "permissive", .detail = "log denials only" },
+        .{ .label = "enforcing", .detail = "enforce the policy (the default)" },
         .{ .label = "disabled", .detail = "no SELinux" },
     };
     const pick = try menu(ui, "SELinux mode", "Written to /etc/selinux/config in the new system.", &items, if (d.selinux) |m| @as(usize, @backingInt(m)) + 1 else 0) orelse return false;

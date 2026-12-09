@@ -138,7 +138,7 @@ keymap = "de"
 ntp = true
 firewall = true
 # permissive, enforcing or disabled; needs the SELinux policy in the image.
-# Left out: the image's /etc/selinux/config stays as it is. The screens default to permissive.
+# Left out: the image's /etc/selinux/config stays as it is. The screens default to enforcing.
 # Enforcing falls back to permissive if the new system cannot be labelled.
 selinux = "enforcing"
 

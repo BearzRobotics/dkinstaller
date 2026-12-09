@@ -26,33 +26,25 @@ instance; nothing here builds one.
 
 ## Verified, and not
 
-`zig build test` passes. **Nothing since rc.8 has been checked on an ISO here.** dkbuild booted both unlock hooks in a
-VM with its own minimal roots, not through dklilo. The services screen with a `services.d` drop-in present has no
-test.
+dkbuild reports (2026-12-08, ISO dkde-devel-20261208-0549, rc.13): ZFS, public-key encrypted and plain ext4 installs
+boot with no workarounds; `restorecon -n` finds nothing wrong in `/boot`, `/home` or `/etc`; `dksysconf check` is clean;
+a desktop login on ZFS under enforcing works; standard installs pass. **Not checked:** UEFI or real hardware for
+encrypted or ZFS roots, an encrypted install under enforcing. The services screen with a `services.d` drop-in present
+has no test.
+
+Not released: the list of public DNS servers under the DNS field (`public_dns` in `src/ui/ui.zig`).
 
 ## SELinux
 
-dkbuild reports (2026-12-07) that an enforcing boot of the test machine reached the desktop with
-selinux-policy-targeted r6, with `xdm_t` and `local_login_t` permissive. The screens still default to permissive:
-make enforcing the default again once a fresh install boots and logs in under it (the user's call).
+The screens default to **enforcing** again (the user's call, 2026-12-08; not released yet). dkbuild's last word on the
+policy (r6) was that `xdm_t` and `local_login_t` are permissive in it. Only dklilo gets the "(SELinux permissive)" entry.
 
 ## Next
 
-1. dkbuild makes an ISO with rc.13. Check, in QEMU on UEFI and BIOS or on
-   the test machine:
-   - Encrypted install: boots through dklilo and unlocks, with a non-US keymap too.
-   - Unattended encrypted install, answers file on a USB stick: the .age file is on the stick and on /boot, decrypts,
-     and its passphrase unlocks the disk.
-   - ZFS install: boots; `/home` is mounted; `rootfscheck` and `rootrw` cope; no new SELinux denials in permissive.
-   - The final screen's shell reopens an encrypted or ZFS root.
-   - An ext4 install ends without ZFS, and that step gives no warning.
-   - The splash and the "(text login)" entries.
-   - Services screen: conflicts are red and readable; unticking `selinux` preselects "disabled".
-   - The installed `/etc/apk/repositories` is the image's target repository; the dksysconf step has no warning.
-   - The initramfs and dksysconf steps run (not "skipped"), and an ordinary ext4 install still boots.
-   - `ls -Z /boot /home` on a ZFS or separate-partition install shows labels.
-   - An enforcing install boots and logs in. "(SELinux permissive)" is the way back.
-2. If enforcing works, ask whether to make it the screens' default again (`src/ui/ui.zig`, `Draft.selinux`).
+1. When the user says so, release rc.14 (DNS list, enforcing default) and tell dkbuild.
+2. Still to check: encrypted and ZFS roots on UEFI and real hardware; an encrypted install under enforcing; the keymap
+   at the unlock prompt with a non-US layout; the final screen's shell on an encrypted or ZFS root; the "(text login)"
+   and splash entries; red conflicts on the services screen; the DNS screen at 80x24.
 
 ## What the installer looks for in an image (dkbuild's side)
 
