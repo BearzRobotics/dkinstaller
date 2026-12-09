@@ -107,7 +107,8 @@ confirm_erase = "/dev/nvme0n1"
 # reboot (default), poweroff or shell, after everything is unmounted.
 when_done = "reboot"
 
-# With partitioning = "existing" only. Partitions may be on any disk; each is kept unless format = true
+# Mount points work with every partitioning (root_options only with "existing"; with "auto", only other
+# disks). Partitions may be on any disk; each is kept unless format = true
 # (/boot, /var, /opt and /root must be formatted). An autoinstall formats only on the confirmed disk.
 #[partitions]
 #root = "nvme0n1p3"

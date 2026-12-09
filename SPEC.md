@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.13). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.14). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -281,10 +281,15 @@ and `0 0` as the fsck pass for btrfs, XFS and ZFS (`1 1` for ext2/3/4). With ZFS
 The choice is `root_fs` in the answers file (`ext4` by default) and a screen
 after the partitioning choice.
 
-#### 5.3.5 Mount points (manual partitioning only)
+#### 5.3.5 Mount points and other drives
 
 With existing partitions (also after `cfdisk`), a **Mount points** screen
-follows the partition choices. It adds partitions, from any disk but the live
+follows the partition choices. With the other layouts the same screen, named
+**Other drives**, follows the root filesystem when there is a partition it can
+offer: with a whole-disk install none of that disk's; with unused space, those
+on that disk are only kept. There `/boot` and options for `/` are not offered,
+a ZFS root has no `/home` dataset when a drive is mounted at `/home`, and the
+drives are not encrypted. It adds partitions, from any disk but the live
 medium's, to the new system's `fstab`, and sets mount options for them and for
 `/`. `cfdisk` runs only on the target disk: other disks are partitioned
 beforehand. Answers file: `[partitions] root_options` and
@@ -312,6 +317,9 @@ beforehand. Answers file: `[partitions] root_options` and
   dklilo its kernel paths are relative to that partition, and `install-bios`
   gets `--config-partition`. The root filesystem choices are the same as
   without it.
+- Without typed options a mount gets `defaults,noatime`, plus `nofail` unless it
+  is at or under `/boot`, `/var`, `/opt`, `/root`, `/home` or `/tmp`. The screen
+  fills these in to be edited.
 - Options are a comma-separated list. The install mounts with them too (with
   `rw,exec,suid,dev` added), so that `subvol=` means the same during the install
   and after. Options that were typed are tried with a

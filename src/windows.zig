@@ -72,19 +72,21 @@ pub fn onDisk(arena: Allocator, disk: probe_mod.Disk) Allocator.Error![]const []
 /// What of Windows's an install with these answers would erase or format.
 pub fn atRisk(arena: Allocator, p: probe_mod.Probe, a: answers_mod.Answers) Allocator.Error![]const []const u8 {
     const disk = p.findDisk(a.disk) orelse return &.{};
-    switch (a.partitioning) {
-        .auto => return onDisk(arena, disk),
-        // Only the new partition is formatted.
-        .@"free-space" => return &.{},
-        .existing => {},
-    }
-
-    var formatted: std.ArrayList([]const u8) = .empty;
-    if (a.format_root) if (a.root) |r| try formatted.append(arena, r);
-    if (a.format_esp) if (a.esp) |e| try formatted.append(arena, e);
-    for (a.mounts) |m| if (m.format) try formatted.append(arena, m.device);
-
     var out: std.ArrayList([]const u8) = .empty;
+    var formatted: std.ArrayList([]const u8) = .empty;
+    switch (a.partitioning) {
+        .auto => try out.appendSlice(arena, try onDisk(arena, disk)),
+        // Only the new partition is formatted.
+        .@"free-space" => {},
+        .existing => {
+            if (a.format_root) if (a.root) |r| try formatted.append(arena, r);
+            if (a.format_esp) if (a.esp) |e| try formatted.append(arena, e);
+        },
+    }
+    // Other drives can be formatted for a mount point, whatever the layout.
+    for (a.mounts) |m| if (m.format and !(a.partitioning == .auto and disk.findPartition(m.device) != null))
+        try formatted.append(arena, m.device);
+
     for (formatted.items) |name| for (p.disks) |d| {
         const part = d.findPartition(name) orelse continue;
         if (partitionSign(part)) |s| try out.append(arena, try describe(arena, part.path, s));

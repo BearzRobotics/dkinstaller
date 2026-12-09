@@ -341,7 +341,7 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
             const fi = fs_mod.info(m.fs);
             const uuid = try extraUuid(arena, ids, q.path);
             format = try fs_mod.mkfsArgv(arena, m.fs, if (boot) "dkboot" else "dkdata", uuid, q.path, true, boot and a.bootloader == .grub);
-            entry = .{ .uuid = uuid, .at = m.at, .fstype = fi.fstab_type, .options = options orelse fi.fstab_options, .pass = if (fi.fsck_pass == 0) 0 else 2 };
+            entry = .{ .uuid = uuid, .at = m.at, .fstype = fi.fstab_type, .options = options orelse mounts_mod.defaultOptions(m.at), .pass = if (fi.fsck_pass == 0) 0 else 2 };
         } else {
             if (!mounts_mod.mayKeep(m.at)) return b.refuse("{s} must be formatted: the install puts the new system's files there", .{m.at});
             const fstype = q.fstype orelse return b.refuse("{s} (for {s}) has no filesystem: format it", .{ q.path, m.at });
@@ -350,7 +350,7 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
             if (fat and std.mem.eql(u8, m.at, "/home")) return b.refuse("/home can't be on FAT, which has no file owners", .{});
             const uuid = q.uuid orelse return b.refuse("{s} (for {s}) has no filesystem UUID", .{ q.path, m.at });
             const ext = std.mem.startsWith(u8, fstype, "ext");
-            entry = .{ .uuid = uuid, .at = m.at, .fstype = fstype, .options = options orelse "defaults", .pass = if (ext or fat) 2 else 0 };
+            entry = .{ .uuid = uuid, .at = m.at, .fstype = fstype, .options = options orelse mounts_mod.defaultOptions(m.at), .pass = if (ext or fat) 2 else 0 };
         }
         try out.append(arena, .{
             .mount = .{ .dev = q.path, .at = m.at, .fat = std.mem.eql(u8, entry.fstype, "vfat"), .kept = !m.format, .options = options },
@@ -664,11 +664,36 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         try b.file("Save the encrypted passphrase", path, blob, 0o600);
     };
 
-    const layout: Layout = switch (a.partitioning) {
+    // Other drives beside a layout the installer makes itself (existing partitions plan theirs below).
+    var drives: []const PlannedMount = &.{};
+    if (a.partitioning != .existing and a.mounts.len > 0) {
+        for (a.mounts) |m| {
+            if (std.mem.eql(u8, m.at, "/boot")) return b.refuse("/boot can be put on a chosen partition only with existing partitions", .{});
+            const q = disk.findPartition(m.device) orelse continue;
+            if (a.partitioning == .auto) return b.refuse("{s} (for {s}) is on {s}, which gets erased", .{ q.path, m.at, disk.path });
+            if (m.format or isEspType(q.parttype)) return b.refuse("{s} (for {s}): a free-space install changes nothing that is on {s}", .{ q.path, m.at, disk.path });
+        }
+        drives = try planMounts(b, p, disk, a, ids, &.{});
+        // While nothing has been changed yet.
+        for (drives) |x| if (x.mount.kept and std.mem.eql(u8, x.mount.at, "/home")) try checkKeptHome(b, p, a, x);
+    }
+    // With ZFS, /home is a dataset unless a drive is mounted there.
+    var home_drive = false;
+    for (a.mounts) |m| if (std.mem.eql(u8, m.at, "/home")) {
+        home_drive = true;
+    };
+    if (a.root_fs == .zfs and !home_drive) for (a.mounts) |m| if (mounts_mod.within(m.at, "/home"))
+        return b.refuse("{s} can't be a mount point: with ZFS, /home is a dataset that would cover it. Mount a drive at /home or elsewhere", .{m.at});
+
+    var layout: Layout = switch (a.partitioning) {
         .auto => if (a.root_fs == .zfs) try planAutoZfs(b, disk, ids) else if (a.encrypt_passphrase) |pw| try planAutoEncrypted(b, disk, a.root_fs, ids, pw) else try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids),
         .@"free-space" => try planFreeSpace(b, p, disk, a, ids),
         .existing => try planExisting(b, p, disk, a, ids),
     };
+    if (drives.len > 0) {
+        for (drives) |x| if (x.format) |argv| try b.cmd(try b.fmt("Format {s} for {s} ({s})", .{ x.mount.dev, x.mount.at, x.fstab.fstype }), argv);
+        layout.extra = try std.mem.concat(arena, PlannedMount, &.{ layout.extra, drives });
+    }
 
     b.root_dev = layout.root_dev;
     b.luks = layout.luks;
@@ -691,7 +716,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try b.cmd("Create the mount point", &.{ "mkdir", "-p", target });
     if (layout.zfs) {
         try b.cmd("Mount the root dataset", &.{ "zfs", "mount", zfs_root });
-        try b.cmd("Create the /home dataset", &.{ "zfs", "create", "-o", "mountpoint=/home", zfs_home });
+        if (!home_drive) try b.cmd("Create the /home dataset", &.{ "zfs", "create", "-o", "mountpoint=/home", zfs_home });
     } else try mountCmd(b, "Mount the root filesystem", layout.root_dev, target, a.root_options);
     b.root_options = a.root_options;
     // systemd-boot reads only the ESP, so the kernels live on it: it is /boot. The others
@@ -1224,7 +1249,11 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
     // setfiles stops where another filesystem is mounted, so each one is named. Not the FAT ones (no labels) or the
     // kept ones left alone above.
     for (extra) |x| if (!x.fat and !(x.kept and !std.mem.eql(u8, x.at, "/home"))) try argv.appendSlice(b.arena, &.{try b.fmt("{s}{s}", .{ target, x.at })});
-    if (b.zfs) try argv.appendSlice(b.arena, &.{target ++ "/home"});
+    var home_mounted = false;
+    for (extra) |x| if (std.mem.eql(u8, x.at, "/home")) {
+        home_mounted = true;
+    };
+    if (b.zfs and !home_mounted) try argv.appendSlice(b.arena, &.{target ++ "/home"});
     try b.steps.append(b.arena, .{
         .desc = if (enforcing) "SELinux: label the new system (only when its policy is installed); on failure the system is set permissive" else "SELinux: label the new system (only when its policy is installed)",
         .action = .{ .command = .{ .argv = argv.items } },
@@ -1899,7 +1928,7 @@ pub fn freeSpace(arena: Allocator, p: Probe, disk: Disk, esp_name: ?[]const u8) 
 /// One new root partition in the largest unused space; the ESP is shared and never formatted.
 fn planFreeSpace(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) BuildError!Layout {
     const arena = b.arena;
-    if (a.root != null or !a.format_root or a.format_esp or a.mounts.len > 0)
+    if (a.root != null or !a.format_root or a.format_esp)
         return b.refuse("a free-space install chooses no partitions to use or format", .{});
     const s = switch (try freeSpace(arena, p, disk, a.esp)) {
         .ok => |x| x,
@@ -2931,6 +2960,56 @@ test "every filesystem of the new system is named for labelling, and the sbin pr
     got = labelled((try build(arena, p, a, test_ids)).plan);
     try std.testing.expectEqual(@as(usize, 3), got.len);
     try std.testing.expectEqualStrings("/run/dkrescue-install/target/home", got[2]);
+}
+
+test "other drives beside a whole-disk install" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    var a = svcAnswers();
+    // Give the machine a second disk with one ext4 partition.
+    const disks = try arena.alloc(Disk, p.disks.len + 1);
+    @memcpy(disks[0..p.disks.len], p.disks);
+    var second = p.findDisk(a.disk).?;
+    second.name = "sdz";
+    second.path = "/dev/sdz";
+    const parts = try arena.alloc(Partition, 1);
+    parts[0] = .{ .name = "sdz1", .path = "/dev/sdz1", .number = 1, .size = 8 << 30, .fstype = "ext4", .uuid = "99999999-0000-0000-0000-000000000001" };
+    second.partitions = parts;
+    disks[p.disks.len] = second;
+    p.disks = disks;
+
+    // Kept: in fstab with the defaults, and nothing formats it.
+    a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/data" }};
+    const kept = (try build(arena, p, a, test_ids)).plan;
+    const out = try dryRun(arena, kept);
+    try std.testing.expect(contains(out, "UUID=99999999-0000-0000-0000-000000000001  /data  ext4  defaults,noatime,nofail  0 2"));
+    try std.testing.expect(!contains(out, "Format /dev/sdz1"));
+    try std.testing.expectEqual(@as(usize, 0), kept.other_formats.len);
+    // Formatted: named for the confirmation.
+    a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/data", .format = true }};
+    const formatted = (try build(arena, p, a, test_ids)).plan;
+    try std.testing.expectEqualStrings("/dev/sdz1", formatted.other_formats[0]);
+    // Windows data on that drive is not formatted unless that was asked for.
+    parts[0].fstype = "ntfs";
+    a.erase_windows = false;
+    try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
+    parts[0].fstype = "ext4";
+    // A ZFS root gets no /home dataset when a drive is mounted there.
+    p.zfs = true;
+    p.tools = &.{ "zpool", "zfs", "mkfs.ext4" };
+    const svcs = try arena.alloc(probe_mod.Service, p.services.len + 1);
+    @memcpy(svcs[0..p.services.len], p.services);
+    svcs[p.services.len] = .{ .name = "zfs" };
+    p.services = svcs;
+    a.root_fs = .zfs;
+    a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/home" }};
+    const zfs = (try build(arena, p, a, test_ids)).plan;
+    try std.testing.expect(!contains(try dryRun(arena, zfs), "mountpoint=/home"));
+    try std.testing.expectEqual(@as(usize, 3), labelled(zfs).len);
+    a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/home/x" }};
+    try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
 }
 
 test "boot splash and text login entry" {

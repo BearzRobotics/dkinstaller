@@ -616,7 +616,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
         a.post = try p.strings(t, "post", "commands", nonEmpty, "empty command");
     }
 
-    if (a.partitioning != .existing and (a.mounts.len > 0 or a.root_options != null)) return fail(diag, "root_options and [[partitions.mount]] are only for partitioning = \"existing\"");
+    if (a.partitioning != .existing and a.root_options != null) return fail(diag, "root_options is only for partitioning = \"existing\"");
     if (a.partitioning == .@"free-space" and (a.root != null or !a.format_root or a.format_esp))
         return fail(diag, "with partitioning = \"free-space\" only [partitions] esp can be set: the root is new, and the EFI System Partition is never formatted");
     if (a.partitioning == .existing and a.root == null) return fail(diag, "[partitions] root is required for existing partitioning");

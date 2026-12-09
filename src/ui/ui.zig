@@ -761,7 +761,16 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                 if (try screenBootloader(ui, p, &d)) go = if (d.manual) .cfdisk else if (d.partitioning == .existing) .root else .root_fs;
             },
             .root_fs => {
-                if (try screenRootFs(ui, p, &d)) go = if (d.partitioning == .existing) .esp else .hostname;
+                if (try screenRootFs(ui, p, &d)) {
+                    if (d.partitioning == .existing) {
+                        go = .esp;
+                    } else if (hasOtherDrives(p, &d)) {
+                        go = .mounts;
+                    } else {
+                        d.mounts = &.{};
+                        go = .hostname;
+                    }
+                }
             },
             .cfdisk => {
                 if (try screenCfdisk(ui, &p, &d)) go = .root;
@@ -1368,8 +1377,27 @@ fn screenBiosBoot(ui: *Ui, d: *Draft) !bool {
 /// A partition that could be given a mount point, and the disk it is on.
 const Candidate = struct { disk: Disk, part: Partition };
 
+/// Whether the partition can be given a mount point in this layout (not counting those that have one).
+fn mountable(p: Probe, d: *const Draft, disk: Disk, q: Partition) bool {
+    if (!std.mem.eql(u8, disk.kind, "disk") or p.holdsLiveMedium(disk) or disk.read_only) return false;
+    if (q.mounted or isBiosBootType(q.parttype) or inUse(d, q)) return false;
+    if (d.partitioning != .existing) {
+        const target_disk = if (d.disk) |t| std.mem.eql(u8, t.path, disk.path) else false;
+        // The whole disk is erased; with free space, its EFI System Partition is the one being shared.
+        if (target_disk and (d.partitioning == .auto or isEspType(q.parttype))) return false;
+    }
+    return true;
+}
+
+fn hasOtherDrives(p: Probe, d: *const Draft) bool {
+    for (p.disks) |disk| for (disk.partitions) |q| if (mountable(p, d, disk, q)) return true;
+    return false;
+}
+
 /// Whether the partition is already the root, the ESP or the BIOS boot partition.
 fn inUse(d: *const Draft, q: Partition) bool {
+    // Only chosen with existing partitions; anything left from going back does not count.
+    if (d.partitioning != .existing) return false;
     for ([_]?Partition{ d.root, d.esp, d.bios_boot }) |o| if (o) |used| if (std.mem.eql(u8, used.path, q.path)) return true;
     return false;
 }
@@ -1385,39 +1413,43 @@ fn screenMounts(ui: *Ui, p: Probe, d: *Draft) !bool {
     // Going back and choosing another root or ESP can take a partition that had a mount point.
     var kept: std.ArrayList(answers_mod.Mount) = .empty;
     for (d.mounts) |m| {
-        var taken = false;
-        for ([_]?Partition{ d.root, d.esp, d.bios_boot }) |o| if (o) |used| if (std.mem.eql(u8, used.path, m.device)) {
-            taken = true;
+        var usable = false;
+        for (p.disks) |disk| for (disk.partitions) |q| if (std.mem.eql(u8, q.path, m.device) and mountable(p, d, disk, q)) {
+            usable = true;
         };
-        if (!taken) try kept.append(ui.arena, m);
+        if (usable) try kept.append(ui.arena, m);
     }
     d.mounts = kept.items;
+    const existing = d.partitioning == .existing;
+    // The rows before the mount points themselves.
+    const fixed: usize = if (existing) 3 else 2;
 
     var cur: usize = 0;
     while (true) {
         var items: std.ArrayList(Item) = .empty;
         try items.append(ui.arena, .{ .label = "Continue", .sub = if (d.mounts.len == 0) "No other mount points." else "Done with mount points." });
-        try items.append(ui.arena, .{ .label = "Add a mount point", .sub = "For example /home, /var or /boot, on any disk." });
-        try items.append(ui.arena, .{ .label = "Mount options for /", .detail = d.root_options orelse fs_mod.info(d.root_fs).fstab_options });
+        try items.append(ui.arena, .{ .label = "Add a mount point", .sub = if (existing) "For example /home, /var or /boot, on any disk." else "Use a partition on another drive, for example at /home or /data." });
+        if (existing) try items.append(ui.arena, .{ .label = "Mount options for /", .detail = d.root_options orelse fs_mod.info(d.root_fs).fstab_options });
         for (d.mounts) |m| try items.append(ui.arena, .{
             .label = ui.fmt("{s}  on {s}", .{ m.at, m.device }),
             .sub = ui.fmt("{s}; options: {s}", .{
                 if (m.format) ui.fmt("FORMAT as {s}", .{fs_mod.info(m.fs).name}) else "keep what is on it",
-                m.options orelse "the usual ones",
+                m.options orelse mounts_mod.defaultOptions(m.at),
             }),
             .sub_attr = if (m.format) warn else dim,
         });
-        const pick = try menu(ui, "Mount points", "Partitions to put in fstab besides /. Choose one in the list to change or remove it. Partition other disks before starting the installer.", items.items, cur) orelse return false;
+        const pick = try menu(ui, if (existing) "Mount points" else "Other drives", "Partitions to put in fstab besides /. Choose one in the list to change or remove it. Partition other disks before starting the installer.", items.items, cur) orelse return false;
         cur = pick;
         switch (pick) {
             0 => return true,
             1 => try addMount(ui, p, d),
-            2 => {
+            else => if (pick >= fixed) {
+                try editMount(ui, d, pick - fixed);
+            } else {
                 if (try input(ui, "Mount options for /", "A comma-separated list, as in fstab. Leave empty for the usual options. They are tried before anything is copied.", d.root_options orelse "", .{ .validate = optionsOrEmptyError })) |v| {
                     d.root_options = if (v.len == 0) null else v;
                 }
             },
-            else => try editMount(ui, d, pick - 3),
         }
     }
 }
@@ -1426,7 +1458,12 @@ fn optionsOrEmptyError(s: []const u8) ?[]const u8 {
     return if (s.len == 0) null else mounts_mod.optionsError(s);
 }
 
-const options_intro = "A comma-separated list, as in fstab. Leave empty for the usual options. Add nofail for a data disk the system should start without: otherwise a mount that fails stops the boot.";
+const options_intro = "A comma-separated list, as in fstab; the usual ones are filled in. noatime: reading a file writes nothing. nofail: the system starts even if this drive is missing. ro: read-only.";
+
+/// What was typed, or null when it is the default anyway (so there is nothing to try out).
+fn chosenOptions(v: []const u8, at: []const u8) ?[]const u8 {
+    return if (v.len == 0 or std.mem.eql(u8, v, mounts_mod.defaultOptions(at))) null else v;
+}
 
 fn editMount(ui: *Ui, d: *Draft, index: usize) !void {
     const m = d.mounts[index];
@@ -1435,8 +1472,8 @@ fn editMount(ui: *Ui, d: *Draft, index: usize) !void {
     var list: std.ArrayList(answers_mod.Mount) = .empty;
     try list.appendSlice(ui.arena, d.mounts);
     if (pick == 0) {
-        const v = try input(ui, ui.fmt("Mount options for {s}", .{m.at}), options_intro, m.options orelse "", .{ .validate = optionsOrEmptyError }) orelse return;
-        list.items[index].options = if (v.len == 0) null else v;
+        const v = try input(ui, ui.fmt("Mount options for {s}", .{m.at}), options_intro, m.options orelse mounts_mod.defaultOptions(m.at), .{ .validate = optionsOrEmptyError }) orelse return;
+        list.items[index].options = chosenOptions(v, m.at);
     } else _ = list.orderedRemove(index);
     d.mounts = list.items;
 }
@@ -1446,9 +1483,8 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     var found: std.ArrayList(Candidate) = .empty;
     var items: std.ArrayList(Item) = .empty;
     for (p.disks) |disk| {
-        if (!std.mem.eql(u8, disk.kind, "disk") or p.holdsLiveMedium(disk) or disk.read_only) continue;
         for (disk.partitions) |q| {
-            if (q.mounted or isBiosBootType(q.parttype) or inUse(d, q) or findMount(d, q) != null) continue;
+            if (!mountable(p, d, disk, q) or findMount(d, q) != null) continue;
             try found.append(ui.arena, .{ .disk = disk, .part = q });
             try items.append(ui.arena, .{
                 .label = ui.fmt("{s}  {s}", .{ q.path, fmtSize(ui.arena, q.size) }),
@@ -1477,6 +1513,8 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
             why = ui.fmt("Another partition is already mounted at {s}.", .{at});
         };
         if (p.live_user.len > 0 and mounts_mod.within(at, ui.fmt("/home/{s}", .{p.live_user}))) why = "That is in the live disc's user's home directory, which is removed. Mount /home instead.";
+        if (d.root_fs == .zfs and !std.mem.eql(u8, at, "/home") and mounts_mod.within(at, "/home")) why = "With ZFS, /home is a dataset that would cover it. Use /home or another place.";
+        if (std.mem.eql(u8, at, "/boot") and d.partitioning != .existing) why = "/boot can be chosen only with existing partitions.";
         if (std.mem.eql(u8, at, "/boot")) {
             if (d.bootloader == .@"systemd-boot") why = "With systemd-boot, /boot is the EFI System Partition.";
             if (!std.mem.eql(u8, c.disk.path, d.disk.?.path)) why = "/boot must be on the disk being installed to, where the boot loader looks.";
@@ -1495,10 +1533,12 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
         "/home can't be on FAT, which has no file owners."
     else
         null;
-    const protected = isEspType(c.part.parttype);
+    // A free-space install changes nothing that is already on the disk.
+    const shared_disk = d.partitioning == .@"free-space" and std.mem.eql(u8, c.disk.path, d.disk.?.path);
+    const protected = isEspType(c.part.parttype) or shared_disk;
     const choices = [_]Item{
         .{ .label = "Keep what is on it", .sub = keep_why orelse "Nothing on it is erased.", .enabled = keep_why == null },
-        .{ .label = "Format it", .sub = if (protected) "An EFI System Partition is not formatted here." else "Everything on it is lost.", .sub_attr = warn, .enabled = !protected },
+        .{ .label = "Format it", .sub = if (shared_disk) "A free-space install changes nothing on this disk." else if (protected) "An EFI System Partition is not formatted here." else "Everything on it is lost.", .sub_attr = warn, .enabled = !protected },
     };
     const how = try menu(ui, ui.fmt("{s} on {s}", .{ at, c.part.path }), "", &choices, if (keep_why == null) 0 else 1) orelse return;
 
@@ -1515,8 +1555,8 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
         const f = try menu(ui, "Filesystem", ui.fmt("What should {s} be formatted as?", .{c.part.path}), fss.items, 0) orelse return;
         mount.fs = fs_mod.all[f];
     }
-    const o = try input(ui, ui.fmt("Mount options for {s}", .{at}), options_intro, "", .{ .validate = optionsOrEmptyError }) orelse return;
-    mount.options = if (o.len == 0) null else o;
+    const o = try input(ui, ui.fmt("Mount options for {s}", .{at}), options_intro, mounts_mod.defaultOptions(at), .{ .validate = optionsOrEmptyError }) orelse return;
+    mount.options = chosenOptions(o, at);
 
     var list: std.ArrayList(answers_mod.Mount) = .empty;
     try list.appendSlice(ui.arena, d.mounts);
@@ -2525,7 +2565,7 @@ fn buildAnswers(ui: *Ui, d: *const Draft, p: Probe) !answers_mod.Answers {
         .set_bios_boot_type = chosen and d.set_bios_boot_type,
         .firmware = if (d.force_bios) .bios else .auto,
         .root_options = if (d.partitioning == .existing) d.root_options else null,
-        .mounts = if (d.partitioning == .existing) d.mounts else &.{},
+        .mounts = d.mounts,
         .hostname = d.hostname,
         .root_pw = .{ .plain = d.root_pw },
         .user = d.user,
@@ -2608,11 +2648,12 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
         if (d.set_esp_type) try lines.append(ui.arena, .{ .text = "The ESP's partition type will be changed.", .attr = warn });
         if (d.set_bios_boot_type) try lines.append(ui.arena, .{ .text = ui.fmt("{s} will become the BIOS boot partition; its contents are OVERWRITTEN.", .{d.bios_boot.?.path}), .attr = danger });
         if (a.root_options) |o| try lines.append(ui.arena, .{ .text = ui.fmt("Mount options for /: {s}", .{o}) });
-        for (a.mounts) |m| try lines.append(ui.arena, if (m.format)
-            .{ .text = ui.fmt("{s} will be FORMATTED ({s}) and mounted at {s}.", .{ m.device, fs_mod.info(m.fs).name, m.at }), .attr = danger }
-        else
-            .{ .text = ui.fmt("{s} is NOT BEING FORMATTED; it is kept as it is and mounted at {s}.", .{ m.device, m.at }) });
     }
+    for (a.mounts) |m| try lines.append(ui.arena, if (m.format)
+        .{ .text = ui.fmt("{s} will be FORMATTED ({s}) and mounted at {s}.", .{ m.device, fs_mod.info(m.fs).name, m.at }), .attr = danger }
+    else
+        .{ .text = ui.fmt("{s} is NOT BEING FORMATTED; it is kept as it is and mounted at {s}.", .{ m.device, m.at }) });
+    if (a.mounts.len > 0 and a.encrypt_passphrase != null) try lines.append(ui.arena, .{ .text = "The other drives are NOT encrypted; only / is.", .attr = warn });
     try lines.append(ui.arena, .{ .text = ui.fmt("Boot loader: {s}   Root filesystem: {s}", .{ bl_mod.info(d.bootloader).name, fs_mod.info(d.root_fs).name }) });
     try lines.append(ui.arena, .{ .text = ui.fmt("Hostname: {s}   User: {s}   Timezone: {s}   Keymap: {s}", .{ d.hostname, d.user, d.timezone, d.keymap }) });
     if (d.extra_users.len > 0) {
