@@ -67,10 +67,27 @@ pub const Disk = struct {
     /// Filesystem on the bare disk, if any.
     fstype: ?[]const u8 = null,
     label: ?[]const u8 = null,
+    /// Of that filesystem.
+    uuid: ?[]const u8 = null,
     mounted: bool = false,
     partitions: []const Partition = &.{},
     /// The largest unused stretch of a GPT disk. Null: none, not GPT, or not looked at.
     free: ?Free = null,
+
+    /// A drive with no partitions (blank, or one filesystem on the bare drive), as something that can be
+    /// given a mount point; number 0. Null when it has partitions or is no real drive.
+    pub fn whole(self: Disk) ?Partition {
+        if (self.partitions.len > 0 or self.size == 0 or !std.mem.eql(u8, self.kind, "disk")) return null;
+        if (std.mem.startsWith(u8, self.name, "zram") or std.mem.startsWith(u8, self.name, "ram")) return null;
+        return .{ .name = self.name, .path = self.path, .number = 0, .size = self.size, .fstype = self.fstype, .label = self.label, .uuid = self.uuid, .mounted = self.mounted };
+    }
+
+    /// A partition, or the whole of a drive that has none.
+    pub fn findVolume(self: Disk, name_or_path: []const u8) ?Partition {
+        if (self.findPartition(name_or_path)) |p| return p;
+        const w = self.whole() orelse return null;
+        return if (std.mem.eql(u8, w.name, name_or_path) or std.mem.eql(u8, w.path, name_or_path)) w else null;
+    }
 
     /// Looks a partition up by kernel name or device path.
     pub fn findPartition(self: Disk, name_or_path: []const u8) ?Partition {
@@ -1025,6 +1042,7 @@ pub fn parseLsblk(arena: Allocator, text: []const u8) ![]Disk {
             .table = str(o.get("pttype")),
             .fstype = str(o.get("fstype")),
             .label = str(o.get("label")),
+            .uuid = str(o.get("uuid")),
             .mounted = hasMount(o.get("mountpoints")) or held,
             .partitions = parts.items,
         });

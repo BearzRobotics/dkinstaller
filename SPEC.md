@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.14). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.15). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -289,7 +289,14 @@ follows the partition choices. With the other layouts the same screen, named
 offer: with a whole-disk install none of that disk's; with unused space, those
 on that disk are only kept. There `/boot` and options for `/` are not offered,
 a ZFS root has no `/home` dataset when a drive is mounted at `/home`, and the
-drives are not encrypted. It adds partitions, from any disk but the live
+drives are not encrypted.
+
+A drive with no partitions is offered whole. Kept, its filesystem is mounted as
+it is; formatted, it first gets a GPT table with one partition. An NTFS
+filesystem can be kept (not formatted as NTFS), not on `/boot`, `/var`, `/opt`,
+`/root`, `/home` or `/tmp`. It goes into `fstab` as `ntfs3` with
+`defaults,noatime,nofail,uid=1000,umask=022` (the files belong to the first
+user), needs `nofail`, and the installer never mounts it. It adds partitions, from any disk but the live
 medium's, to the new system's `fstab`, and sets mount options for them and for
 `/`. `cfdisk` runs only on the target disk: other disks are partitioned
 beforehand. Answers file: `[partitions] root_options` and

@@ -1,7 +1,11 @@
-# Handoff: dkinstaller 0.0.9-rc.14
+# Handoff: dkinstaller 0.0.9-rc.15
 
-State as of 2026-12-08. Branch `prerelease/0.0.9-rc.3`. Tag `v0.0.9-rc.14`. The ISO is built by a separate dkbuild
+State as of 2026-12-08. Branch `prerelease/0.0.9-rc.3`. Tag `v0.0.9-rc.15`. The ISO is built by a separate dkbuild
 instance; nothing here builds one.
+
+## What changed in rc.15
+
+- Other drives: a drive with no partitions can be used whole, and NTFS partitions can be mounted (kept only).
 
 ## What changed in rc.14
 
@@ -38,9 +42,9 @@ a desktop login on ZFS under enforcing works; standard installs pass. **Not chec
 encrypted or ZFS roots, an encrypted install under enforcing. The services screen with a `services.d` drop-in present
 has no test.
 
-rc.14 has not been installed from an ISO. The other drives work (SPEC.md 5.3.5) has unit
-tests only: install with a second disk, then boot with it unplugged (`nofail`). Drives without a partition table and
-NTFS are not offered.
+rc.14 and rc.15 have not been installed from an ISO. The other drives work (SPEC.md 5.3.5) has unit
+tests only: install with a second disk, then boot with it unplugged (`nofail`). Try a blank drive and an NTFS partition
+too.
 
 ## SELinux
 
@@ -50,7 +54,7 @@ fallback entries for GRUB and systemd-boot. Only dklilo gets the "(SELinux permi
 
 ## Next
 
-1. dkbuild makes an ISO with rc.14.
+1. dkbuild makes an ISO with rc.15.
 2. Still to check: encrypted and ZFS roots on UEFI and real hardware; an encrypted install under enforcing; the keymap
    at the unlock prompt with a non-US layout; the final screen's shell on an encrypted or ZFS root; the "(text login)"
    and splash entries; red conflicts on the services screen; the DNS screen at 80x24.

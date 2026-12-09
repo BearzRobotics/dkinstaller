@@ -31,14 +31,26 @@ const system_mounts = [_][]const u8{ "/boot", "/var", "/opt", "/root", "/home", 
 
 /// The fstab options when none are typed. noatime spares a write on every read; a data drive also
 /// gets nofail, so the system still starts when it is unplugged or broken.
-pub fn defaultOptions(at: []const u8) []const u8 {
+pub fn defaultOptions(at: []const u8, fstype: []const u8) []const u8 {
+    // NTFS has no Linux owners: the files are given to the first user (1000).
+    if (isNtfs(fstype)) return "defaults,noatime,nofail,uid=1000,umask=022";
     for (system_mounts) |d| if (within(at, d)) return "defaults,noatime";
     return "defaults,noatime,nofail";
 }
 
+pub fn isNtfs(fstype: []const u8) bool {
+    return std.mem.eql(u8, fstype, "ntfs");
+}
+
+/// Whether the system needs what is mounted there (so no FAT-like or optional filesystem).
+pub fn systemMount(at: []const u8) bool {
+    for (system_mounts) |d| if (within(at, d)) return true;
+    return false;
+}
+
 test "default options: only a data drive may be missing at boot" {
-    for ([_][]const u8{ "/home", "/var/log", "/boot", "/tmp" }) |p| try std.testing.expectEqualStrings("defaults,noatime", defaultOptions(p));
-    for ([_][]const u8{ "/data", "/mnt/media", "/srv", "/homework" }) |p| try std.testing.expectEqualStrings("defaults,noatime,nofail", defaultOptions(p));
+    for ([_][]const u8{ "/home", "/var/log", "/boot", "/tmp" }) |p| try std.testing.expectEqualStrings("defaults,noatime", defaultOptions(p, "ext4"));
+    for ([_][]const u8{ "/data", "/mnt/media", "/srv", "/homework" }) |p| try std.testing.expectEqualStrings("defaults,noatime,nofail", defaultOptions(p, "ext4"));
 }
 
 /// Whether `path` is `dir` or inside it.
@@ -85,7 +97,7 @@ pub fn mayKeep(at: []const u8) bool {
 
 /// The filesystems a kept partition may hold.
 pub fn keepableFs(fstype: []const u8) bool {
-    for ([_][]const u8{ "ext2", "ext3", "ext4", "btrfs", "xfs", "vfat" }) |f| if (std.mem.eql(u8, f, fstype)) return true;
+    for ([_][]const u8{ "ext2", "ext3", "ext4", "btrfs", "xfs", "vfat", "ntfs" }) |f| if (std.mem.eql(u8, f, fstype)) return true;
     return false;
 }
 

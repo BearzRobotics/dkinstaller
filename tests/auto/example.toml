@@ -39,7 +39,8 @@ confirm_erase = "/dev/nvme0n1"
 when_done = "reboot"
 
 # Mount points work with every partitioning (root_options only with "existing"; with "auto", only other
-# disks). Partitions may be on any disk; each is kept unless format = true
+# disks). Partitions may be on any disk (device may also be a drive without partitions, or an NTFS
+# partition, which is only kept); each is kept unless format = true
 # (/boot, /var, /opt and /root must be formatted). An autoinstall formats only on the confirmed disk.
 #[partitions]
 #root = "nvme0n1p3"

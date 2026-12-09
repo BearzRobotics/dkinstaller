@@ -271,7 +271,21 @@ const PlannedMount = struct {
     format: ?[]const []const u8,
     /// The partition number on the target disk, or null on another disk.
     number: ?u32,
+    /// A drive without partitions that is formatted: it gets a table and one partition first.
+    new_table: ?[]const u8 = null,
+    /// NTFS: only written to fstab. The install does not mount it (a hibernated Windows would stop it).
+    fstab_only: bool = false,
 };
+
+fn formatMount(b: *Builder, x: PlannedMount) !void {
+    const argv = x.format orelse return;
+    if (x.new_table) |drive| {
+        try b.cmd(try b.fmt("Erase all signatures on {s}", .{drive}), &.{ "wipefs", "-a", drive });
+        try b.cmdStdin(try b.fmt("Put one partition on {s}", .{drive}), &.{ "sfdisk", "--wipe-partitions", "always", drive }, try b.fmt("label: gpt\ntype={s}\n", .{files.guid_linux}), false);
+        try waitForDevices(b);
+    }
+    try b.cmd(try b.fmt("Format {s} for {s} ({s})", .{ x.mount.dev, x.mount.at, x.fstab.fstype }), argv);
+}
 
 /// The filesystem UUID for a partition that will be formatted: made from this run's random root
 /// UUID and the device, so the plan stays pure.
@@ -304,7 +318,7 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
         }
         var found: ?Partition = null;
         var on: Disk = undefined;
-        for (p.disks) |d| if (d.findPartition(m.device)) |q| {
+        for (p.disks) |d| if (d.findVolume(m.device)) |q| {
             found = q;
             on = d;
         };
@@ -314,10 +328,12 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
         if (on.read_only) return b.refuse("{s} (for {s}) is on a read-only disk", .{ q.path, m.at });
         for (taken) |t| if (t) |used| if (std.mem.eql(u8, used, q.path)) return b.refuse("{s} (for {s}) is already the root, the ESP or the BIOS boot partition", .{ q.path, m.at });
         for (out.items) |o| {
-            if (std.mem.eql(u8, o.mount.dev, q.path)) return b.refuse("{s} is given two mount points", .{q.path});
+            if (std.mem.eql(u8, o.mount.dev, q.path) or (o.new_table != null and std.mem.eql(u8, o.new_table.?, q.path))) return b.refuse("{s} is given two mount points", .{q.path});
             if (std.mem.eql(u8, o.mount.at, m.at)) return b.refuse("two partitions are mounted at {s}", .{m.at});
         }
         const same_disk = std.mem.eql(u8, on.path, target_disk.path);
+        const whole = q.number == 0;
+        if (whole and same_disk) return b.refuse("{s} (for {s}) is the disk being installed to", .{ q.path, m.at });
         const boot = std.mem.eql(u8, m.at, "/boot");
         if (boot) {
             if (a.bootloader == .@"systemd-boot") return b.refuse("with systemd-boot, /boot is the EFI System Partition: no other partition can be mounted there", .{});
@@ -331,7 +347,10 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
         }
         var entry: files.FstabEntry = undefined;
         var format: ?[]const []const u8 = null;
+        var dev = q.path;
+        var ntfs = false;
         if (m.format) {
+            if (whole) dev = try files.partitionPath(arena, on.name, 1);
             if (isEspType(q.parttype) or isBiosBootType(q.parttype)) return b.refuse("{s} is an EFI System or BIOS boot partition; it is not formatted for {s}", .{ q.path, m.at });
             const check: fs_mod.BootCheck = .{ .readable = !boot or bl_mod.canReadRoot(a.bootloader, m.fs), .loader = bl_mod.info(a.bootloader).name };
             switch (try fs_mod.availability(arena, m.fs, p.tools, p.kernel_builtin, check)) {
@@ -339,9 +358,9 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
                 .unusable => |why| return b.refuse("{s} can't be used for {s}: {s}", .{ fs_mod.info(m.fs).name, m.at, why }),
             }
             const fi = fs_mod.info(m.fs);
-            const uuid = try extraUuid(arena, ids, q.path);
-            format = try fs_mod.mkfsArgv(arena, m.fs, if (boot) "dkboot" else "dkdata", uuid, q.path, true, boot and a.bootloader == .grub);
-            entry = .{ .uuid = uuid, .at = m.at, .fstype = fi.fstab_type, .options = options orelse mounts_mod.defaultOptions(m.at), .pass = if (fi.fsck_pass == 0) 0 else 2 };
+            const uuid = try extraUuid(arena, ids, dev);
+            format = try fs_mod.mkfsArgv(arena, m.fs, if (boot) "dkboot" else "dkdata", uuid, dev, true, boot and a.bootloader == .grub);
+            entry = .{ .uuid = uuid, .at = m.at, .fstype = fi.fstab_type, .options = options orelse mounts_mod.defaultOptions(m.at, fi.fstab_type), .pass = if (fi.fsck_pass == 0) 0 else 2 };
         } else {
             if (!mounts_mod.mayKeep(m.at)) return b.refuse("{s} must be formatted: the install puts the new system's files there", .{m.at});
             const fstype = q.fstype orelse return b.refuse("{s} (for {s}) has no filesystem: format it", .{ q.path, m.at });
@@ -350,14 +369,21 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
             if (fat and std.mem.eql(u8, m.at, "/home")) return b.refuse("/home can't be on FAT, which has no file owners", .{});
             const uuid = q.uuid orelse return b.refuse("{s} (for {s}) has no filesystem UUID", .{ q.path, m.at });
             const ext = std.mem.startsWith(u8, fstype, "ext");
-            entry = .{ .uuid = uuid, .at = m.at, .fstype = fstype, .options = options orelse mounts_mod.defaultOptions(m.at), .pass = if (ext or fat) 2 else 0 };
+            ntfs = mounts_mod.isNtfs(fstype);
+            if (ntfs) {
+                if (mounts_mod.systemMount(m.at)) return b.refuse("{s} can't be on NTFS, which has no Linux file owners", .{m.at});
+                if (options) |o| if (!mounts_mod.hasOption(o, "nofail")) return b.refuse("the options for {s} (NTFS) need nofail: Windows can leave the drive in a state that Linux won't mount", .{m.at});
+            }
+            entry = .{ .uuid = uuid, .at = m.at, .fstype = if (ntfs) "ntfs3" else fstype, .options = options orelse mounts_mod.defaultOptions(m.at, fstype), .pass = if (ext or fat) 2 else 0 };
         }
         try out.append(arena, .{
-            .mount = .{ .dev = q.path, .at = m.at, .fat = std.mem.eql(u8, entry.fstype, "vfat"), .kept = !m.format, .options = options },
+            .mount = .{ .dev = dev, .at = m.at, .fat = std.mem.eql(u8, entry.fstype, "vfat"), .kept = !m.format, .options = options },
             .fstab = entry,
             .asked_options = options,
             .format = format,
             .number = if (same_disk) q.number else null,
+            .new_table = if (whole and m.format) q.path else null,
+            .fstab_only = ntfs,
         });
     }
     return out.items;
@@ -669,7 +695,10 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     if (a.partitioning != .existing and a.mounts.len > 0) {
         for (a.mounts) |m| {
             if (std.mem.eql(u8, m.at, "/boot")) return b.refuse("/boot can be put on a chosen partition only with existing partitions", .{});
-            const q = disk.findPartition(m.device) orelse continue;
+            const q = disk.findVolume(m.device) orelse if (std.mem.eql(u8, m.device, disk.path) or std.mem.eql(u8, m.device, disk.name))
+                return b.refuse("{s} (for {s}) is the disk being installed to", .{ m.device, m.at })
+            else
+                continue;
             if (a.partitioning == .auto) return b.refuse("{s} (for {s}) is on {s}, which gets erased", .{ q.path, m.at, disk.path });
             if (m.format or isEspType(q.parttype)) return b.refuse("{s} (for {s}): a free-space install changes nothing that is on {s}", .{ q.path, m.at, disk.path });
         }
@@ -691,7 +720,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         .existing => try planExisting(b, p, disk, a, ids),
     };
     if (drives.len > 0) {
-        for (drives) |x| if (x.format) |argv| try b.cmd(try b.fmt("Format {s} for {s} ({s})", .{ x.mount.dev, x.mount.at, x.fstab.fstype }), argv);
+        for (drives) |x| try formatMount(b, x);
         layout.extra = try std.mem.concat(arena, PlannedMount, &.{ layout.extra, drives });
     }
 
@@ -710,7 +739,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         if (mounts_mod.hasOption(o, "ro") or mounts_mod.hasOption(o, "noauto")) return b.refuse("/ can't be mounted with ro or noauto", .{});
         try tryOptions(b, layout.root_dev, "/", o);
     }
-    for (layout.extra) |x| if (x.asked_options) |o| try tryOptions(b, x.mount.dev, x.mount.at, o);
+    for (layout.extra) |x| if (x.asked_options) |o| if (!x.fstab_only) try tryOptions(b, x.mount.dev, x.mount.at, o);
 
     // 2. Mount
     try b.cmd("Create the mount point", &.{ "mkdir", "-p", target });
@@ -734,9 +763,11 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     for (layout.extra) |x| {
         const at = try b.fmt("{s}{s}", .{ target, x.mount.at });
         try b.cmd(try b.fmt("Create {s}", .{x.mount.at}), &.{ "mkdir", "-p", at });
+        if (x.fstab_only) continue;
         try mountCmd(b, try b.fmt("Mount {s}", .{x.mount.at}), x.mount.dev, at, x.mount.options);
         try extra.append(arena, x.mount);
-        if (x.format != null and x.number == null) try other_formats.append(arena, x.mount.dev);
+        // The drive itself, when all of it is taken: that is the name to confirm.
+        if (x.format != null and x.number == null) try other_formats.append(arena, x.new_table orelse x.mount.dev);
     }
     b.mounts = extra.items;
     b.other_formats = other_formats.items;
@@ -925,6 +956,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     var i = layout.extra.len;
     while (i > 0) {
         i -= 1;
+        if (layout.extra[i].fstab_only) continue;
         const at = layout.extra[i].mount.at;
         try b.cmd(try b.fmt("Unmount {s}", .{at}), &.{ "umount", try b.fmt("{s}{s}", .{ target, at }) });
     }
@@ -1785,6 +1817,7 @@ fn usesZfs(p: Probe, a: Answers, target_disk: Disk) bool {
     for (p.disks) |d| {
         if (a.partitioning == .auto and std.mem.eql(u8, d.path, target_disk.path)) continue;
         for (d.partitions) |q| if (q.fstype) |t| if (std.mem.eql(u8, t, "zfs_member")) return true;
+        if (d.fstype) |t| if (std.mem.eql(u8, t, "zfs_member")) return true;
     }
     return false;
 }
@@ -2058,7 +2091,7 @@ fn planExisting(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) B
     if (esp_fresh) {
         try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev.? });
     }
-    for (extra) |x| if (x.format) |argv| try b.cmd(try b.fmt("Format {s} for {s} ({s})", .{ x.mount.dev, x.mount.at, x.fstab.fstype }), argv);
+    for (extra) |x| try formatMount(b, x);
 
     return .{
         .extra = extra,
@@ -3009,6 +3042,41 @@ test "other drives beside a whole-disk install" {
     try std.testing.expect(!contains(try dryRun(arena, zfs), "mountpoint=/home"));
     try std.testing.expectEqual(@as(usize, 3), labelled(zfs).len);
     a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/home/x" }};
+    try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
+}
+
+test "other drives: a blank drive gets a partition, NTFS is only put in fstab" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    var a = svcAnswers();
+    const disks = try arena.alloc(Disk, p.disks.len + 2);
+    @memcpy(disks[0..p.disks.len], p.disks);
+    disks[p.disks.len] = .{ .name = "sdy", .path = "/dev/sdy", .kind = "disk", .size = 8 << 30 };
+    const parts = try arena.alloc(Partition, 1);
+    parts[0] = .{ .name = "sdz1", .path = "/dev/sdz1", .number = 1, .size = 8 << 30, .fstype = "ntfs", .uuid = "1234ABCD1234ABCD" };
+    disks[p.disks.len + 1] = .{ .name = "sdz", .path = "/dev/sdz", .kind = "disk", .size = 8 << 30, .table = "gpt", .partitions = parts };
+    p.disks = disks;
+    a.mounts = &.{ .{ .device = "/dev/sdy", .at = "/data", .format = true }, .{ .device = "/dev/sdz1", .at = "/mnt/windows" } };
+    const plan = (try build(arena, p, a, test_ids)).plan;
+    const out = try dryRun(arena, plan);
+    try std.testing.expect(contains(out, "wipefs -a /dev/sdy\n"));
+    try std.testing.expect(contains(out, "Format /dev/sdy1 for /data (ext4)"));
+    try std.testing.expectEqualStrings("/dev/sdy", plan.other_formats[0]);
+    try std.testing.expect(contains(out, "UUID=1234ABCD1234ABCD  /mnt/windows  ntfs3  defaults,noatime,nofail,uid=1000,umask=022  0 0"));
+    // Never mounted or unmounted by the install.
+    try std.testing.expect(!contains(out, "Mount /mnt/windows") and !contains(out, "Unmount /mnt/windows"));
+    try std.testing.expectEqual(@as(usize, 1), plan.mounts.len); // only /data
+    // NTFS is not for system directories, and needs nofail.
+    a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/home" }};
+    try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
+    a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/mnt/windows", .options = "defaults" }};
+    try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
+    // A drive that holds NTFS without a partition table is protected like a partition.
+    disks[p.disks.len - 2].fstype = "ntfs";
+    a.erase_windows = false;
+    a.mounts = &.{.{ .device = "/dev/sdy", .at = "/data", .format = true }};
     try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
 }
 

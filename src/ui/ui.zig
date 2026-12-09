@@ -1390,8 +1390,17 @@ fn mountable(p: Probe, d: *const Draft, disk: Disk, q: Partition) bool {
 }
 
 fn hasOtherDrives(p: Probe, d: *const Draft) bool {
-    for (p.disks) |disk| for (disk.partitions) |q| if (mountable(p, d, disk, q)) return true;
+    for (p.disks) |disk| {
+        if (disk.whole()) |q| if (mountable(p, d, disk, q)) return true;
+        for (disk.partitions) |q| if (mountable(p, d, disk, q)) return true;
+    }
     return false;
+}
+
+/// The filesystem now on a partition or bare drive ("" for none).
+fn fstypeOf(p: Probe, device: []const u8) []const u8 {
+    for (p.disks) |disk| if (disk.findVolume(device)) |q| return q.fstype orelse "";
+    return "";
 }
 
 /// Whether the partition is already the root, the ESP or the BIOS boot partition.
@@ -1414,7 +1423,7 @@ fn screenMounts(ui: *Ui, p: Probe, d: *Draft) !bool {
     var kept: std.ArrayList(answers_mod.Mount) = .empty;
     for (d.mounts) |m| {
         var usable = false;
-        for (p.disks) |disk| for (disk.partitions) |q| if (std.mem.eql(u8, q.path, m.device) and mountable(p, d, disk, q)) {
+        for (p.disks) |disk| if (disk.findVolume(m.device)) |q| if (mountable(p, d, disk, q)) {
             usable = true;
         };
         if (usable) try kept.append(ui.arena, m);
@@ -1434,17 +1443,17 @@ fn screenMounts(ui: *Ui, p: Probe, d: *Draft) !bool {
             .label = ui.fmt("{s}  on {s}", .{ m.at, m.device }),
             .sub = ui.fmt("{s}; options: {s}", .{
                 if (m.format) ui.fmt("FORMAT as {s}", .{fs_mod.info(m.fs).name}) else "keep what is on it",
-                m.options orelse mounts_mod.defaultOptions(m.at),
+                m.options orelse mounts_mod.defaultOptions(m.at, if (m.format) "" else fstypeOf(p, m.device)),
             }),
             .sub_attr = if (m.format) warn else dim,
         });
-        const pick = try menu(ui, if (existing) "Mount points" else "Other drives", "Partitions to put in fstab besides /. Choose one in the list to change or remove it. Partition other disks before starting the installer.", items.items, cur) orelse return false;
+        const pick = try menu(ui, if (existing) "Mount points" else "Other drives", "Partitions and drives to put in fstab besides /. Choose one in the list to change or remove it. A drive without partitions can be used whole.", items.items, cur) orelse return false;
         cur = pick;
         switch (pick) {
             0 => return true,
             1 => try addMount(ui, p, d),
             else => if (pick >= fixed) {
-                try editMount(ui, d, pick - fixed);
+                try editMount(ui, p, d, pick - fixed);
             } else {
                 if (try input(ui, "Mount options for /", "A comma-separated list, as in fstab. Leave empty for the usual options. They are tried before anything is copied.", d.root_options orelse "", .{ .validate = optionsOrEmptyError })) |v| {
                     d.root_options = if (v.len == 0) null else v;
@@ -1461,19 +1470,20 @@ fn optionsOrEmptyError(s: []const u8) ?[]const u8 {
 const options_intro = "A comma-separated list, as in fstab; the usual ones are filled in. noatime: reading a file writes nothing. nofail: the system starts even if this drive is missing. ro: read-only.";
 
 /// What was typed, or null when it is the default anyway (so there is nothing to try out).
-fn chosenOptions(v: []const u8, at: []const u8) ?[]const u8 {
-    return if (v.len == 0 or std.mem.eql(u8, v, mounts_mod.defaultOptions(at))) null else v;
+fn chosenOptions(v: []const u8, at: []const u8, fstype: []const u8) ?[]const u8 {
+    return if (v.len == 0 or std.mem.eql(u8, v, mounts_mod.defaultOptions(at, fstype))) null else v;
 }
 
-fn editMount(ui: *Ui, d: *Draft, index: usize) !void {
+fn editMount(ui: *Ui, p: Probe, d: *Draft, index: usize) !void {
     const m = d.mounts[index];
+    const fstype = if (m.format) "" else fstypeOf(p, m.device);
     const items = [_]Item{ .{ .label = "Change its mount options" }, .{ .label = "Remove this mount point", .sub = "To change anything else, remove it and add it again." } };
     const pick = try menu(ui, ui.fmt("{s} on {s}", .{ m.at, m.device }), "", &items, 0) orelse return;
     var list: std.ArrayList(answers_mod.Mount) = .empty;
     try list.appendSlice(ui.arena, d.mounts);
     if (pick == 0) {
-        const v = try input(ui, ui.fmt("Mount options for {s}", .{m.at}), options_intro, m.options orelse mounts_mod.defaultOptions(m.at), .{ .validate = optionsOrEmptyError }) orelse return;
-        list.items[index].options = chosenOptions(v, m.at);
+        const v = try input(ui, ui.fmt("Mount options for {s}", .{m.at}), options_intro, m.options orelse mounts_mod.defaultOptions(m.at, fstype), .{ .validate = optionsOrEmptyError }) orelse return;
+        list.items[index].options = chosenOptions(v, m.at, fstype);
     } else _ = list.orderedRemove(index);
     d.mounts = list.items;
 }
@@ -1483,13 +1493,15 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     var found: std.ArrayList(Candidate) = .empty;
     var items: std.ArrayList(Item) = .empty;
     for (p.disks) |disk| {
-        for (disk.partitions) |q| {
+        const bare = disk.whole();
+        const volumes: []const Partition = if (bare) |w| try ui.arena.dupe(Partition, &.{w}) else disk.partitions;
+        for (volumes) |q| {
             if (!mountable(p, d, disk, q) or findMount(d, q) != null) continue;
             try found.append(ui.arena, .{ .disk = disk, .part = q });
             try items.append(ui.arena, .{
                 .label = ui.fmt("{s}  {s}", .{ q.path, fmtSize(ui.arena, q.size) }),
                 .detail = ui.fmt("{s}{s}{s}{s}", .{
-                    q.fstype orelse "no filesystem",
+                    q.fstype orelse if (bare != null) "blank drive" else "no filesystem",
                     if (q.label != null) " \"" else "",
                     q.label orelse "",
                     if (q.label != null) "\"" else "",
@@ -1524,6 +1536,7 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     }
 
     const boot = std.mem.eql(u8, at, "/boot");
+    const ntfs = mounts_mod.isNtfs(c.part.fstype orelse "");
     const fat = std.mem.eql(u8, c.part.fstype orelse "", "vfat");
     const keep_why: ?[]const u8 = if (!mounts_mod.mayKeep(at))
         "The install puts the new system's files here, so it must be formatted."
@@ -1531,6 +1544,8 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
         "It has no filesystem the installer can mount."
     else if (fat and std.mem.eql(u8, at, "/home"))
         "/home can't be on FAT, which has no file owners."
+    else if (ntfs and mounts_mod.systemMount(at))
+        "NTFS has no Linux file owners, so the system's own directories can't be on it."
     else
         null;
     // A free-space install changes nothing that is already on the disk.
@@ -1538,7 +1553,7 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     const protected = isEspType(c.part.parttype) or shared_disk;
     const choices = [_]Item{
         .{ .label = "Keep what is on it", .sub = keep_why orelse "Nothing on it is erased.", .enabled = keep_why == null },
-        .{ .label = "Format it", .sub = if (shared_disk) "A free-space install changes nothing on this disk." else if (protected) "An EFI System Partition is not formatted here." else "Everything on it is lost.", .sub_attr = warn, .enabled = !protected },
+        .{ .label = "Format it", .sub = if (shared_disk) "A free-space install changes nothing on this disk." else if (protected) "An EFI System Partition is not formatted here." else if (c.part.number == 0) "It gets one partition. Everything on the drive is lost." else "Everything on it is lost.", .sub_attr = warn, .enabled = !protected },
     };
     const how = try menu(ui, ui.fmt("{s} on {s}", .{ at, c.part.path }), "", &choices, if (keep_why == null) 0 else 1) orelse return;
 
@@ -1555,8 +1570,8 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
         const f = try menu(ui, "Filesystem", ui.fmt("What should {s} be formatted as?", .{c.part.path}), fss.items, 0) orelse return;
         mount.fs = fs_mod.all[f];
     }
-    const o = try input(ui, ui.fmt("Mount options for {s}", .{at}), options_intro, mounts_mod.defaultOptions(at), .{ .validate = optionsOrEmptyError }) orelse return;
-    mount.options = chosenOptions(o, at);
+    const o = try input(ui, ui.fmt("Mount options for {s}", .{at}), options_intro, mounts_mod.defaultOptions(at, if (mount.format) "" else c.part.fstype orelse ""), .{ .validate = optionsOrEmptyError }) orelse return;
+    mount.options = chosenOptions(o, at, if (mount.format) "" else c.part.fstype orelse "");
 
     var list: std.ArrayList(answers_mod.Mount) = .empty;
     try list.appendSlice(ui.arena, d.mounts);
@@ -3189,8 +3204,9 @@ test "full flow, automatic layout, ends at a typed confirmation" {
 
     // checks Enter, disk (first = nvme0n1) Enter, auto Enter, hostname Enter, domain Enter,
     // root pw x2, user, user pw x2, timezone, keymap, summary Enter, confirm.
-    // checks, boot mode, disk, partitioning, boot loader (default dklilo), root filesystem (default ext4), hostname, domain
-    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
+    // checks, boot mode, disk, partitioning, boot loader (default dklilo), root filesystem (default ext4), other
+    // drives (the blank USB stick; Continue), hostname, domain
+    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
         testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{ .enter, .enter } ++
@@ -3213,7 +3229,7 @@ test "users: the first is an administrator; another user is added, standard or t
     const p = try loadFixture(arena, "uefi-nvme-blank.json");
     // Users list: Up to "Add another user". Bob: name, password, confirm; Enter. Carol: the same, then Down to the box,
     // Space ticks it, Enter. Then Continue.
-    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
+    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
         testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{.enter} ++
@@ -3287,7 +3303,7 @@ test "Esc goes back one screen at a time" {
     const p = try loadFixture(arena, "uefi-nvme-blank.json");
     // checks, boot mode, disk, partitioning, boot loader, root filesystem, hostname; Esc back through each of
     // them to the checks; Esc quits.
-    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .esc, .esc, .esc, .esc, .esc, .esc, .esc };
+    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .esc, .esc, .esc, .esc, .esc, .esc, .esc, .esc };
     var ui = try testUi(gpa, arena, &keys);
     defer ui.screen.deinit(gpa);
     const done = try run(&ui, p, .{ .is_root = true, .dry_run = true, .ids = test_ids });
@@ -3318,8 +3334,8 @@ test "choosing BIOS on a UEFI boot makes a BIOS install and says so" {
     defer st.deinit();
     const arena = st.allocator();
     const p = try loadFixture(arena, "uefi-nvme-blank.json");
-    // checks, boot mode (down: BIOS), disk, partitioning, boot loader, root filesystem, hostname, domain
-    const keys = [_]Key{ .enter, .down, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
+    // checks, boot mode (down: BIOS), disk, partitioning, boot loader, root filesystem, other drives, hostname, domain
+    const keys = [_]Key{ .enter, .down, .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
         testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{ .enter, .enter } ++
@@ -3428,7 +3444,7 @@ test "full flow with services, ssh and network screens: manual network, key past
     // cursor starts on dbus (the first that can be switched; the network services are greyed out), Down
     // goes to sshd, Enter ticks it, Done is last;
     // ssh: Set up SSH, root no, password yes, no key; SELinux as the image has it; summary; confirm.
-    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++ testKeys("lab.test") ++ [_]Key{.enter} ++
+    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++ testKeys("lab.test") ++ [_]Key{.enter} ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
         testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{ .enter, .enter } ++

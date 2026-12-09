@@ -88,6 +88,8 @@ pub fn atRisk(arena: Allocator, p: probe_mod.Probe, a: answers_mod.Answers) Allo
         try formatted.append(arena, m.device);
 
     for (formatted.items) |name| for (p.disks) |d| {
+        // A drive with no partitions, formatted whole.
+        if (d.whole()) |w| if (std.mem.eql(u8, w.name, name) or std.mem.eql(u8, w.path, name)) try out.appendSlice(arena, try onDisk(arena, d));
         const part = d.findPartition(name) orelse continue;
         if (partitionSign(part)) |s| try out.append(arena, try describe(arena, part.path, s));
     };
