@@ -38,6 +38,37 @@ pub const Partition = struct {
     has_bootx64: ?bool = null,
     /// Whether Windows Boot Manager is on this FAT partition. Null when not looked at.
     has_windows_loader: ?bool = null,
+    /// The size an NTFS filesystem here says it has, from its boot sector. Null when there is none.
+    ntfs_bytes: ?u64 = null,
+    /// What `ntfsresize --info` says that filesystem could be shrunk to, in bytes.
+    ntfs_min: ?u64 = null,
+    /// Why that NTFS is not safe to change.
+    ntfs_problem: ?NtfsProblem = null,
+    /// First sector, on a GPT disk.
+    start: ?u64 = null,
+
+    /// NTFS larger than its partition: the partition was shrunk without the filesystem (cfdisk's Resize does
+    /// that), and files past the new end are lost as soon as something else is written there.
+    pub fn ntfsCutShort(self: Partition) bool {
+        return (self.ntfs_bytes orelse 0) > self.size;
+    }
+};
+
+/// What the read-only NTFS checks can find wrong.
+pub const NtfsProblem = enum {
+    hibernated,
+    unclean,
+    needs_check,
+    unreadable,
+
+    pub fn text(self: NtfsProblem) []const u8 {
+        return switch (self) {
+            .hibernated => "Windows is hibernated. Start it, turn off Fast Startup and use Shut down",
+            .unclean => "Windows was not shut down cleanly, or Fast Startup is on. Turn Fast Startup off and use Shut down",
+            .needs_check => "the filesystem is marked for checking. Start Windows and let it check the drive (chkdsk /f)",
+            .unreadable => "the NTFS filesystem could not be checked. Run chkdsk /f in Windows",
+        };
+    }
 };
 
 /// An unused stretch of a GPT disk, 1 MiB aligned at both ends.
@@ -73,6 +104,8 @@ pub const Disk = struct {
     partitions: []const Partition = &.{},
     /// The largest unused stretch of a GPT disk. Null: none, not GPT, or not looked at.
     free: ?Free = null,
+    /// Bytes per sector, from the partition table of a GPT disk.
+    sector_size: u64 = 512,
 
     /// A drive with no partitions (blank, or one filesystem on the bare drive), as something that can be
     /// given a mount point; number 0. Null when it has partitions or is no real drive.
@@ -132,6 +165,8 @@ pub const Probe = struct {
     luks: bool = false,
     /// The image can boot a ZFS root: zpool, the module for its kernel, dkinitramfs and the import hook.
     zfs: bool = false,
+    /// The image has dkinitramfs, so a root whose filesystem is a module can be booted.
+    initramfs: bool = false,
     /// The image honours `fenriros.text` on the kernel command line (the `text-boot` service).
     text_boot: bool = false,
     /// Network interfaces of the live system (not `lo`).
@@ -1001,6 +1036,9 @@ fn parsePartition(arena: Allocator, obj: json.ObjectMap) !Partition {
         .mounted = hasMount(obj.get("mountpoints")) or hasMount(obj.get("mountpoint")) or hasChildren(obj),
         .has_bootx64 = if (obj.get("has_bootx64")) |v| flag(v) else null,
         .has_windows_loader = if (obj.get("has_windows_loader")) |v| flag(v) else null,
+        .ntfs_bytes = if (obj.get("ntfs_bytes")) |v| num(v) else null,
+        .ntfs_min = if (obj.get("ntfs_min")) |v| num(v) else null,
+        .ntfs_problem = if (str(obj.get("ntfs_problem"))) |s| std.meta.stringToEnum(NtfsProblem, s) else null,
     };
 }
 
@@ -1060,6 +1098,27 @@ pub fn largestFree(arena: Allocator, text: []const u8) Allocator.Error!?Free {
     if (root != .object) return null;
     const table = root.object.get("partitiontable") orelse return null;
     return freeIn(arena, table);
+}
+
+/// Takes the unused space, the sector size and where each partition starts from one disk's `sfdisk --json` table.
+fn readTable(arena: Allocator, disk: *Disk, table: json.Value) Allocator.Error!void {
+    disk.free = try freeIn(arena, table);
+    if (table != .object) return;
+    const t = table.object;
+    if (t.get("sectorsize")) |v| if (num(v) > 0) {
+        disk.sector_size = num(v);
+    };
+    const list = t.get("partitions") orelse return;
+    if (list != .array) return;
+    const parts = try arena.dupe(Partition, disk.partitions);
+    for (list.array.items) |item| {
+        if (item != .object) continue;
+        const node = str(item.object.get("node")) orelse continue;
+        for (parts) |*part| if (std.mem.eql(u8, part.path, node)) {
+            part.start = num(item.object.get("start"));
+        };
+    }
+    disk.partitions = parts;
 }
 
 fn freeIn(arena: Allocator, table: json.Value) Allocator.Error!?Free {
@@ -1131,6 +1190,7 @@ pub fn fromFixture(arena: Allocator, text: []const u8) !Probe {
         .luks = if (o.get("luks")) |v| flag(v) else false,
         .text_boot = if (o.get("text_boot")) |v| flag(v) else false,
         .zfs = if (o.get("zfs")) |v| flag(v) else false,
+        .initramfs = if (o.get("initramfs")) |v| flag(v) else false,
         .live_user = str(o.get("live_user")) orelse "rescue",
         .accounts = try fixtureStrings(arena, o.get("accounts")),
         .net_ifaces = try fixtureIfaces(arena, o.get("net_ifaces")),
@@ -1146,9 +1206,7 @@ pub fn fromFixture(arena: Allocator, text: []const u8) !Probe {
 fn fixtureFree(arena: Allocator, v: ?json.Value, disks: []Disk) Allocator.Error![]const Disk {
     const val = v orelse return disks;
     if (val != .object) return disks;
-    for (disks) |*d| if (val.object.get(d.name)) |t| {
-        d.free = try freeIn(arena, t);
-    };
+    for (disks) |*d| if (val.object.get(d.name)) |t| try readTable(arena, d, t);
     return disks;
 }
 
@@ -1373,7 +1431,7 @@ pub fn live(arena: Allocator, io: Io) !Probe {
         .live_medium_source = medium,
         .rootfs_size = rootfs_size,
         .kernel = kernel,
-        .disks = try findFree(arena, io, try checkEsps(arena, io, try fillMissingIds(arena, io, try parseLsblk(arena, lsblk.stdout)))),
+        .disks = try readNtfsSizes(arena, io, try findFree(arena, io, try checkEsps(arena, io, try fillMissingIds(arena, io, try parseLsblk(arena, lsblk.stdout))))),
         .live_user = liveUser(arena, io, image),
         .accounts = try readAccounts(arena, io, image),
         .services = services,
@@ -1381,6 +1439,7 @@ pub fn live(arena: Allocator, io: Io) !Probe {
         .selinux = existsIn(arena, io, image, "/etc/selinux/config"),
         .luks = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/30-luks") and hasProgram(arena, io, image, "dkinitramfs") and
             (existsIn(arena, io, image, "/usr/sbin/cryptsetup") or existsIn(arena, io, image, "/usr/bin/cryptsetup")),
+        .initramfs = hasProgram(arena, io, image, "dkinitramfs"),
         .text_boot = existsIn(arena, io, image, "/etc/dinit.d/text-boot"),
         .zfs = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs") and hasProgram(arena, io, image, "dkinitramfs") and
             existsIn(arena, io, image, "/usr/sbin/zpool") and hasZfsModule(arena, io, image, kernel),
@@ -1409,13 +1468,86 @@ fn fillMissingIds(arena: Allocator, io: Io, disks: []const Disk) ![]const Disk {
     return out;
 }
 
+/// The filesystem size an NTFS boot sector records, or null if this isn't one.
+pub fn ntfsSize(sector: []const u8) ?u64 {
+    if (sector.len < 0x30 or !std.mem.eql(u8, sector[3..11], "NTFS    ")) return null;
+    const bytes_per_sector = std.mem.readInt(u16, sector[0x0b..0x0d], .little);
+    return std.math.mul(u64, std.mem.readInt(u64, sector[0x28..0x30], .little), bytes_per_sector) catch null;
+}
+
+/// The read-only checks on an NTFS partition: neither command writes to it. A tool that is not there leaves it
+/// unknown.
+fn checkNtfs(arena: Allocator, io: Io, part: *Partition) void {
+    const probe = std.process.run(arena, io, .{ .argv = &.{ "ntfs-3g.probe", "--readwrite", part.path } }) catch return;
+    if (probe.term != .exited) return;
+    part.ntfs_problem = switch (probe.term.exited) {
+        0 => null,
+        14 => .hibernated,
+        15 => .unclean,
+        else => .unreadable,
+    };
+    if (part.ntfs_problem != null) return;
+    const info = std.process.run(arena, io, .{ .argv = &.{ "ntfsresize", "--info", "--no-progress-bar", part.path } }) catch return;
+    if (info.term.success()) {
+        part.ntfs_min = ntfsMinimum(info.stdout);
+    } else if (std.mem.indexOf(u8, info.stdout, "scheduled for check") != null or std.mem.indexOf(u8, info.stderr, "scheduled for check") != null) {
+        part.ntfs_problem = .needs_check;
+    } else part.ntfs_problem = .unreadable;
+}
+
+/// The size in `You might resize at N bytes`, from `ntfsresize --info`.
+pub fn ntfsMinimum(text: []const u8) ?u64 {
+    const before = "You might resize at ";
+    const at = std.mem.indexOf(u8, text, before) orelse return null;
+    const rest = text[at + before.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
+    return std.fmt.parseInt(u64, rest[0..end], 10) catch null;
+}
+
+test "the smallest size ntfsresize reports" {
+    try std.testing.expectEqual(@as(?u64, 11264000), ntfsMinimum("x\nYou might resize at 11264000 bytes or 12 MB (freeing 2136 MB).\n"));
+    try std.testing.expect(ntfsMinimum("ERROR: Volume is scheduled for check.\n") == null);
+}
+
+/// Reads each partition's boot sector, whatever lsblk calls it: a cut-short NTFS may not be recognised.
+fn readNtfsSizes(arena: Allocator, io: Io, disks: []const Disk) ![]const Disk {
+    const out = try arena.dupe(Disk, disks);
+    for (out) |*disk| {
+        const parts = try arena.dupe(Partition, disk.partitions);
+        for (parts) |*part| {
+            var file = Io.Dir.cwd().openFile(io, part.path, .{}) catch continue;
+            defer file.close(io);
+            var sector: [512]u8 = undefined;
+            const n = file.readPositionalAll(io, &sector, 0) catch continue;
+            part.ntfs_bytes = ntfsSize(sector[0..n]);
+            if (part.ntfs_bytes != null and !part.mounted and !part.ntfsCutShort()) checkNtfs(arena, io, part);
+        }
+        disk.partitions = parts;
+    }
+    return out;
+}
+
+test "the size in an NTFS boot sector, and a partition too small for it" {
+    var sector: [512]u8 = @splat(0);
+    try std.testing.expect(ntfsSize(&sector) == null);
+    @memcpy(sector[3..11], "NTFS    ");
+    std.mem.writeInt(u16, sector[0x0b..0x0d], 512, .little);
+    std.mem.writeInt(u64, sector[0x28..0x30], 498302975, .little);
+    var part: Partition = .{ .name = "sda3", .path = "/dev/sda3", .number = 3, .size = 150 << 30, .ntfs_bytes = ntfsSize(&sector) };
+    try std.testing.expect(part.ntfsCutShort());
+    part.size = 498302976 * 512;
+    try std.testing.expect(!part.ntfsCutShort());
+}
+
 /// Asks `sfdisk` where each GPT disk has room.
 fn findFree(arena: Allocator, io: Io, disks: []const Disk) ![]const Disk {
     const out = try arena.dupe(Disk, disks);
     for (out) |*disk| {
         if (!std.mem.eql(u8, disk.kind, "disk") or !std.mem.eql(u8, disk.table orelse "", "gpt")) continue;
         const r = std.process.run(arena, io, .{ .argv = &.{ "sfdisk", "--json", disk.path } }) catch continue;
-        if (r.term.success()) disk.free = try largestFree(arena, r.stdout);
+        if (!r.term.success()) continue;
+        const root = json.parseFromSliceLeaky(json.Value, arena, r.stdout, .{}) catch continue;
+        if (root == .object) if (root.object.get("partitiontable")) |table| try readTable(arena, disk, table);
     }
     return out;
 }
@@ -1495,7 +1627,7 @@ fn applyBlkid(part: *Partition, text: []const u8) void {
 fn liveTools(arena: Allocator, io: Io) ![]const []const u8 {
     const dirs = [_][]const u8{ "/usr/sbin", "/usr/bin", "/sbin", "/bin" };
     var out: std.ArrayList([]const u8) = .empty;
-    for (fs_mod.candidate_tools ++ bl_mod.candidate_tools) |tool| {
+    for (fs_mod.candidate_tools ++ bl_mod.candidate_tools ++ @import("shrink.zig").candidate_tools) |tool| {
         for (dirs) |dir| {
             const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, tool });
             if (exists(io, path)) {

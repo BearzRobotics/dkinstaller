@@ -1,7 +1,17 @@
-# Handoff: dkinstaller 0.0.9-rc.16
+# Handoff: dkinstaller 0.0.9-rc.17
 
-State as of 2026-12-08. Branch `prerelease/0.0.9-rc.3`. Tag `v0.0.9-rc.16`. The ISO is built by a separate dkbuild
+State as of 2026-12-10. Branch `prerelease/0.0.9-rc.3`. Tag `v0.0.9-rc.17`. The ISO is built by a separate dkbuild
 instance; nothing here builds one.
+
+## What changed in rc.17
+
+- XFS and ZFS roots work with dklilo through a separate ext4 `/boot`; ZFS no longer needs the whole disk.
+- NTFS partitions are checked, read only, while probing. One that is smaller than its filesystem stops the install
+  unless it is being erased. This follows a real install where cfdisk's Resize cut Windows short.
+- "Shrink Windows to make room" (SPEC.md 5.3.9). UEFI and GPT only; the ISO needs `ntfsresize` and `ntfs-3g.probe`.
+- **None of this has been installed or booted**, in a VM or on hardware, and the new screens have not been driven.
+  `ntfsresize` and `sfdisk` were tried only on scratch image files. Test the shrink on a VM with a real Windows
+  install, then boot Windows and check the files.
 
 ## What changed in rc.16
 

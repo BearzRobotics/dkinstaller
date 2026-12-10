@@ -11,6 +11,7 @@ const Io = std.Io;
 const term = @import("term.zig");
 const probe_mod = @import("../probe.zig");
 const answers_mod = @import("../answers.zig");
+const shrink_mod = @import("../shrink.zig");
 const plan_mod = @import("../plan.zig");
 const files = @import("../files.zig");
 const fs_mod = @import("../fs.zig");
@@ -647,6 +648,9 @@ const Draft = struct {
     format_esp: bool = false,
     set_esp_type: bool = false,
     set_bios_boot_type: bool = false,
+    /// Free space only: the NTFS partition to shrink first, and by how much.
+    shrink: ?[]const u8 = null,
+    shrink_gib: u64 = 0,
     /// Manual partitioning only: further mount points, and the root's fstab options.
     mounts: []const answers_mod.Mount = &.{},
     system_snapshots: bool = true,
@@ -687,6 +691,8 @@ const Draft = struct {
         self.format_esp = false;
         self.set_esp_type = false;
         self.set_bios_boot_type = false;
+        self.shrink = null;
+        self.shrink_gib = 0;
         self.mounts = &.{};
         self.root_options = null;
     }
@@ -1010,6 +1016,10 @@ fn screenChecks(ui: *Ui, p: Probe, env: Env) !CheckResult {
         if (p.holdsLiveMedium(disk)) continue;
         const found = try windows.onDisk(ui.arena, disk);
         if (found.len > 0) try lines.append(ui.arena, .{ .text = ui.fmt("[!!] {s}: Windows or NTFS data found", .{disk.path}), .attr = warn });
+        for (disk.partitions) |q| {
+            if (q.ntfsCutShort()) try lines.append(ui.arena, .{ .text = ui.fmt("[!!] {s}: NTFS is larger than the partition", .{q.path}), .attr = danger });
+            if (q.ntfs_problem) |problem| try lines.append(ui.arena, .{ .text = ui.fmt("[!!] {s}: {s}.", .{ q.path, problem.text() }), .attr = warn });
+        }
     }
     if (env.missing.len == 0) {
         try L.add(&lines, ui, true, "All required programs are present", .{});
@@ -1082,12 +1092,62 @@ fn screenDisk(ui: *Ui, p: Probe, d: *Draft) !bool {
     return true;
 }
 
+const ShrinkChoices = union(enum) { ok: []const Partition, refused: []const u8 };
+
+/// The NTFS partitions of `disk` that can give up room for a system, or why none can.
+fn shrinkable(ui: *Ui, p: Probe, disk: Disk) !ShrinkChoices {
+    var list: std.ArrayList(Partition) = .empty;
+    var reason: []const u8 = "There is no Windows partition on this disk.";
+    for (disk.partitions) |q| {
+        // The recovery partition and other small NTFS volumes are left alone.
+        if (q.ntfs_bytes == null or q.size < 16 * shrink_mod.GiB) continue;
+        if (try shrink_mod.why(ui.arena, p, q)) |text| {
+            reason = text;
+            continue;
+        }
+        const max = shrink_mod.maxGiB(q);
+        if (max == 0) {
+            reason = ui.fmt("{s} is too full to be shrunk.", .{q.path});
+            continue;
+        }
+        // The same conditions as for unused space, on the disk as it would be.
+        switch (try shrink_mod.shrink(ui.arena, p, disk, q.name, max)) {
+            .refused => |why| reason = why,
+            .ok => |s| switch (try plan_mod.freeSpace(ui.arena, p, s.disk, null)) {
+                .ok => try list.append(ui.arena, q),
+                .refused => |why| reason = why,
+            },
+        }
+    }
+    return if (list.items.len > 0) .{ .ok = list.items } else .{ .refused = reason };
+}
+
+/// Which Windows partition, and how many GiB it gives up. Null for Esc.
+fn screenShrink(ui: *Ui, choices: []const Partition) !?struct { part: []const u8, gib: u64 } {
+    var part = choices[0];
+    if (choices.len > 1) {
+        const list = try partitionItems(ui, choices, null);
+        const pick = try menu(ui, "Shrink Windows", "Which partition gives up the room?", list.items, 0) orelse return null;
+        part = choices[list.idx[pick]];
+    }
+    const max = shrink_mod.maxGiB(part);
+    const intro = ui.fmt("{s} is {s}. How many GiB should the new system get? At most {d}. Windows keeps the rest. BACK UP your files first: nothing is changed until you confirm the summary.", .{ part.path, fmtSize(ui.arena, part.size), max });
+    var text: []const u8 = ui.fmt("{d}", .{max / 2});
+    while (true) {
+        text = try input(ui, "Shrink Windows", intro, text, .{ .validate = nonEmpty }) orelse return null;
+        const gib = std.fmt.parseInt(u64, text, 10) catch 0;
+        if (gib >= 1 and gib <= max) return .{ .part = part.name, .gib = gib };
+        _ = try message(ui, "Shrink Windows", &.{ui.fmt("Give a whole number from 1 to {d}.", .{max})}, warn, "Enter or Esc: back");
+    }
+}
+
 fn screenPartitioning(ui: *Ui, p: Probe, env: Env, d: *Draft) !bool {
     const disk = d.disk.?;
     const has_table = disk.table != null;
     var target = p;
     if (d.force_bios) target.firmware = .bios;
     const room = try plan_mod.freeSpace(ui.arena, target, disk, null);
+    const windows_room = try shrinkable(ui, target, disk);
     const items = [_]Item{
         .{ .label = "Erase the disk and partition it automatically", .sub = "GPT: BIOS boot 1 MiB, ESP 512 MiB, root (the rest; ext4 unless you choose another next). Everything on the disk is lost." },
         .{
@@ -1113,19 +1173,33 @@ fn screenPartitioning(ui: *Ui, p: Probe, env: Env, d: *Draft) !bool {
                 .enabled = false,
             },
         },
+        .{
+            .label = "Shrink Windows to make room",
+            .sub = switch (windows_room) {
+                .ok => "Makes the Windows partition smaller, keeping its files, and installs into the space that frees.",
+                .refused => |why| why,
+            },
+            .sub_attr = if (windows_room == .ok) dim else warn,
+            .enabled = windows_room == .ok,
+        },
     };
     const start: usize = if (d.manual) 1 else switch (d.partitioning) {
         .auto => 0,
         .existing => if (has_table) 2 else 0,
-        .@"free-space" => 3,
+        .@"free-space" => if (d.shrink != null) 4 else 3,
     };
     const pick = try menu(ui, ui.fmt("Partitioning /dev/{s}", .{disk.name}), "", &items, start) orelse return false;
     const chosen: answers_mod.Partitioning = switch (pick) {
         0 => .auto,
-        3 => .@"free-space",
+        3, 4 => .@"free-space",
         else => .existing,
     };
-    if (chosen != d.partitioning) d.resetPartitions();
+    if (pick == 4) {
+        const wanted = try screenShrink(ui, windows_room.ok) orelse return false;
+        d.resetPartitions();
+        d.shrink = wanted.part;
+        d.shrink_gib = wanted.gib;
+    } else if (chosen != d.partitioning or d.shrink != null) d.resetPartitions();
     d.manual = pick == 1;
     d.partitioning = chosen;
     return true;
@@ -1139,7 +1213,7 @@ fn screenCfdisk(ui: *Ui, p: *Probe, d: *Draft) !bool {
     const found = try windows.onDisk(ui.arena, disk);
     if (found.len > 0) {
         var warning: std.ArrayList(u8) = .empty;
-        try warning.print(ui.arena, "Found: {s}. cfdisk is not protected: deleting or resizing these destroys them, without the question asked before formatting. Back up first. In Windows, turn off Fast Startup and use Shut down (not Sleep or Hibernate) before changing this disk.", .{try std.mem.join(ui.arena, ", ", found)});
+        try warning.print(ui.arena, "Found: {s}. cfdisk is not protected: deleting or resizing these destroys them, without the question asked before formatting. Its Resize does NOT shrink Windows: it cuts the end off, files and all. To make room, use Windows Disk Management (Shrink Volume), then install into the unused space. Back up first. In Windows, turn off Fast Startup and use Shut down (not Sleep or Hibernate) before changing this disk.", .{try std.mem.join(ui.arena, ", ", found)});
         if (!try viewer(ui, "Windows is on this disk", &.{.{ .text = warning.items, .attr = danger }}, "Enter: continue   Esc: back")) return false;
     }
     const prompt = ui.fmt("cfdisk changes /dev/{s} as soon as you choose Write in it; nothing asks again after that. Anything on the disk that you delete or resize is lost. To start cfdisk, type the disk's name ({s}) and press Enter.", .{ disk.name, disk.name });
@@ -1168,6 +1242,10 @@ fn screenCfdisk(ui: *Ui, p: *Probe, d: *Draft) !bool {
     if (failed) {
         _ = try message(ui, "Partition by hand", &.{"cfdisk did not exit cleanly. The disk was read again; check the partitions on the next screens."}, warn, "Enter: continue");
     }
+    for (nd.partitions) |q| if (q.ntfsCutShort()) {
+        _ = try message(ui, "Windows was cut short", &.{try plan_mod.ntfsCutShortText(ui.arena, q)}, danger, "Enter or Esc: back, then run cfdisk again");
+        return false;
+    };
     if (nd.table == null or nd.partitions.len == 0) {
         _ = try message(ui, "Partition by hand", &.{"The disk has no partitions. Go back and run cfdisk again, or choose automatic partitioning."}, danger, "Enter or Esc: back");
         return false;
@@ -1206,7 +1284,7 @@ fn screenBootloader(ui: *Ui, p: Probe, d: *Draft) !bool {
             .ok => try items.append(ui.arena, .{
                 .label = i.title,
                 .sub = switch (b) {
-                    .dklilo => "Reads ext2/3/4, btrfs and FAT; not XFS. BIOS and UEFI.",
+                    .dklilo => "Reads ext2/3/4, btrfs and FAT (XFS and ZFS get a separate /boot). BIOS and UEFI.",
                     .grub => "Reads ext2/3/4, btrfs and XFS. BIOS and UEFI.",
                     .@"systemd-boot" => "Boots kernels from the EFI System Partition, so any root the kernel can mount works.",
                 },
@@ -1221,8 +1299,8 @@ fn screenBootloader(ui: *Ui, p: Probe, d: *Draft) !bool {
     }
     const pick = try menu(ui, "Boot loader", "Which boot loader should start the new system? Greyed ones say what is missing.", items.items, @backingInt(d.bootloader)) orelse return false;
     d.bootloader = bl_mod.all[pick];
-    // A root chosen under another loader may not be readable by this one: back to ext4, the one every loader reads.
-    if (!bl_mod.canReadRoot(d.bootloader, d.root_fs)) setRootFs(d, .ext4);
+    // Only dklilo boots a ZFS root: back to ext4, which every loader reads.
+    if (d.root_fs == .zfs and d.bootloader != .dklilo) setRootFs(d, .ext4);
     return true;
 }
 
@@ -1232,16 +1310,36 @@ fn setRootFs(d: *Draft, root_fs: fs_mod.Fs) void {
     d.root_fs = root_fs;
 }
 
+/// Whether dklilo can't read this root, so /boot has to be its own partition.
+fn needsBoot(d: *const Draft, root_fs: fs_mod.Fs) bool {
+    return d.bootloader == .dklilo and !bl_mod.canReadRoot(d.bootloader, root_fs);
+}
+
+/// What `fs.availability` is told for `/`. A separate /boot is made by the installer, or (existing partitions)
+/// chosen on the Mount points screen, which does not go on without it.
+fn rootCheck(p: Probe, d: *const Draft, root_fs: fs_mod.Fs) fs_mod.BootCheck {
+    return .{
+        .readable = bl_mod.canReadRoot(d.bootloader, root_fs) or needsBoot(d, root_fs),
+        .loader = bl_mod.info(d.bootloader).name,
+        .zfs = p.zfs and d.bootloader == .dklilo,
+        .initramfs = p.initramfs,
+    };
+}
+
 fn screenRootFs(ui: *Ui, p: Probe, d: *Draft) !bool {
     var items: std.ArrayList(Item) = .empty;
     for (fs_mod.all) |f| {
         const i = fs_mod.info(f);
-        const bc: fs_mod.BootCheck = .{ .readable = bl_mod.canReadRoot(d.bootloader, f), .loader = bl_mod.info(d.bootloader).name, .zfs = p.zfs and d.partitioning == .auto and d.bootloader == .dklilo };
-        const av = try fs_mod.availability(ui.arena, f, p.tools, p.kernel_builtin, bc);
+        const av = try fs_mod.availability(ui.arena, f, p.tools, p.kernel_builtin, rootCheck(p, d, f));
         switch (av) {
             .ok => try items.append(ui.arena, .{
                 .label = i.title,
-                .sub = ui.fmt("Needs {s} (package {s}), found.", .{ i.tools[0], i.package }),
+                .sub = if (!needsBoot(d, f))
+                    ui.fmt("Needs {s} (package {s}), found.", .{ i.tools[0], i.package })
+                else if (d.partitioning == .existing)
+                    "Needs a separate /boot partition: add it on the Mount points screen."
+                else
+                    "Gets a separate 2 GiB /boot partition.",
             }),
             .unusable => |why| try items.append(ui.arena, .{
                 .label = i.title,
@@ -1278,17 +1376,19 @@ fn screenRoot(ui: *Ui, d: *Draft) !bool {
 fn screenRootFormat(ui: *Ui, p: Probe, d: *Draft) !bool {
     const root = d.root.?;
     const found = fs_mod.keptRoot(root.fstype).?;
-    const bc: fs_mod.BootCheck = .{ .readable = bl_mod.canReadRoot(d.bootloader, found), .loader = bl_mod.info(d.bootloader).name };
     const why: ?[]const u8 = if (d.bootloader == .@"systemd-boot")
         "Not with systemd-boot: it moves everything in /boot away. Go back to change the boot loader."
-    else switch (try fs_mod.availability(ui.arena, found, fs_mod.info(found).tools, p.kernel_builtin, bc)) {
+    else switch (try fs_mod.availability(ui.arena, found, fs_mod.info(found).tools, p.kernel_builtin, rootCheck(p, d, found))) {
         .ok => null,
         .unusable => |w| w,
     };
     const items = [_]Item{
         .{
             .label = "Keep it as it is (not formatted)",
-            .sub = why orelse "The system is copied over what is there: files with the same names are replaced.",
+            .sub = why orelse if (needsBoot(d, found))
+                "The system is copied over what is there. Needs a separate /boot partition (Mount points screen)."
+            else
+                "The system is copied over what is there: files with the same names are replaced.",
             .sub_attr = warn,
             .enabled = why == null,
         },
@@ -1448,7 +1548,7 @@ fn screenMounts(ui: *Ui, p: Probe, d: *Draft) !bool {
         var items: std.ArrayList(Item) = .empty;
         try items.append(ui.arena, .{ .label = "Continue", .sub = if (d.mounts.len == 0) "No other mount points." else "Done with mount points." });
         try items.append(ui.arena, .{ .label = "Add a mount point", .sub = if (existing) "For example /home, /var or /boot, on any disk." else "Use a partition on another drive, for example at /home or /data." });
-        if (existing) try items.append(ui.arena, .{ .label = "Mount options for /", .detail = d.root_options orelse fs_mod.info(d.root_fs).fstab_options });
+        if (existing and d.root_fs != .zfs) try items.append(ui.arena, .{ .label = "Mount options for /", .detail = d.root_options orelse fs_mod.info(d.root_fs).fstab_options });
         for (d.mounts) |m| try items.append(ui.arena, .{
             .label = ui.fmt("{s}  on {s}", .{ m.at, m.device }),
             .sub = ui.fmt("{s}; options: {s}", .{
@@ -1460,7 +1560,13 @@ fn screenMounts(ui: *Ui, p: Probe, d: *Draft) !bool {
         const pick = try menu(ui, if (existing) "Mount points" else "Other drives", "Partitions and drives to put in fstab besides /. Choose one in the list to change or remove it. A drive without partitions can be used whole.", items.items, cur) orelse return false;
         cur = pick;
         switch (pick) {
-            0 => return true,
+            0 => {
+                const has_boot = for (d.mounts) |m| {
+                    if (std.mem.eql(u8, m.at, "/boot")) break true;
+                } else false;
+                if (!existing or has_boot or !needsBoot(d, d.root_fs)) return true;
+                _ = try message(ui, "A /boot partition is needed", &.{ui.fmt("dklilo cannot read {s}. Add a mount point at /boot, or go back and choose another filesystem or boot loader.", .{fs_mod.info(d.root_fs).name})}, warn, "Enter or Esc: back");
+            },
             1 => try addMount(ui, p, d),
             else => if (pick >= fixed) {
                 try editMount(ui, p, d, pick - fixed);
@@ -1573,7 +1679,8 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     if (mount.format) {
         var fss: std.ArrayList(Item) = .empty;
         for (fs_mod.all) |f| {
-            const bc: fs_mod.BootCheck = .{ .readable = !boot or bl_mod.canReadRoot(d.bootloader, f), .loader = bl_mod.info(d.bootloader).name };
+            // The running system mounts these, and loads a module itself.
+            const bc: fs_mod.BootCheck = .{ .readable = !boot or bl_mod.canReadRoot(d.bootloader, f), .loader = bl_mod.info(d.bootloader).name, .initramfs = true };
             switch (try fs_mod.availability(ui.arena, f, p.tools, p.kernel_builtin, bc)) {
                 .ok => try fss.append(ui.arena, .{ .label = fs_mod.info(f).title }),
                 .unusable => |why| try fss.append(ui.arena, .{ .label = fs_mod.info(f).title, .sub = why, .sub_attr = warn, .enabled = false }),
@@ -2591,6 +2698,8 @@ fn buildAnswers(ui: *Ui, d: *const Draft, p: Probe) !answers_mod.Answers {
         .set_esp_type = chosen and d.set_esp_type,
         .set_bios_boot_type = chosen and d.set_bios_boot_type,
         .firmware = if (d.force_bios) .bios else .auto,
+        .shrink = if (d.partitioning == .@"free-space") d.shrink else null,
+        .shrink_gib = if (d.partitioning == .@"free-space" and d.shrink != null) d.shrink_gib else 0,
         .root_options = if (d.partitioning == .existing) d.root_options else null,
         .mounts = d.mounts,
         .system_snapshots = d.system_snapshots,
@@ -2645,11 +2754,26 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
             try lines.append(ui.arena, .{ .text = "The root is ENCRYPTED. Lose the passphrase and the data is gone.", .attr = warn });
         } else if (d.root_fs == .zfs) {
             try lines.append(ui.arena, .{ .text = "Layout: 1 MiB BIOS boot, 512 MiB ESP, 2 GiB /boot, rest ZFS pool rpool (/home its own dataset)" });
+        } else if (plan_mod.makesBoot(a.partitioning, a.bootloader, a.root_fs) or plan_mod.snapshotLayout(p, a.partitioning, a.bootloader, a.root_fs)) {
+            try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP, 2 GiB /boot, rest root ({s})", .{fs_mod.info(d.root_fs).name}) });
         } else try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP (FAT32), rest root ({s})", .{fs_mod.info(d.root_fs).name}) });
     } else if (d.partitioning == .@"free-space") {
-        const s = (try plan_mod.freeSpace(ui.arena, planFirmware(p, d), disk, null)).ok;
+        var after = disk;
+        if (a.shrink) |name| {
+            const w = (try shrink_mod.shrink(ui.arena, planFirmware(p, d), disk, name, a.shrink_gib)).ok;
+            after = w.disk;
+            for ([_][]const u8{
+                ui.fmt("Windows partition {s} will be SHRUNK from {s} to {s}.", .{ w.part.path, fmtSize(ui.arena, w.part.size), fmtSize(ui.arena, w.bytes) }),
+                "BACK UP your files first. Do not turn the computer off while it runs.",
+                "Windows checks the drive the next time it starts, and may restart: let it.",
+            }) |t| try lines.append(ui.arena, .{ .text = t, .attr = danger });
+        }
+        const s = (try plan_mod.freeSpace(ui.arena, planFirmware(p, d), after, null)).ok;
         for ([_][]const u8{
-            ui.fmt("A NEW root partition ({s}) takes {s} of unused space.", .{ fs_mod.info(d.root_fs).name, fmtSize(ui.arena, s.free.bytes()) }),
+            if (plan_mod.makesBoot(a.partitioning, a.bootloader, a.root_fs))
+                ui.fmt("NEW /boot (2 GiB) and root ({s}) partitions take {s} of unused space.", .{ fs_mod.info(d.root_fs).name, fmtSize(ui.arena, s.free.bytes()) })
+            else
+                ui.fmt("A NEW root partition ({s}) takes {s} of unused space.", .{ fs_mod.info(d.root_fs).name, fmtSize(ui.arena, s.free.bytes()) }),
             ui.fmt("ESP {s} is shared: boot files are added to it, it is not formatted.", .{s.esp.path}),
             "No other partition is formatted, resized or deleted.",
         }) |t| try lines.append(ui.arena, .{ .text = t, .attr = bold });

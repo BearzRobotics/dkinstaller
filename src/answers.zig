@@ -218,6 +218,9 @@ pub const Answers = struct {
     root: ?[]const u8 = null,
     esp: ?[]const u8 = null,
     bios_boot: ?[]const u8 = null,
+    /// Free space only: the NTFS partition to shrink first, and by how much.
+    shrink: ?[]const u8 = null,
+    shrink_gib: u64 = 0,
     /// Existing path only: the root's fstab options (null: the filesystem's usual ones), and
     /// further partitions, on any disk, that the new system mounts.
     root_options: ?[]const u8 = null,
@@ -461,13 +464,21 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     if (try p.enumv(bl_mod.Bootloader, install, "install", "bootloader", "dklilo, grub or systemd-boot")) |v| a.bootloader = v;
 
     if (try p.section(root, "partitions")) |t| {
-        try p.only(t, &.{ "root", "esp", "bios_boot", "format_root", "format_esp", "set_esp_type", "set_bios_boot_type", "root_options", "mount" }, "partitions");
+        try p.only(t, &.{ "root", "esp", "bios_boot", "format_root", "format_esp", "set_esp_type", "set_bios_boot_type", "root_options", "shrink", "shrink_gib", "mount" }, "partitions");
         a.root_options = try p.str(t, "partitions", "root_options");
         if (a.root_options) |o| if (mounts_mod.optionsError(o) != null) return fail(diag, "invalid root_options (comma-separated, no spaces)");
         a.mounts = try parseMounts(arena, &p, t);
         a.root = try p.str(t, "partitions", "root");
         a.esp = try p.str(t, "partitions", "esp");
         a.bios_boot = try p.str(t, "partitions", "bios_boot");
+        a.shrink = try p.str(t, "partitions", "shrink");
+        if (t.get("shrink_gib")) |v| switch (v) {
+            .integer => |n| {
+                if (n < 1) return fail(diag, "[partitions] shrink_gib must be 1 or more");
+                a.shrink_gib = @intCast(n);
+            },
+            else => return fail(diag, "[partitions] shrink_gib must be a number of GiB"),
+        };
         if (try p.boolean(t, "partitions", "format_root")) |v| a.format_root = v;
         if (try p.boolean(t, "partitions", "format_esp")) |v| a.format_esp = v;
         if (try p.boolean(t, "partitions", "set_esp_type")) |v| a.set_esp_type = v;
@@ -621,7 +632,9 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
 
     if (a.partitioning != .existing and a.root_options != null) return fail(diag, "root_options is only for partitioning = \"existing\"");
     if (a.partitioning == .@"free-space" and (a.root != null or !a.format_root or a.format_esp))
-        return fail(diag, "with partitioning = \"free-space\" only [partitions] esp can be set: the root is new, and the EFI System Partition is never formatted");
+        return fail(diag, "with partitioning = \"free-space\" only [partitions] esp and shrink can be set: the root is new, and the EFI System Partition is never formatted");
+    if ((a.shrink == null) != (a.shrink_gib == 0)) return fail(diag, "[partitions] shrink and shrink_gib go together");
+    if (a.shrink != null and a.partitioning != .@"free-space") return fail(diag, "[partitions] shrink is only for partitioning = \"free-space\"");
     if (a.partitioning == .existing and a.root == null) return fail(diag, "[partitions] root is required for existing partitioning");
     return a;
 }

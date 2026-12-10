@@ -128,18 +128,22 @@
    "sectorsize": 512,
    "partitions": [
     {
+     "node": "/dev/nvme0n1p1",
      "start": 2048,
      "size": 204800
     },
     {
+     "node": "/dev/nvme0n1p2",
      "start": 206848,
      "size": 32768
     },
     {
+     "node": "/dev/nvme0n1p3",
      "start": 239616,
      "size": 251658240
     },
     {
+     "node": "/dev/nvme0n1p5",
      "start": 498683904,
      "size": 1433600
     }

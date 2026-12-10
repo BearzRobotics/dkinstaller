@@ -71,8 +71,11 @@ fn has(list: []const []const u8, name: []const u8) bool {
 pub const BootCheck = struct {
     readable: bool,
     loader: []const u8,
-    /// A ZFS root can be booted here: the whole disk (with its own /boot), dklilo, and the image's initramfs hook.
+    /// A ZFS root can be booted here: dklilo, and an image with ZFS and its initramfs hook.
     zfs: bool = false,
+    /// A filesystem that is a module can be used: the image has dkinitramfs (for `/`), or the running
+    /// system mounts it, and loads the module itself (the other mounts).
+    initramfs: bool = false,
 };
 
 /// SPEC.md 5.3.4: the tools first (so a missing tool is what the user is told,
@@ -90,15 +93,14 @@ pub fn availability(arena: Allocator, fs: Fs, tools: []const []const u8, kernel_
     if (n > 0) {
         return .{ .unusable = try std.fmt.allocPrint(arena, "the live disc is missing {s} (package {s})", .{ missing.items, i.package }) };
     }
-    // The loader never reads a ZFS root: /boot is its own partition.
-    if (fs == .zfs) return if (boot.zfs) .ok else .{ .unusable = "ZFS needs the whole disk, dklilo, and an image with zfs, its kernel module and zfs-initramfs" };
+    if (fs == .zfs and !boot.zfs) return .{ .unusable = "ZFS needs dklilo, and an image with zfs, its kernel module and zfs-initramfs" };
     if (i.kernel_symbol) |sym| {
-        if (!has(kernel_builtin, sym)) {
-            return .{ .unusable = try std.fmt.allocPrint(arena, "{s} is a module in this kernel, so it needs an initramfs, which installed systems do not have yet (it is built in from linux r4)", .{i.name}) };
+        if (!has(kernel_builtin, sym) and !boot.initramfs) {
+            return .{ .unusable = try std.fmt.allocPrint(arena, "{s} is a module in this kernel, so it needs an initramfs, and this image has no dkinitramfs", .{i.name}) };
         }
     }
     if (!boot.readable) {
-        return .{ .unusable = try std.fmt.allocPrint(arena, "{s} cannot read {s}: choose GRUB or systemd-boot as the boot loader", .{ boot.loader, i.name }) };
+        return .{ .unusable = try std.fmt.allocPrint(arena, "{s} cannot read {s}: it needs a separate /boot partition", .{ boot.loader, i.name }) };
     }
     return .ok;
 }
@@ -139,7 +141,7 @@ pub fn mkfsArgv(arena: Allocator, fs: Fs, label: ?[]const u8, uuid: []const u8, 
             if (label) |l| try a.appendSlice(arena, &.{ "-L", l });
             try a.appendSlice(arena, &.{ "-m", try std.fmt.allocPrint(arena, "uuid={s}", .{uuid}), dev });
         },
-        // Only as the root of the automatic layout, which makes the pool itself (plan.planAutoZfs).
+        // Only as a root, whose pool the planner makes itself (plan.makeZfsPool).
         .zfs => try a.appendSlice(arena, &.{ "zpool", "create", dev }),
     }
     return a.items;
@@ -173,9 +175,11 @@ test "btrfs needs mkfs.btrfs and a kernel that has it built in" {
     const module = try availability(a, .btrfs, &.{"mkfs.btrfs"}, &.{}, ok_boot);
     try std.testing.expect(std.mem.indexOf(u8, module.unusable, "needs an initramfs") != null);
     try std.testing.expect((try availability(a, .btrfs, &.{"mkfs.btrfs"}, &.{"BTRFS_FS"}, ok_boot)) == .ok);
+    const with_initramfs: BootCheck = .{ .readable = true, .loader = "dklilo", .initramfs = true };
+    try std.testing.expect((try availability(a, .btrfs, &.{"mkfs.btrfs"}, &.{}, with_initramfs)) == .ok);
 }
 
-test "xfs and zfs are listed with the reason they cannot be chosen yet" {
+test "xfs and zfs are listed with the reason they cannot be chosen" {
     var st = arenaTest();
     defer st.deinit();
     const a = st.allocator();
@@ -184,7 +188,9 @@ test "xfs and zfs are listed with the reason they cannot be chosen yet" {
     const xm = try availability(a, .xfs, &.{}, &.{}, dklilo_boot);
     try std.testing.expectEqualStrings("the live disc is missing mkfs.xfs (package xfsprogs)", xm.unusable);
     const z = try availability(a, .zfs, &.{ "zpool", "zfs" }, &.{}, ok_boot);
-    try std.testing.expect(std.mem.indexOf(u8, z.unusable, "initramfs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, z.unusable, "zfs-initramfs") != null);
+    const unread = try availability(a, .zfs, &.{ "zpool", "zfs" }, &.{}, .{ .readable = false, .loader = "dklilo", .zfs = true });
+    try std.testing.expect(std.mem.indexOf(u8, unread.unusable, "separate /boot") != null);
     const zm = try availability(a, .zfs, &.{"zfs"}, &.{}, dklilo_boot);
     try std.testing.expectEqualStrings("the live disc is missing zpool (package zfs)", zm.unusable);
     const zb = try availability(a, .zfs, &.{}, &.{}, dklilo_boot);

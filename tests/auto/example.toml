@@ -12,8 +12,9 @@ partitioning = "auto"
 # auto (the default): install for the way the live system booted. bios: install for BIOS/legacy boot
 # even when the live system booted with UEFI. (There is no "uefi": a BIOS boot cannot make UEFI boot entries.)
 #firmware = "auto"
-# The root filesystem: ext4 (the default), ext3, ext2, btrfs, xfs (not with dklilo, which cannot read it) or
-# zfs (partitioning = "auto" with dklilo, on an image with the ZFS packages). A filesystem whose tools are not on
+# The root filesystem: ext4 (the default), ext3, ext2, btrfs, xfs or
+# zfs (dklilo, on an image with the ZFS packages). With dklilo, xfs and zfs get their own /boot: made by the installer
+# with "auto" and "free-space"; with "existing", give a [[partitions.mount]] at /boot. A filesystem whose tools are not on
 # the live disc, or that the installed system cannot boot from, is refused with the reason (SPEC.md 5.3.4).
 #root_fs = "ext4"
 # REQUIRED for an autoinstall. Must name the disk the plan erases: its path, its
@@ -35,7 +36,7 @@ confirm_erase = "/dev/nvme0n1"
 #encrypt_public_key = "ssh-ed25519 AAAA... you@example"
 # Also write the encrypted passphrase to this path on the live system.
 #encrypt_key_output = "/run/disk-passphrase.age"
-# btrfs or zfs on the whole disk with dklilo is laid out for system snapshots. false: same layout,
+# btrfs on the whole disk, or zfs anywhere, with dklilo is laid out for system snapshots. false: same layout,
 # but the new system is told not to take any. Default true.
 # system_snapshots = false
 
@@ -47,6 +48,9 @@ when_done = "reboot"
 # partition, which is only kept); each is kept unless format = true
 # (/boot, /var, /opt and /root must be formatted). An autoinstall formats only on the confirmed disk.
 #[partitions]
+# With "free-space" only: first shrink this NTFS partition and give the new system this many GiB. Back up first.
+#shrink = "nvme0n1p3"
+#shrink_gib = 60
 #root = "nvme0n1p3"
 #esp = "nvme0n1p1"
 # true (the default) formats the root. false keeps its filesystem and files (ext2/3/4, btrfs or xfs;

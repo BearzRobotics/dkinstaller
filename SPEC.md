@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.16). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.17). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -36,8 +36,7 @@ halfway, the log shows exactly where, and the rest can be finished by hand.
 
 ### Non-goals (v1)
 
-- Shrinking or moving another system's partitions to make room (free-space
-  installing, 5.3.6, uses only space that is already unused).
+- Moving another system's partitions, or shrinking anything but NTFS (5.3.9), to make room.
 - LVM or RAID as the install target. (Encrypted root: only as in 5.3, "Encrypted root".)
 - A graphical installer.
 - Network installs. The system itself comes from the live medium. Extra packages and an upgrade (5.10) come from a mounted package repository (a disc or USB stick) or, only when the user chooses it and the live system is online, from the live system's own repositories. (WiFi and DHCP settings written to the new system, 5.9, are configuration, not a download.)
@@ -237,6 +236,9 @@ answers.
   becomes one `sfdisk --part-type` step in the plan, shown in the summary
   like every other change, so it's written only after confirmation.
 - No partition is created, resized or deleted in this path.
+- **A shrunk Windows partition** (also in unused space): cfdisk's Resize changes the table only. Each partition's
+  NTFS boot sector is read, and one that records a larger filesystem than its partition stops the install, after
+  cfdisk and again in the plan, unless that partition is itself formatted.
 
 #### 5.3.4 Root filesystem (0.0.6)
 
@@ -248,14 +250,17 @@ and cannot be picked. A filesystem is available when all three checks pass:
    package. If one is missing the reason reads, for example, `the live disc is
    missing mkfs.btrfs (package btrfs-progs)`. The checks use `PATH` of the live
    system; the installer does not install packages.
-2. **The installed kernel can mount it without an initramfs.** The installer
-   reads the target's kernel config (`/boot/config-<kernel>`): `=y` means built
-   in. A filesystem that is only a module needs an initramfs, which installed
-   systems do not have yet (docs/initramfs.md in the dkbuild repository), so it is
-   shown as `needs an initramfs (not available yet)`. ZFS is never built in.
+2. **The installed system can mount it.** The installer reads the target's
+   kernel config (`/boot/config-<kernel>`): `=y` means built in. A filesystem
+   that is only a module needs an initramfs, so the image must have
+   `dkinitramfs`; the initramfs step is then required, and no boot entry is
+   written without it. ZFS has its own conditions ("ZFS root", below).
 3. **The chosen boot loader can read `/boot`.** dklilo reads ext2/3/4, btrfs
    and FAT but not XFS or ZFS; GRUB also reads XFS; under systemd-boot the
-   kernels are on the ESP, so any root works. The boot loader (`bootloader` in
+   kernels are on the ESP, so any root works. With dklilo, an XFS or ZFS root
+   gets a separate ext4 `/boot` (2 GiB): the installer makes it on the whole
+   disk and in unused space, and with existing partitions it is chosen on the
+   Mount points screen, which does not go on without it. The boot loader (`bootloader` in
    the answers file: `dklilo`, the default, `grub` or `systemd-boot`) is chosen
    on the screen before this one.
 
@@ -265,12 +270,12 @@ and cannot be picked. A filesystem is available when all three checks pass:
 | ext3 | `mkfs.ext3` | e2fsprogs | built in (the ext4 driver) | on root |
 | ext2 | `mkfs.ext2` | e2fsprogs | built in (the ext4 driver) | on root |
 | btrfs | `mkfs.btrfs` | btrfs-progs | built in from linux r4 (a module before) | on root |
-| XFS | `mkfs.xfs` | xfsprogs | built in from linux r4 | on root with GRUB, on the ESP with systemd-boot; not with dklilo |
-| ZFS | `zpool`, `zfs` | zfs | module; needs an initramfs with ZFS | see "ZFS root" |
+| XFS | `mkfs.xfs` | xfsprogs | built in from linux r4 | on root with GRUB, on the ESP with systemd-boot, its own partition with dklilo |
+| ZFS | `zpool`, `zfs` | zfs | module; needs an initramfs with ZFS | its own partition (see "ZFS root") |
 | FAT32 | `mkfs.vfat` | dosfstools | built in | the ESP only (never the root) |
 
 `mkfs.vfat` (the ESP, 5.3.1) and `mkfs.ext4` are required programs, on every
-live disc. No layout has a separate `/boot` partition.
+live disc.
 
 Formatting: `mkfs.ext{2,3,4} -U <uuid>`, `mkfs.btrfs -f -U
 <uuid>`, `mkfs.xfs -f -m uuid=<uuid>`. When GRUB is the boot loader, XFS is made
@@ -357,8 +362,8 @@ A package named among the extra packages stays. The initramfs is made after.
 
 #### 5.3.7 Layout for system snapshots
 
-Made when the whole disk is used with dklilo, on ZFS, or on btrfs when the live
-system has the `btrfs` program. The root can then be rolled back (by
+Made with dklilo on ZFS, wherever its pool is, or on btrfs when the whole disk
+is used and the live system has the `btrfs` program. The root can then be rolled back (by
 `dksysconf snapshot`, in the image) without losing home folders or logs.
 
 - `/boot` is its own ext4 partition (2 GiB), as with an encrypted root.
@@ -373,11 +378,12 @@ system has the `btrfs` program. The root can then be rolled back (by
   Off, the layout is the same and `/etc/dksysconf/snapshots.toml` gets
   `enabled = "no"`; on, no file is written.
 
-Free space, existing partitions, GRUB and systemd-boot keep the plain layout.
+GRUB and systemd-boot keep the plain layout, as do btrfs in free space and on existing partitions.
 
 #### 5.3.6 Unused space (0.0.9)
 
-**Install into the unused space** adds one root partition to the disk and changes
+**Install into the unused space** adds a root partition to the disk (with dklilo on XFS or ZFS, a 2 GiB `/boot`
+before it) and changes
 nothing else in the table. For a computer that keeps Windows. Answers file:
 `partitioning = "free-space"`, with `[partitions] esp` as the only partition key.
 
@@ -391,6 +397,17 @@ nothing else in the table. For a computer that keeps Windows. Answers file:
   --wipe-partitions always`, which refuses a partition overlapping another.
 - systemd-boot needs an ESP of at least 256 MiB, because it keeps kernels there.
 - The advice screen for kept Windows (section 3) applies.
+
+#### 5.3.9 Shrink Windows to make room
+
+For a UEFI machine whose GPT disk Windows fills. Every NTFS partition is checked while probing, with commands that
+only read: the boot sector's size, `ntfs-3g.probe --readwrite` (hibernated, or not shut down cleanly) and
+`ntfsresize --info` (marked for checking, and the smallest size). Nothing is ever repaired: `ntfsfix` is not run.
+The user gives the GiB the new system gets; Windows keeps at least 4 GiB beyond its smallest size. Then the steps,
+any of which stops the install: the probe again, `ntfsresize --no-action`, `ntfsresize`, only then `sfdisk -N` with
+the new size (the start stays), `ntfsresize --info --force`, and the install into unused space (5.3.6). Needs
+`ntfsresize` and `ntfs-3g.probe` on the live disc (package `ntfs-3g`). Answers file: `partitioning = "free-space"`
+with `[partitions] shrink` and `shrink_gib`. BitLocker volumes are not shrunk.
 
 #### Encrypted root
 
@@ -412,9 +429,15 @@ supported yet.
 
 #### ZFS root
 
-Selectable when the whole disk is used, the boot loader is dklilo, and the image
+Selectable when the boot loader is dklilo and the image
 has `zpool` and `zfs`, the module for its kernel, `dkinitramfs`, the hook
-`/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs` and the `zfs` service. Layout:
+`/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs` and the `zfs` service. The pool
+takes one partition and needs a separate `/boot`; it does not need the whole
+disk. With existing partitions the chosen root partition is wiped and becomes the
+pool (its type is not changed), `/boot` is chosen on the Mount points screen, and
+mount options for `/` are refused. Another partition holding a pool named `rpool`
+that the install leaves alone is refused, because the pool is imported by name.
+Whole-disk layout:
 BIOS boot, ESP, 2 GiB `/boot` (ext4), and a pool `rpool` (`ashift=12`, lz4,
 `acltype=posixacl`, `xattr=sa`, `relatime=on`) with `rpool/ROOT/fenriros` as `/`
 and `rpool/home` as `/home`. `/etc/hostid` is made in the new system before the

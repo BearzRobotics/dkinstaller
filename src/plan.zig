@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const probe_mod = @import("probe.zig");
 const answers_mod = @import("answers.zig");
+const shrink_mod = @import("shrink.zig");
 const files = @import("files.zig");
 const fs_mod = @import("fs.zig");
 const mounts_mod = @import("mounts.zig");
@@ -271,11 +272,17 @@ const separate = [_]Separate{
 /// A ZFS dataset besides the root, and where it is mounted.
 pub const Dataset = struct { name: []const u8, at: []const u8 };
 
-/// Whether the install gets the layout for system snapshots and rollback (SPEC.md 5.3.7): the whole disk with
-/// dklilo, on ZFS, or on btrfs when the live system can make subvolumes.
+/// Whether the install gets the layout for system snapshots and rollback (SPEC.md 5.3.7): with dklilo, on ZFS
+/// wherever its pool is, or on the whole disk on btrfs when the live system can make subvolumes.
 pub fn snapshotLayout(p: Probe, partitioning: answers_mod.Partitioning, loader: bl_mod.Bootloader, root_fs: fs_mod.Fs) bool {
-    if (partitioning != .auto or loader != .dklilo) return false;
-    return root_fs == .zfs or (root_fs == .btrfs and hasName(p.tools, "btrfs"));
+    if (loader != .dklilo) return false;
+    return root_fs == .zfs or (partitioning == .auto and root_fs == .btrfs and hasName(p.tools, "btrfs"));
+}
+
+/// Whether the installer has to make a /boot partition of its own: dklilo can't read the root, and the layout is
+/// one the installer partitions. (With existing partitions the user chooses /boot.)
+pub fn makesBoot(partitioning: answers_mod.Partitioning, loader: bl_mod.Bootloader, root_fs: fs_mod.Fs) bool {
+    return partitioning != .existing and loader == .dklilo and !bl_mod.canReadRoot(loader, root_fs);
 }
 
 /// An encrypted root, with what it takes to open it again (the final screen's shell).
@@ -590,6 +597,12 @@ pub fn userTaken(p: Probe, name: []const u8) bool {
     return false;
 }
 
+/// What to do about a partition for which `ntfsCutShort` is true.
+pub fn ntfsCutShortText(arena: Allocator, q: Partition) Allocator.Error![]const u8 {
+    const need = q.ntfs_bytes.? + 512;
+    return std.fmt.allocPrint(arena, "{s} is {d} MiB, but the NTFS filesystem on it is {d} MiB: the partition was made smaller and the filesystem was not. Nothing should be written after it. In cfdisk, resize {s} back to at least {d} sectors of 512 bytes (delete any new partition after it first). Then shrink it from Windows (Disk Management, Shrink Volume)", .{ q.path, q.size / MiB, need / MiB, q.path, need / 512 });
+}
+
 /// Builds the plan for `answers` on the machine described by `p`.
 /// `ids` supplies the UUIDs for filesystems and partitions that don't exist yet.
 pub fn build(arena: Allocator, p: Probe, a: Answers, ids: files.Ids) Allocator.Error!Result {
@@ -645,7 +658,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     const arena = b.arena;
     var a = answers;
     if (!p.is_live) return b.refuse("not running from the live disc", .{});
-    const disk = p.findDisk(a.disk) orelse return b.refuse("disk {s} not found", .{a.disk});
+    var disk = p.findDisk(a.disk) orelse return b.refuse("disk {s} not found", .{a.disk});
     if (probe_mod.ineligible(p, disk, a.partitioning == .auto)) |why| {
         return b.refuse("{s} can't be used: {s}", .{ disk.path, why.text() });
     }
@@ -654,6 +667,27 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         if (userTaken(p, u.name)) return b.refuse("the user name {s} is already taken by an account or group in the system", .{u.name});
         if (std.mem.eql(u8, u.name, a.user)) return b.refuse("the user name {s} is used twice", .{u.name});
         for (a.extra_users[0..i]) |o| if (std.mem.eql(u8, o.name, u.name)) return b.refuse("the user name {s} is used twice", .{u.name});
+    }
+    // A shrunk NTFS partition whose filesystem was not shrunk: what is past its end can still be saved only while
+    // nothing has been written there. Not for a disk or partition that is erased anyway.
+    if (a.partitioning != .auto) for (disk.partitions) |q| {
+        if (!q.ntfsCutShort()) continue;
+        var erased = a.partitioning == .existing and a.format_root and a.root != null and
+            (std.mem.eql(u8, q.name, a.root.?) or std.mem.eql(u8, q.path, a.root.?));
+        for (a.mounts) |m| if (m.format and (std.mem.eql(u8, m.device, q.name) or std.mem.eql(u8, m.device, q.path))) {
+            erased = true;
+        };
+        if (!erased) return b.refuse("{s}", .{try ntfsCutShortText(arena, q)});
+    };
+    // Windows made smaller first: from here on `disk` is the disk as it will be.
+    var shrunk: ?shrink_mod.Shrunk = null;
+    if (a.shrink) |name| {
+        if (a.partitioning != .@"free-space") return b.refuse("shrinking Windows goes with installing into unused space", .{});
+        shrunk = switch (try shrink_mod.shrink(arena, p, disk, name, a.shrink_gib)) {
+            .ok => |s| s,
+            .refused => |why| return b.refuse("{s}", .{why}),
+        };
+        disk = shrunk.?.disk;
     }
     // Before anything else is planned: Windows is only destroyed when that was asked for by name.
     b.windows_lost = try windows.atRisk(arena, p, a);
@@ -680,7 +714,16 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         .ok => {},
         .unusable => |why| return b.refuse("the boot loader {s} can't be used: {s}", .{ bl_mod.info(loader).name, why }),
     }
-    const boot_check: fs_mod.BootCheck = .{ .readable = bl_mod.canReadRoot(loader, a.root_fs), .loader = bl_mod.info(loader).name, .zfs = p.zfs and a.partitioning == .auto and loader == .dklilo };
+    var own_boot = false;
+    if (a.partitioning == .existing) for (a.mounts) |m| if (std.mem.eql(u8, m.at, "/boot")) {
+        own_boot = true;
+    };
+    const boot_check: fs_mod.BootCheck = .{
+        .readable = bl_mod.canReadRoot(loader, a.root_fs) or own_boot or makesBoot(a.partitioning, loader, a.root_fs),
+        .loader = bl_mod.info(loader).name,
+        .zfs = p.zfs and loader == .dklilo,
+        .initramfs = p.initramfs,
+    };
     // A kept root needs no mkfs.
     const tools = if (keep_root) fs_mod.info(a.root_fs).tools else p.tools;
     switch (try fs_mod.availability(arena, a.root_fs, tools, p.kernel_builtin, boot_check)) {
@@ -698,7 +741,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         if (a.root_fs == .zfs) return b.refuse("encryption is not offered with ZFS yet", .{});
     }
     const snapshots = snapshotLayout(p, a.partitioning, loader, a.root_fs);
-    if (a.encrypt_passphrase != null or a.root_fs == .zfs or snapshots) {
+    if (a.partitioning == .auto and (a.encrypt_passphrase != null or makesBoot(a.partitioning, loader, a.root_fs) or snapshots)) {
         if (p.rootfs_size) |rs| if (disk.size < probe_mod.minDiskSize(rs) + 2048 * MiB) return b.refuse("{s} is too small: this layout needs 2 GiB more for a separate /boot", .{disk.path});
     }
     if (snapshots) for (a.mounts) |m| if (mounts_mod.within(m.at, "/.snapshots"))
@@ -707,6 +750,23 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     const zfs_service: ?probe_mod.Service = if (a.root_fs != .zfs) null else probe_mod.findService(p.services, "zfs") orelse
         return b.refuse("a ZFS root needs the image's zfs service, which it does not have", .{});
     if (a.root_fs == .zfs and hasName(a.services_disable, "zfs")) return b.refuse("a ZFS root needs the zfs service, which is in the services to disable", .{});
+    if (a.root_fs == .zfs and a.root_options != null) return b.refuse("mount options for / can't be set with ZFS, whose root has no fstab line", .{});
+    // The pool is imported by name at boot, which fails when two have it.
+    if (a.root_fs == .zfs) for (p.disks) |d| {
+        if (a.partitioning == .auto and std.mem.eql(u8, d.path, disk.path)) continue;
+        var volumes: std.ArrayList(Partition) = .empty;
+        try volumes.appendSlice(arena, d.partitions);
+        if (d.whole()) |w| try volumes.append(arena, w);
+        for (volumes.items) |q| {
+            if (!std.mem.eql(u8, q.fstype orelse "", "zfs_member") or !std.mem.eql(u8, q.label orelse "", zfs_pool)) continue;
+            var replaced = a.partitioning == .existing and std.mem.eql(u8, d.path, disk.path) and
+                (std.mem.eql(u8, q.name, a.root.?) or std.mem.eql(u8, q.path, a.root.?));
+            for (a.mounts) |m| if (m.format and (std.mem.eql(u8, m.device, q.name) or std.mem.eql(u8, m.device, q.path))) {
+                replaced = true;
+            };
+            if (!replaced) return b.refuse("{s} holds a ZFS pool named {s}, the name of the new system's pool, and with two of them it would not boot. Rename or remove that one", .{ q.path, zfs_pool });
+        }
+    };
     if (a.text_login_entry) {
         if (loader != .dklilo) return b.refuse("the text login boot entry is made only with dklilo", .{});
         if (!p.text_boot) return b.refuse("this image has no text-boot service (dinit-services r23 or later), so the text login entry would still start the desktop", .{});
@@ -751,8 +811,8 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     b.datasets = datasets.items;
 
     var layout: Layout = switch (a.partitioning) {
-        .auto => if (a.root_fs == .zfs) try planAutoZfs(b, disk, ids) else if (a.encrypt_passphrase) |pw| try planAutoEncrypted(b, disk, a.root_fs, ids, pw) else if (snapshots) try planAutoBoot(b, disk, a.root_fs, ids) else try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids),
-        .@"free-space" => try planFreeSpace(b, p, disk, a, ids),
+        .auto => if (a.root_fs == .zfs) try planAutoZfs(b, disk, ids) else if (a.encrypt_passphrase) |pw| try planAutoEncrypted(b, disk, a.root_fs, ids, pw) else if (snapshots or makesBoot(.auto, loader, a.root_fs)) try planAutoBoot(b, disk, a.root_fs, ids) else try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids),
+        .@"free-space" => try planFreeSpace(b, p, disk, a, shrunk, ids),
         .existing => try planExisting(b, p, disk, a, ids),
     };
     if (drives.len > 0) {
@@ -1009,11 +1069,12 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     if (a.post.len > 0) try unbindMounts(b);
 
     // 7d. The initramfs, before the boot loader looks for it
-    try planInitramfs(b, kernel, layout.luks != null or layout.zfs);
+    const needs_initramfs = layout.luks != null or layout.zfs or moduleRoot(p, a.root_fs);
+    try planInitramfs(b, kernel, needs_initramfs);
 
     // 8. Bootloader
     switch (loader) {
-        .dklilo => try planDklilo(b, p, a, layout, disk, kernel),
+        .dklilo => try planDklilo(b, p, a, layout, disk, kernel, needs_initramfs),
         .grub => try planGrub(b, p, layout, disk),
         .@"systemd-boot" => try planSystemdBoot(b, p, layout, disk),
     }
@@ -1091,8 +1152,6 @@ fn unbindMounts(b: *Builder) !void {
     try b.cmd("Unmount /dev from the new system", &.{ "umount", target ++ "/dev" });
 }
 
-/// `/boot/initrd.img-<kernel>` from the `dkinitramfs` package, when the live image has it. Soft: the
-/// system boots without one (root=PARTUUID), and the boot loaders only name the file when it exists.
 const user_groups = [_][]const u8{ "wheel", "video", "render", "audio", "input", "cdrom", "plugdev", "dialout", "lp", "kvm" };
 const user_groups_csv = blk: {
     var s: []const u8 = user_groups[0];
@@ -1118,12 +1177,20 @@ fn planUser(b: *Builder, name: []const u8, pw: answers_mod.Password, admin: bool
 const dkinitramfs_paths = [_][]const u8{ target ++ "/usr/sbin/dkinitramfs", target ++ "/usr/bin/dkinitramfs" };
 const dksysconf_paths = [_][]const u8{ target ++ "/usr/sbin/dksysconf", target ++ "/usr/bin/dksysconf" };
 
+/// Whether the kernel can mount this root only with the module the initramfs loads.
+fn moduleRoot(p: Probe, root_fs: fs_mod.Fs) bool {
+    const sym = fs_mod.info(root_fs).kernel_symbol orelse return false;
+    return !hasName(p.kernel_builtin, sym);
+}
+
+/// `/boot/initrd.img-<kernel>` from the `dkinitramfs` package, when the live image has it. Unless it is
+/// required, a failure is only a warning: the system boots without one (root=PARTUUID).
 fn planInitramfs(b: *Builder, kernel: []const u8, required: bool) !void {
     try bindMounts(b);
     try b.steps.append(b.arena, .{
         .desc = "Make the initramfs",
         .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "chroot", target, "dkinitramfs", "--name", kernel["vmlinuz-".len..] }) } },
-        // An encrypted or ZFS root can't be mounted without it: then it has to be there and work.
+        // An encrypted, ZFS or module root can't be mounted without it: then it has to be there and work.
         .when = if (required) .{} else .{ .any_of = &dkinitramfs_paths },
         .soft = !required,
     });
@@ -1131,7 +1198,7 @@ fn planInitramfs(b: *Builder, kernel: []const u8, required: bool) !void {
     try unbindMounts(b);
 }
 
-fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, kernel: []const u8) BuildError!void {
+fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, kernel: []const u8, needs_initramfs: bool) BuildError!void {
     const arena = b.arena;
     var boot_part: ?PlannedMount = null;
     for (layout.extra) |x| if (std.mem.eql(u8, x.mount.at, "/boot")) {
@@ -1167,8 +1234,8 @@ fn planDklilo(b: *Builder, p: Probe, a: Answers, layout: Layout, disk: Disk, ker
     try b.fileWhen("Write dklilo.conf (with CPU microcode and initramfs)", conf, try files.dkliloConf(arena, boot), 0o644, .{ .exists = both });
     boot.microcode = false;
     try b.fileWhen("Write dklilo.conf (with initramfs)", conf, try files.dkliloConf(arena, boot), 0o644, .{ .exists = only_ird, .none_of = only_ucode });
-    // An encrypted or ZFS root never gets an entry without the initramfs.
-    if (layout.luks == null and !layout.zfs) {
+    // A root that needs the initramfs never gets an entry without it.
+    if (!needs_initramfs) {
         boot.initrd = null;
         try b.fileWhen("Write dklilo.conf", conf, try files.dkliloConf(arena, boot), 0o644, .{ .none_of = both });
         boot.microcode = true;
@@ -1878,7 +1945,7 @@ fn planAutoEncrypted(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, ids: files.Ids
         .esp_uuid = try files.volIdToUuid(arena, ids.esp_vol_id),
         .esp_fresh = true,
         .luks = .{ .dev = luks_dev, .uuid = luks_uuid, .name = name, .passphrase = passphrase },
-        .extra = try bootMount(arena, boot_dev, boot_uuid),
+        .extra = try bootMount(arena, boot_dev, boot_uuid, 3),
     };
 }
 
@@ -1937,7 +2004,7 @@ fn planAutoBoot(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, ids: files.Ids) Bui
         .esp_dev = esp_dev,
         .esp_uuid = try files.volIdToUuid(arena, ids.esp_vol_id),
         .esp_fresh = true,
-        .extra = try bootMount(arena, boot_dev, boot_uuid),
+        .extra = try bootMount(arena, boot_dev, boot_uuid, 3),
     };
 }
 
@@ -1998,38 +2065,48 @@ const remove_zfs =
     \\rm -f "$1/etc/dinit.d/boot.d/zfs" "$1/etc/dinit.d/boot.d/zed"
 ;
 
-/// The ext4 /boot of the layouts whose root the boot loader can't read.
-fn bootMount(arena: Allocator, dev: []const u8, uuid: []const u8) ![]const PlannedMount {
+/// The ext4 /boot the installer makes, partition `number` of the target disk.
+fn bootMount(arena: Allocator, dev: []const u8, uuid: []const u8, number: u32) ![]const PlannedMount {
     const ext4 = fs_mod.info(.ext4);
     return arena.dupe(PlannedMount, &.{.{
         .mount = .{ .dev = dev, .at = "/boot", .fat = false, .kept = false, .options = null },
         .fstab = .{ .uuid = uuid, .at = "/boot", .fstype = ext4.fstab_type, .options = ext4.fstab_options, .pass = 2 },
         .asked_options = null,
         .format = null,
-        .number = 3,
+        .number = number,
     }});
 }
 
-/// The automatic layout with a ZFS root: BIOS boot, ESP, an ext4 /boot, and the pool. The pool is made with the
-/// target as its altroot, so its datasets mount under it and no cache file is written.
-fn planAutoZfs(b: *Builder, disk: Disk, ids: files.Ids) BuildError!Layout {
-    const arena = b.arena;
-    const esp_dev = try files.partitionPath(arena, disk.name, 2);
-    const boot_dev = try files.partitionPath(arena, disk.name, 3);
-    const boot_uuid = try extraUuid(arena, ids, boot_dev);
-    // A name that stays the same when disks are renumbered.
-    const pool_dev = try b.fmt("/dev/disk/by-partuuid/{s}", .{ids.root_partuuid});
+/// The ZFS module, loaded before anything is changed.
+fn loadZfs(b: *Builder) !void {
     try b.cmd("Load the ZFS module", &.{ "modprobe", "zfs" });
-    try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
-    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, try extraUuid(arena, ids, "boot-partition"), files.guid_zfs), false);
-    try waitForDevices(b);
-    try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev });
-    try b.cmd("Format /boot (ext4)", try fs_mod.mkfsArgv(arena, .ext4, null, boot_uuid, boot_dev, true, false));
+}
+
+/// The pool of a ZFS root on the partition with this PARTUUID, and its root dataset. The pool is made with the
+/// target as its altroot, so its datasets mount under it and no cache file is written.
+fn makeZfsPool(b: *Builder, partuuid: []const u8) !void {
+    // A name that stays the same when disks are renumbered.
+    const pool_dev = try b.fmt("/dev/disk/by-partuuid/{s}", .{partuuid});
     try b.cmd("Create the mount point for the pool", &.{ "mkdir", "-p", target });
     // -f: the partition may still carry an old pool's labels.
     try b.cmd("Create the ZFS pool", &.{ "zpool", "create", "-f", "-o", "ashift=12", "-O", "compression=lz4", "-O", "acltype=posixacl", "-O", "xattr=sa", "-O", "relatime=on", "-O", "mountpoint=none", "-R", target, zfs_pool, pool_dev });
     try b.cmd("Create the dataset for system roots", &.{ "zfs", "create", "-o", "mountpoint=none", zfs_pool ++ "/ROOT" });
     try b.cmd("Create the root dataset", &.{ "zfs", "create", "-o", "mountpoint=/", "-o", "canmount=noauto", zfs_root });
+}
+
+/// The automatic layout with a ZFS root: BIOS boot, ESP, an ext4 /boot, and the pool.
+fn planAutoZfs(b: *Builder, disk: Disk, ids: files.Ids) BuildError!Layout {
+    const arena = b.arena;
+    const esp_dev = try files.partitionPath(arena, disk.name, 2);
+    const boot_dev = try files.partitionPath(arena, disk.name, 3);
+    const boot_uuid = try extraUuid(arena, ids, boot_dev);
+    try loadZfs(b);
+    try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
+    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, try extraUuid(arena, ids, "boot-partition"), files.guid_zfs), false);
+    try waitForDevices(b);
+    try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev });
+    try b.cmd("Format /boot (ext4)", try fs_mod.mkfsArgv(arena, .ext4, null, boot_uuid, boot_dev, true, false));
+    try makeZfsPool(b, ids.root_partuuid);
     return .{
         .root_dev = zfs_root,
         .root_partuuid = ids.root_partuuid,
@@ -2038,7 +2115,7 @@ fn planAutoZfs(b: *Builder, disk: Disk, ids: files.Ids) BuildError!Layout {
         .esp_uuid = try files.volIdToUuid(arena, ids.esp_vol_id),
         .esp_fresh = true,
         .zfs = true,
-        .extra = try bootMount(arena, boot_dev, boot_uuid),
+        .extra = try bootMount(arena, boot_dev, boot_uuid, 3),
     };
 }
 
@@ -2127,8 +2204,27 @@ pub fn freeSpace(arena: Allocator, p: Probe, disk: Disk, esp_name: ?[]const u8) 
     return no(arena, "{s} has no free partition number", .{disk.path});
 }
 
-/// One new root partition in the largest unused space; the ESP is shared and never formatted.
-fn planFreeSpace(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) BuildError!Layout {
+/// The filesystem first, and the partition only once that has worked: a partition made smaller than its
+/// filesystem loses what is past the new end. Any step that fails stops the install.
+fn planShrink(b: *Builder, disk_path: []const u8, s: shrink_mod.Shrunk) !void {
+    const dev = s.part.path;
+    const size = try b.fmt("{d}", .{s.bytes});
+    try b.cmd("Check that Windows is not hibernated", &.{ "ntfs-3g.probe", "--readwrite", dev });
+    try b.cmd("Try the Windows shrink without changing anything", &.{ "ntfsresize", "--no-action", "--no-progress-bar", "--size", size, dev });
+    try b.cmdStdin(try b.fmt("Shrink the Windows filesystem to {d} MiB (this can take a long time; do not turn the computer off)", .{s.bytes / MiB}), &.{ "ntfsresize", "--no-progress-bar", "--size", size, dev }, "y\n", false);
+    // The start stays where it is: only the size is given.
+    try b.cmdStdin("Shrink the Windows partition to match", &.{ "sfdisk", "--wipe", "never", "-N", try b.fmt("{d}", .{s.part.number}), disk_path }, try b.fmt(", {d}\n", .{s.sectors}), false);
+    try waitForDevices(b);
+    // --force: ntfsresize has just marked it for Windows to check.
+    try b.cmd("Check the shrunk Windows filesystem", &.{ "ntfsresize", "--info", "--force", "--no-progress-bar", dev });
+}
+
+/// The /boot made in free space when dklilo can't read the root.
+const free_boot_size: u64 = 2048 * MiB;
+
+/// One new root partition in the largest unused space, with a /boot before it when dklilo can't read the root;
+/// the ESP is shared and never formatted.
+fn planFreeSpace(b: *Builder, p: Probe, disk: Disk, a: Answers, shrunk: ?shrink_mod.Shrunk, ids: files.Ids) BuildError!Layout {
     const arena = b.arena;
     if (a.root != null or !a.format_root or a.format_esp)
         return b.refuse("a free-space install chooses no partitions to use or format", .{});
@@ -2139,21 +2235,56 @@ fn planFreeSpace(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) 
     // systemd-boot keeps the kernels on the ESP, and Windows makes its own only 100 MiB.
     if (a.bootloader == .@"systemd-boot" and s.esp.size < 256 * MiB)
         return b.refuse("ESP {s} is {d} MiB, too small for systemd-boot to share (it holds the kernels there): choose GRUB or dklilo", .{ s.esp.path, s.esp.size / MiB });
-    const root_dev = try files.partitionPath(arena, disk.name, s.number);
+    const boot = makesBoot(a.partitioning, a.bootloader, a.root_fs);
+    var number = s.number;
+    var start = s.free.start;
+    var sectors = s.free.sectors;
+    var script: []const u8 = "";
+    var boot_dev: []const u8 = "";
+    if (boot) {
+        const need = free_boot_size + if (p.rootfs_size) |rs| probe_mod.minRootSize(rs) else unknown_min_root;
+        if (s.free.bytes() < need) return b.refuse("the largest unused space on {s} is {d} MiB; at least {d} MiB is needed, with a separate /boot", .{ disk.path, s.free.bytes() / MiB, need / MiB });
+        const boot_sectors = free_boot_size / s.free.sector_size;
+        boot_dev = try files.partitionPath(arena, disk.name, s.number);
+        script = try b.fmt("{s} : start={d}, size={d}, type={s}, uuid={s}\n", .{ boot_dev, start, boot_sectors, files.guid_linux, try extraUuid(arena, ids, "boot-partition") });
+        start += boot_sectors;
+        sectors -= boot_sectors;
+        number = next: {
+            var n: u32 = s.number + 1;
+            candidate: while (n <= 128) : (n += 1) {
+                for (disk.partitions) |q| if (q.number == n) continue :candidate;
+                break :next n;
+            }
+            return b.refuse("{s} has no two free partition numbers", .{disk.path});
+        };
+    }
+    const root_dev = try files.partitionPath(arena, disk.name, number);
+    if (a.root_fs == .zfs) try loadZfs(b);
     // Its output goes to the log: the way back if the table ever has to be restored by hand.
     try b.cmd("Record the partition table as it is", &.{ "sfdisk", "--dump", disk.path });
+    if (shrunk) |w| try planShrink(b, disk.path, w);
     // sfdisk refuses a partition that overlaps one that is there. `--wipe never` keeps the
     // disk's signatures; `--wipe-partitions` clears old ones inside the new partition.
     try b.cmdStdin(
-        try b.fmt("Add the root partition in the unused space ({d} MiB)", .{s.free.bytes() / MiB}),
+        try b.fmt("Add the {s} in the unused space ({d} MiB)", .{ if (boot) "/boot and root partitions" else "root partition", s.free.bytes() / MiB }),
         &.{ "sfdisk", "--append", "--wipe", "never", "--wipe-partitions", "always", disk.path },
-        try b.fmt("{s} : start={d}, size={d}, type={s}, uuid={s}\n", .{ root_dev, s.free.start, s.free.sectors, files.guid_linux, ids.root_partuuid }),
+        try b.fmt("{s}{s} : start={d}, size={d}, type={s}, uuid={s}\n", .{ script, root_dev, start, sectors, if (a.root_fs == .zfs) files.guid_zfs else files.guid_linux, ids.root_partuuid }),
         false,
     );
     try waitForDevices(b);
-    try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, null, ids.root_fs_uuid, root_dev, true, a.bootloader == .grub));
+    var extra: []const PlannedMount = &.{};
+    if (boot) {
+        const boot_uuid = try extraUuid(arena, ids, boot_dev);
+        try b.cmd("Format /boot (ext4)", try fs_mod.mkfsArgv(arena, .ext4, null, boot_uuid, boot_dev, true, false));
+        extra = try bootMount(arena, boot_dev, boot_uuid, s.number);
+    }
+    if (a.root_fs == .zfs) {
+        try makeZfsPool(b, ids.root_partuuid);
+    } else try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, null, ids.root_fs_uuid, root_dev, true, a.bootloader == .grub));
     return .{
-        .root_dev = root_dev,
+        .extra = extra,
+        .zfs = a.root_fs == .zfs,
+        .root_dev = if (a.root_fs == .zfs) zfs_root else root_dev,
         .root_partuuid = ids.root_partuuid,
         .root_uuid = ids.root_fs_uuid,
         .esp_dev = s.esp.path,
@@ -2254,9 +2385,14 @@ fn planExisting(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) B
         try checkKeptRoot(b, p, a, root.path);
     }
 
+    const zfs = a.root_fs == .zfs;
+    if (zfs) try loadZfs(b);
     try b.steps.appendSlice(arena, type_fixes.items);
     if (type_fixes.items.len > 0) try waitForDevices(b);
-    if (a.format_root) try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, null, ids.root_fs_uuid, root.path, true, a.bootloader == .grub));
+    if (zfs) {
+        try b.cmd("Erase all signatures on the root partition", &.{ "wipefs", "-a", root.path });
+        try makeZfsPool(b, root_partuuid);
+    } else if (a.format_root) try b.cmd(try b.fmt("Format the root filesystem ({s})", .{fs_mod.info(a.root_fs).name}), try fs_mod.mkfsArgv(arena, a.root_fs, null, ids.root_fs_uuid, root.path, true, a.bootloader == .grub));
     if (esp_fresh) {
         try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev.? });
     }
@@ -2264,7 +2400,8 @@ fn planExisting(b: *Builder, p: Probe, disk: Disk, a: Answers, ids: files.Ids) B
 
     return .{
         .extra = extra,
-        .root_dev = root.path,
+        .zfs = zfs,
+        .root_dev = if (zfs) zfs_root else root.path,
         .root_partuuid = root_partuuid,
         .root_uuid = root_uuid,
         .esp_dev = esp_dev,
@@ -2404,8 +2541,11 @@ test "a root filesystem that cannot be used is refused with the reason, before a
     var xfs = base;
     xfs.tools = &.{"mkfs.xfs"};
     xfs.kernel_builtin = &.{"XFS_FS"};
-    const x = try build(arena, xfs, a, test_ids);
-    try std.testing.expect(std.mem.indexOf(u8, x.refused, "dklilo cannot read xfs") != null);
+    a.partitioning = .existing;
+    a.root = "nvme0n1p9";
+    try std.testing.expect((try build(arena, xfs, a, test_ids)) == .refused);
+    a.partitioning = .auto;
+    a.root = null;
 
     a.root_fs = .zfs;
     var zfs = base;
@@ -2624,7 +2764,7 @@ test "systemd-boot: the ESP is /boot, the kernel files move onto it, bootctl and
     try std.testing.expect(keep < mnt and mnt < bootctl);
 }
 
-test "a boot loader that cannot be used is refused with the reason; XFS needs GRUB or systemd-boot" {
+test "a boot loader that cannot be used is refused with the reason; XFS gets a /boot under dklilo" {
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
     const arena = st.allocator();
@@ -2637,7 +2777,7 @@ test "a boot loader that cannot be used is refused with the reason; XFS needs GR
     const sd = try build(arena, base, a, test_ids);
     try std.testing.expect(std.mem.indexOf(u8, sd.refused, "boots UEFI machines only") != null);
 
-    // XFS: refused under dklilo, allowed under GRUB once its tools and the kernel have it
+    // XFS: its own /boot under dklilo, on the root under GRUB
     var p = base;
     p.tools = &.{ "mkfs.xfs", "grub-install", "update-grub" };
     p.paths = &.{"/usr/lib/grub/i386-pc"};
@@ -2645,7 +2785,7 @@ test "a boot loader that cannot be used is refused with the reason; XFS needs GR
     a.root_fs = .xfs;
     a.bootloader = .dklilo;
     const under_dklilo = try build(arena, p, a, test_ids);
-    try std.testing.expect(std.mem.indexOf(u8, under_dklilo.refused, "dklilo cannot read xfs: choose GRUB or systemd-boot") != null);
+    try std.testing.expect(contains(try dryRun(arena, under_dklilo.plan), "Format /boot (ext4)") or contains(try dryRun(arena, under_dklilo.plan), "mkfs.ext4"));
     a.bootloader = .grub;
     const under_grub = try build(arena, p, a, test_ids);
     try std.testing.expect(contains(try dryRun(arena, under_grub.plan), "mkfs.xfs -f -i nrext64=0,exchange=0 -n parent=0 -m uuid="));
@@ -3215,6 +3355,157 @@ test "other drives beside a whole-disk install" {
     try std.testing.expectEqual(@as(usize, 5), labelled(zfs).len);
     a.mounts = &.{.{ .device = "/dev/sdz1", .at = "/home/x" }};
     try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
+}
+
+/// The fixture's machine with an image and live system that have ZFS.
+fn withZfs(arena: Allocator, name: []const u8) !Probe {
+    var p = try loadFixture(arena, name);
+    p.tools = &.{ "zpool", "zfs", "mkfs.xfs" };
+    p.zfs = true;
+    p.initramfs = true;
+    const svcs = try arena.alloc(probe_mod.Service, p.services.len + 1);
+    @memcpy(svcs[0..p.services.len], p.services);
+    svcs[p.services.len] = .{ .name = "zfs" };
+    p.services = svcs;
+    return p;
+}
+
+test "a root dklilo can't read gets its own /boot on the whole disk, and a module root requires the initramfs" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try withZfs(arena, "uefi-nvme-blank.json");
+    var a = testAnswers("nvme0n1", .auto);
+    a.root_fs = .xfs;
+    const r = try build(arena, p, a, test_ids);
+    const out = try dryRun(arena, r.plan);
+    try std.testing.expect(contains(out, "size=2GiB"));
+    try std.testing.expect(contains(out, "/dev/nvme0n1p4\n"));
+    try std.testing.expect(contains(out, "image = /vmlinuz-"));
+    for (r.plan.steps) |s| switch (s.action) {
+        .command => |c| if (c.argv.len > 2 and std.mem.eql(u8, c.argv[2], "dkinitramfs")) try std.testing.expect(!s.soft and s.when.isEmpty()),
+        .write_file => |f| if (std.mem.endsWith(u8, f.path, "dklilo.conf")) try std.testing.expect(contains(f.contents, "initrd.img-")),
+        else => {},
+    };
+    // Built in, the initramfs is optional again.
+    p.kernel_builtin = &.{"XFS_FS"};
+    for ((try build(arena, p, a, test_ids)).plan.steps) |s| switch (s.action) {
+        .command => |c| if (c.argv.len > 2 and std.mem.eql(u8, c.argv[2], "dkinitramfs")) try std.testing.expect(s.soft),
+        else => {},
+    };
+}
+
+test "ZFS and XFS roots in free space come with a /boot partition" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try withZfs(arena, "uefi-nvme-windows-free.json");
+    var a = testAnswers("nvme0n1", .@"free-space");
+    a.root_fs = .zfs;
+    const r = try build(arena, p, a, test_ids);
+    const out = try dryRun(arena, r.plan);
+    try std.testing.expect(contains(out, "sfdisk --append"));
+    try std.testing.expect(contains(out, "type=" ++ files.guid_zfs));
+    try std.testing.expect(contains(out, "Format /boot (ext4)") or contains(out, "mkfs.ext4"));
+    try std.testing.expect(contains(out, "zpool create"));
+    try std.testing.expect(contains(out, "root = ZFS=rpool/ROOT/fenriros"));
+    try std.testing.expect(contains(out, "zpool export rpool"));
+    try std.testing.expect(!contains(out, "wipefs"));
+    try std.testing.expect(!contains(out, "mkfs.vfat"));
+    a.root_fs = .xfs;
+    const x = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(x, "mkfs.xfs"));
+    try std.testing.expect(contains(x, "mkfs.ext4"));
+    try std.testing.expect(!contains(x, "zpool create"));
+}
+
+test "ZFS on one existing partition needs a /boot partition and touches no other" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try withZfs(arena, "uefi-services.json");
+    const disks = try arena.alloc(Disk, p.disks.len + 1);
+    @memcpy(disks[0..p.disks.len], p.disks);
+    const parts = try arena.alloc(Partition, 3);
+    parts[0] = .{ .name = "sdz1", .path = "/dev/sdz1", .number = 1, .size = 512 * MiB, .fstype = "vfat", .uuid = "ABCD-0001", .partuuid = "bbbbbbbb-01", .parttype = files.guid_esp };
+    parts[1] = .{ .name = "sdz2", .path = "/dev/sdz2", .number = 2, .size = 1024 * MiB, .partuuid = "bbbbbbbb-02" };
+    parts[2] = .{ .name = "sdz3", .path = "/dev/sdz3", .number = 3, .size = 64 << 30, .partuuid = "bbbbbbbb-03" };
+    disks[p.disks.len] = .{ .name = "sdz", .path = "/dev/sdz", .kind = "disk", .size = 70 << 30, .table = "gpt", .partitions = parts };
+    p.disks = disks;
+    var a = testAnswers("sdz", .existing);
+    a.root_fs = .zfs;
+    a.root = "sdz3";
+    a.esp = "sdz1";
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "separate /boot"));
+    a.mounts = &.{.{ .device = "/dev/sdz2", .at = "/boot", .format = true }};
+    const r = try build(arena, p, a, test_ids);
+    const out = try dryRun(arena, r.plan);
+    try std.testing.expect(contains(out, "wipefs -a /dev/sdz3\n"));
+    try std.testing.expect(contains(out, "/dev/disk/by-partuuid/bbbbbbbb-03"));
+    try std.testing.expect(!contains(out, "sfdisk --wipe-partitions"));
+    try std.testing.expect(contains(out, "zfs mount rpool/ROOT/fenriros"));
+    try std.testing.expect(contains(out, "root = ZFS=rpool/ROOT/fenriros"));
+    a.root_options = "noatime";
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "no fstab line"));
+    a.root_options = null;
+    // A second pool of the same name would stop the boot.
+    parts[1] = .{ .name = "sdz2", .path = "/dev/sdz2", .number = 2, .size = 1024 * MiB, .partuuid = "bbbbbbbb-02" };
+    const more = try arena.alloc(Partition, 4);
+    @memcpy(more[0..3], parts);
+    more[3] = .{ .name = "sdz4", .path = "/dev/sdz4", .number = 4, .size = 1 << 30, .fstype = "zfs_member", .label = "rpool" };
+    disks[disks.len - 1].partitions = more;
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "pool named rpool"));
+}
+
+test "an NTFS partition shrunk without its filesystem stops the install before anything is written" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-nvme-windows-free.json");
+    var a = testAnswers("nvme0n1", .@"free-space");
+    const disks = try arena.dupe(Disk, p.disks);
+    for (disks) |*d| {
+        const parts = try arena.dupe(Partition, d.partitions);
+        for (parts) |*q| if (std.mem.eql(u8, q.fstype orelse "", "ntfs")) {
+            q.ntfs_bytes = q.size * 2;
+        };
+        d.partitions = parts;
+    }
+    p.disks = disks;
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "the partition was made smaller"));
+    // The whole disk is erased anyway.
+    a.partitioning = .auto;
+    try std.testing.expect((try build(arena, p, a, test_ids)) == .plan);
+}
+
+test "shrinking Windows: the filesystem, then the partition, then the new partition where it ended" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-nvme-windows-free.json");
+    p.tools = &.{ "ntfsresize", "ntfs-3g.probe" };
+    const disks = try arena.dupe(Disk, p.disks);
+    for (disks) |*d| {
+        const parts = try arena.dupe(Partition, d.partitions);
+        for (parts) |*q| if (std.mem.eql(u8, q.name, "nvme0n1p3")) {
+            q.start = 239616;
+            q.ntfs_bytes = q.size;
+            q.ntfs_min = 30 << 30;
+        };
+        d.partitions = parts;
+    }
+    p.disks = disks;
+    var a = testAnswers("nvme0n1", .@"free-space");
+    a.shrink = "nvme0n1p3";
+    a.shrink_gib = 60;
+    const out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    const probe_at = std.mem.indexOf(u8, out, "ntfs-3g.probe --readwrite /dev/nvme0n1p3").?;
+    const dry_at = std.mem.indexOf(u8, out, "ntfsresize --no-action").?;
+    const part_at = std.mem.indexOf(u8, out, "sfdisk --wipe never -N 3 /dev/nvme0n1").?;
+    const append_at = std.mem.indexOf(u8, out, "sfdisk --append").?;
+    try std.testing.expect(probe_at < dry_at and dry_at < part_at and part_at < append_at);
+    a.shrink_gib = 500;
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "at most"));
 }
 
 test "other drives: a blank drive gets a partition, NTFS is only put in fstab" {
