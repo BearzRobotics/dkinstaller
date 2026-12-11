@@ -1031,7 +1031,8 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try bindMounts(b);
     try b.steps.append(arena, .{
         .desc = "Set up the new system's caches and databases (dksysconf; this can take a few minutes)",
-        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "dksysconf", "--root", target, "run", "--all" }) } },
+        // dksysconf colours even into a pipe (for apk); here the output is shown with control characters replaced
+        .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "dksysconf", "--color=never", "--root", target, "run", "--all" }) } },
         // The new system is a copy of the live one, so what it has is here to run.
         .when = .{ .any_of = &dksysconf_paths },
         .soft = true,
@@ -1164,7 +1165,7 @@ const user_groups_csv = blk: {
 fn planUser(b: *Builder, name: []const u8, pw: answers_mod.Password, admin: bool, kept_home: bool) !void {
     const arena = b.arena;
     const groups = if (admin) user_groups_csv else user_groups_csv["wheel,".len..];
-    try b.cmd(try b.fmt("Create the user {s}", .{name}), &.{ "useradd", "-R", target, "-m", "-G", groups, "-s", "/bin/bash", name });
+    try b.cmd(try b.fmt("Create the user {s}", .{name}), &.{ "useradd", "-R", target, "-m", "-G", groups, "-s", "/usr/bin/dksh", name });
     if (!kept_home) try b.steps.append(arena, .{
         .desc = try b.fmt("Check that the default files reached the home directory of {s}", .{name}),
         .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "sh", "-c", check_skel, "sh", target ++ "/etc/skel", try b.fmt("{s}/home/{s}", .{ target, name }) }) } },
@@ -3127,7 +3128,7 @@ test "target-repositories and dksysconf: conditional, soft, before the initramfs
     const r = try buildSvc(arena, svcAnswers());
     const out = try dryRun(arena, r.plan);
     try std.testing.expect(contains(out, "cp -f /etc/dkinstaller/target-repositories /run/dkrescue-install/target/etc/apk/repositories"));
-    const sys = std.mem.indexOf(u8, out, "dksysconf --root /run/dkrescue-install/target run --all").?;
+    const sys = std.mem.indexOf(u8, out, "dksysconf --color=never --root /run/dkrescue-install/target run --all").?;
     try std.testing.expect(sys < std.mem.indexOf(u8, out, "setfiles").?);
     try std.testing.expect(sys < std.mem.indexOf(u8, out, "dkinitramfs").?);
     try expectSoft(r.plan, "target-repositories", 1);
@@ -3224,7 +3225,7 @@ test "ZFS is removed from a system that has no use for it" {
     const r = try build(arena, p, a, test_ids);
     const out = try dryRun(arena, r.plan);
     const del = std.mem.indexOf(u8, out, "del zfs zfs-initramfs").?;
-    try std.testing.expect(del < std.mem.indexOf(u8, out, "dksysconf --root").?);
+    try std.testing.expect(del < std.mem.indexOf(u8, out, "dksysconf --color=never --root").?);
     try std.testing.expect(del < std.mem.indexOf(u8, out, "dkinitramfs").?);
     // A pool on another disk stays usable.
     const disks = try arena.alloc(Disk, p.disks.len + 1);
@@ -3707,14 +3708,14 @@ test "users: every user is made; only administrators are in wheel; names must di
         .{ .name = "carol", .pw = .{ .hash = "$6$c$carolsecret" }, .admin = true },
     };
     const out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
-    try std.testing.expect(contains(out, "-G wheel,video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /bin/bash dakota"));
-    try std.testing.expect(contains(out, "-G video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /bin/bash bob"));
-    try std.testing.expect(contains(out, "-G wheel,video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /bin/bash carol"));
+    try std.testing.expect(contains(out, "-G wheel,video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /usr/bin/dksh dakota"));
+    try std.testing.expect(contains(out, "-G video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /usr/bin/dksh bob"));
+    try std.testing.expect(contains(out, "-G wheel,video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /usr/bin/dksh carol"));
     try std.testing.expect(contains(out, "chpasswd"));
     // Standard first user.
     a.user_admin = false;
     const std_out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
-    try std.testing.expect(contains(std_out, "-G video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /bin/bash dakota"));
+    try std.testing.expect(contains(std_out, "-G video,render,audio,input,cdrom,plugdev,dialout,lp,kvm -s /usr/bin/dksh dakota"));
     // The same name twice, or root, is refused.
     a.extra_users = &.{.{ .name = "dakota", .pw = .{ .hash = "$6$b$x" } }};
     try std.testing.expect((try build(arena, p, a, test_ids)) == .refused);
@@ -4201,7 +4202,7 @@ test "a user name that is taken is refused; the live user's name works because i
     a.user = "rescue";
     const out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
     const del = std.mem.indexOf(u8, out, "userdel -R /run/dkrescue-install/target -r rescue").?;
-    const add = std.mem.indexOf(u8, out, "/bin/bash rescue").?;
+    const add = std.mem.indexOf(u8, out, "/usr/bin/dksh rescue").?;
     try std.testing.expect(del < add);
     p.live_user = "";
     a.user = "dakota";
