@@ -62,6 +62,77 @@ admin = false
 Every user is in the device groups (video, render, ...). Names must differ from each other, from `root` and from the
 accounts already in the image. The ssh key and `.ssh` belong to the first user only.
 
+## The safety gates, in order
+
+```
+ dkrescue-install --auto
+        |
+        v
+  dkinstall.auto=1 on the command line? --no--> exit 0, "nothing to do"
+        | yes
+        v
+  answers file found? ---------------------no--> normal screens, nothing erased
+        | yes   (--answers, dkinstall.answers=, <medium>/install/answers.toml,
+        v        dkinstall.toml on a mounted/mountable medium)
+  parses and plans? -----------------------no--> message, normal screens
+        | yes
+        v
+  [install] confirm_erase present? --------no--> REFUSED (no_confirm)
+        | yes
+        v
+  disk matches an installable disk? -------no--> REFUSED (no_such_disk)
+        v
+  confirm_erase names that same disk? -----no--> REFUSED (confirm_mismatch)
+        v
+  disk is not the live medium? ------------no--> REFUSED (live_medium)
+        v
+  every formatted [[partitions.mount]] on the confirmed disk?
+        |                                 no--> REFUSED (other_disk_format)
+        v
+  erase, install, then when_done
+```
+
+A refusal prints `autoinstall REFUSED: <reason>.` and `Starting the normal
+installer; nothing was erased.` on standard error and starts the screens.
+`--auto` never prompts for the typed confirmation: `confirm_erase` replaces it.
+
+## Keys the example does not show
+
+Unknown sections and keys are errors (the message names the section and key; a
+syntax error gives line and column). Besides everything in the example, the
+parser accepts:
+
+| Key | Type, default | Meaning |
+|---|---|---|
+| `[install] bootloader` | `dklilo` (default), `grub` or `systemd-boot` | The boot loader. `grub` needs `grub-install`, `update-grub` and the platform files (`grub-i386-pc` / `grub-x86_64-efi`) on the live disc; `systemd-boot` is UEFI only, needs `bootctl`, `gen-systemd-boot` and `/usr/lib/systemd/boot/efi`, and then `/boot` is the ESP (no other partition may be mounted there, and the ESP must be at least 256 MiB). A loader the image lacks is refused with the reason. |
+| `[partitions] bios_boot` | string | With `partitioning = "existing"` on a BIOS install: the BIOS boot partition (kernel name). |
+| `[partitions] format_esp` | bool, `false` | Format the existing ESP (this removes other systems' boot loaders on it). Refused with `free-space`, which never formats the ESP. |
+| `[partitions] set_esp_type` | bool, `false` | Rewrite the chosen ESP's partition type to "EFI System". |
+| `[partitions] set_bios_boot_type` | bool, `false` | Rewrite the chosen BIOS boot partition's type. |
+| `[network] copy` | string | With `mode = "copy"` (required then): the file name of a connection in the live `/etc/NetworkManager/system-connections`. The image must use NetworkManager and the live system must have that connection, else the plan is refused. |
+| `[packages] upgrade` | bool, `false` | Upgrade everything installed from the repository before adding `install`. |
+| `[packages] online` | bool, `false` | Take packages (and the upgrade) from the live system's own apk repositories over the network, so no repository medium is needed. Needs a working network on the live system; the only use of the network. |
+
+`root_options` is accepted only with `partitioning = "existing"`. With
+`free-space`, `root`, `format_root = false` and `format_esp = true` are errors.
+`shrink` and `shrink_gib` go together, and only with `free-space`. `existing`
+requires `[partitions] root`.
+
+## Troubleshooting an autoinstall
+
+| Symptom (stderr) | Cause and fix |
+|---|---|
+| `autoinstall: dkinstall.auto=1 is not on the kernel command line; nothing to do` (exit 0) | Add `dkinstall.auto=1` to the boot entry. Test with `--cmdline FILE`. |
+| `autoinstall: no answers file (...); starting the normal installer` | Nothing found. Check the path of `dkinstall.answers=`, that the file is `install/answers.toml` on the live medium or `dkinstall.toml` at the root of a vfat/ext4/exfat/iso9660 stick. |
+| `<file>:<line>: <message>` or `<file>: <message>` | The file does not parse or a key is wrong; fix the named key. Check offline with `--answers FILE --dry-run`. |
+| `autoinstall REFUSED: ...` | One of the gates above; fix `confirm_erase` or `disk`. |
+| `refused: ...` | The plan cannot be built (missing tool, filesystem the loader cannot boot from, Windows data without `erase_windows`, ...). The text says which. |
+| `missing program: X` | A required program is absent from the live image (see docs/ISO-REQUIREMENTS.md). |
+| `not running from the live disc (... missing)` | `/run/live/medium/live/rootfs.sfs` does not exist: the installer cannot run from an installed system. |
+| `step N failed: ...` with a log path | A step failed; the log is `/run/dkrescue-install/install.log`; a shell is left on the console. Disk state is partial: the target may be partly written, so re-run from the start (an install is not resumable). |
+
+Exit status of `--auto`: 0 installed (or nothing to do), 1 failure.
+
 ## Complete example
 
 `tests/auto/example.toml` (the unit tests plan it, and check that this copy matches):
@@ -190,7 +261,7 @@ name = "eth2"
 kind = "disabled"
 
 # Extra packages from a repository medium (apks/<arch>/ on /mnt/cdrom or --repo).
-# Without such a medium the install is refused, so the section is commented out.
+# Without such a medium (and without online = true) the install is refused, so the section is commented out.
 #[packages]
 #install = ["curl", "htop"]
 #keep_repo = false

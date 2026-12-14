@@ -6,31 +6,70 @@ const Io = std.Io;
 const dk = @import("dkinstall");
 
 const usage =
-    \\usage: dkrescue-install [--dry-run] [--answers FILE [--yes-really-erase DISK]]
-    \\                        [--probe FILE] [--repo PATH] [--ascii]
+    \\dkrescue-install - install the system from the live disc onto a disk
     \\
-    \\  (no options)       the interactive installer
-    \\  --dry-run          print the plan instead of running it
-    \\  --answers FILE     take every answer from FILE (TOML) instead of the screens;
-    \\                     the summary and its typed confirmation are still shown
+    \\usage: dkrescue-install [--ascii] [--repo PATH]
+    \\       dkrescue-install --dry-run [--answers FILE] [--probe FILE] [--repo PATH]
+    \\       dkrescue-install --answers FILE [--repo PATH]
+    \\       dkrescue-install --answers FILE --yes-really-erase DISK
+    \\       dkrescue-install --auto [--answers FILE] [--cmdline FILE] [--repo PATH]
+    \\       dkrescue-install --chroot-run CMD
+    \\       dkrescue-install -h | --help
+    \\
+    \\modes, in the order above: the interactive installer; print the plan only; install
+    \\with answers from a file (summary and typed confirmation still shown); install with
+    \\no screens at all (tests); unattended autoinstall; run a command in the new system.
+    \\
+    \\An install ERASES the chosen disk (or the partitions chosen). It runs only as root,
+    \\only from the live disc, and the plan is shown and must be confirmed first. Use
+    \\--dry-run to see what would happen; nothing is written then.
+    \\
+    \\options:
+    \\  --dry-run          print the plan instead of running it; needs no root. Cannot be
+    \\                     combined with --chroot-run or --yes-really-erase
+    \\  --answers FILE     take every answer from FILE (TOML, see docs/AUTOINSTALL.md)
+    \\                     instead of the screens; the summary and its typed confirmation
+    \\                     are still shown
     \\  --yes-really-erase DISK
-    \\                     with --answers: no screens at all, for tests; DISK must
-    \\                     be the disk named in FILE
+    \\                     with --answers: no screens and no confirmation, for tests; DISK
+    \\                     must be the disk named in FILE (else exit 2)
+    \\  --auto             autoinstall: does nothing (exit 0) unless the kernel command
+    \\                     line has dkinstall.auto=1. Finds the answers file
+    \\                     (--answers, dkinstall.answers=PATH, <live medium>/install/
+    \\                     answers.toml, dkinstall.toml on a mounted or mountable medium),
+    \\                     checks the safety gates (the file's [install] confirm_erase
+    \\                     must name the disk the plan erases; the target is not the live
+    \\                     medium) and installs with no screens. If anything is missing
+    \\                     or wrong it says why, erases nothing and starts the screens
+    \\  --cmdline FILE     with --auto: read the kernel command line from FILE, not
+    \\                     /proc/cmdline (tests)
+    \\  --repo PATH        package repository medium (a mount point holding apks/<arch>/
+    \\                     or data/apks/<arch>/ with an index) for extra packages; without
+    \\                     it /mnt/cdrom, /mnt/repo, /media/cdrom, /run/live/medium-repo
+    \\                     and /run/live/medium are tried
+    \\  --probe FILE       use a recorded probe fixture (tests/probes/*.json) instead of
+    \\                     looking at this machine; only with --dry-run
     \\  --chroot-run CMD   run CMD with sh in the new system mounted at the install target
-    \\                     (/proc /sys /dev /run bound in, unbound afterwards); for tests
-    \\                     and repairs: the same helper as the install's shell
-    \\  --auto             autoinstall: only with dkinstall.auto=1 on the kernel command line;
-    \\                     finds the answers file (dkinstall.answers=PATH, <live medium>/install/answers.toml,
-    \\                     dkinstall.toml on a mounted or mountable medium), checks the safety gates
-    \\                     (docs/AUTOINSTALL.md) and installs with no screens, else the normal screens
-    \\  --cmdline FILE     with --auto: read the kernel command line from FILE (tests)
-    \\  --repo PATH       package repository medium (a mount point holding apks/<arch>/
-    \\                     or data/apks/<arch>/ with an index); without it /mnt/cdrom,
-    \\                     /mnt/repo, /media/cdrom, /run/live/medium-repo and
-    \\                     /run/live/medium are tried
-    \\  --probe FILE       use a recorded probe fixture (only with --dry-run)
-    \\  --ascii            ASCII box drawing
-    \\  -h, --help         show this text
+    \\                     (/run/dkrescue-install/target; /proc /sys /dev /run bound in,
+    \\                     unbound afterwards); for tests and repairs: the same helper as
+    \\                     the install's shell. Root only; exit 1 if nothing is mounted
+    \\  --ascii            draw boxes with ASCII characters instead of line-drawing ones
+    \\  -h, --help         show this text and exit 0
+    \\
+    \\files: /run/dkrescue-install/install.log (the log; copied to
+    \\       /var/log/fenriros-install.log on the new system)
+    \\
+    \\exit status: 0 done (or --auto with no dkinstall.auto=1, or --dry-run printed);
+    \\  1 failure (not root, refused plan, missing program, failed step, bad answers file);
+    \\  2 bad usage; 130 the user quit at a screen or declined the confirmation
+    \\
+    \\examples:
+    \\  dkrescue-install --dry-run                    show the plan for this machine
+    \\  dkrescue-install --answers my.toml --dry-run  check an answers file, change nothing
+    \\  dkrescue-install --auto --cmdline tests/auto/cmdline-auto --dry-run \\
+    \\      --answers tests/auto/example.toml --probe tests/probes/uefi-services.json
+    \\
+    \\See docs/AUTOINSTALL.md for the answers file and the unattended install.
     \\
 ;
 

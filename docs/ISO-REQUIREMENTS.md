@@ -6,6 +6,15 @@ For the build system (dkbuilder). Checked against
 only, on 2026-11-01. A byte-identical copy is `dkrescue-fixed.iso.orig`.
 Section numbers refer to `SPEC.md`.
 
+This file is a snapshot of that 2026-11 check. The Status column and the
+"Missing" entries describe that old image, not current dkrescue builds; verify
+them against the image you build. What the installer reads from the image is
+stable: `/run/live/medium/live/rootfs.sfs` (the "on the live disc" test),
+`/run/live/medium/live/rootfs.size` (optional), `/usr/share/zoneinfo`, the
+programs listed in 2, and for an encrypted root `cryptsetup`,
+`cryptsetup-initramfs`, `dkinitramfs` and (autoinstall) `age`. Build with Zig
+0.17.1 (`minimum_zig_version` in `build.zig.zon`).
+
 ## 1. What must change
 
 These are missing from the image above. Without them the installer either

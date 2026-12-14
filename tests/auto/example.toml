@@ -121,7 +121,7 @@ name = "eth2"
 kind = "disabled"
 
 # Extra packages from a repository medium (apks/<arch>/ on /mnt/cdrom or --repo).
-# Without such a medium the install is refused, so the section is commented out.
+# Without such a medium (and without online = true) the install is refused, so the section is commented out.
 #[packages]
 #install = ["curl", "htop"]
 #keep_repo = false
