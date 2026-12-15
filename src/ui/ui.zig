@@ -1901,7 +1901,11 @@ fn packageError(s: []const u8) ?[]const u8 {
 /// "Packages and upgrade": the sets from the medium to tick, other packages by name, and whether to
 /// upgrade the installed system. `repo` is null for the online source. Nothing ticked: nothing done.
 fn screenPackages(ui: *Ui, repo: ?probe_mod.Repo, d: *Draft) !bool {
-    const sets: []const probe_mod.PackageSet = if (repo) |r| (if (d.online) &.{} else r.sets) else &.{};
+    // Online (or no medium): the sets published next to the live system's repository, packages-sets.txt; else the medium's own.
+    const sets: []const probe_mod.PackageSet = if (d.online or repo == null)
+        (if (ui.io) |io| probe_mod.onlineSets(ui.arena, io) else &.{})
+    else
+        repo.?.sets;
     const title = if (d.online or repo == null) "Packages and upgrade (online)" else ui.fmt("Packages and upgrade from {s}", .{repo.?.root});
     const ticked = try ui.arena.alloc(bool, sets.len);
     // A set stays ticked when this screen is come back to.

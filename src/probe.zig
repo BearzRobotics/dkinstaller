@@ -1280,6 +1280,48 @@ pub fn liveOnline(arena: Allocator, io: Io) bool {
     return hasDefaultRoute(text);
 }
 
+/// The URL of the package sets next to an online repository: the first http(s) line of /etc/apk/repositories,
+/// with its last path part (Packages.adb, APKINDEX.tar.gz) replaced by the sets file name. Null: no such line.
+pub fn setsUrl(arena: Allocator, repositories: []const u8) Allocator.Error!?[]const u8 {
+    var lines = std.mem.splitScalar(u8, repositories, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (!std.mem.startsWith(u8, line, "http://") and !std.mem.startsWith(u8, line, "https://")) continue;
+        const slash = std.mem.lastIndexOfScalar(u8, line, '/') orelse continue;
+        const last = line[slash + 1 ..];
+        const dir = if (std.mem.indexOfScalar(u8, last, '.') != null) line[0..slash] else line;
+        return try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, dir, "/"), repo_set_files[0] });
+    }
+    return null;
+}
+
+/// The package sets published with the live system's online repository (empty when there is none, the
+/// network does not answer in 15 seconds, or the file is not there). Fetched with curl, else wget.
+pub fn onlineSets(arena: Allocator, io: Io) []const PackageSet {
+    const repos = readStreaming(arena, io, "/etc/apk/repositories", 1 << 16) catch return &.{};
+    const url = (setsUrl(arena, repos) catch return &.{}) orelse return &.{};
+    const tries = [_][]const []const u8{
+        &.{ "curl", "-fsSL", "-m", "15", url },
+        &.{ "wget", "-q", "-T", "15", "-O", "-", url },
+    };
+    for (tries) |argv| {
+        const r = std.process.run(arena, io, .{ .argv = argv, .stdout_limit = .limited(1 << 16) }) catch continue;
+        if (!r.term.success()) continue;
+        return parseSets(arena, r.stdout) catch &.{};
+    }
+    return &.{};
+}
+
+test "the sets file is looked for next to the first online repository" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    try std.testing.expectEqualStrings("https://repo.fenriros.dev/x86_64/packages-sets.txt", (try setsUrl(a, "# c\n/mnt/x/Packages.adb\nhttps://repo.fenriros.dev/x86_64/Packages.adb\n")).?);
+    try std.testing.expectEqualStrings("http://h/r/packages-sets.txt", (try setsUrl(a, "http://h/r/\n")).?);
+    try std.testing.expect((try setsUrl(a, "/mnt/cdrom/apks/x86_64/Packages.adb\n#https://x/Packages.adb\n")) == null);
+}
+
 test "a default route that is up means online" {
     const up = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
     try std.testing.expect(hasDefaultRoute(up));
