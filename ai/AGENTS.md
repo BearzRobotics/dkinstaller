@@ -47,6 +47,7 @@ Verification of claims
 - docs/architecture.md: current implementation, component relationships, data flows, and important interfaces. ASCII diagrams and tables are welcome.
 - docs/decisions/: significant architectural decisions, including context, alternatives, rationale, and consequences. Where Git is used, associate decisions with relevant commits or changes when practical.
 - docs/manpages/: user-facing commands, configuration, options, and applicable public interfaces, following docs/manpages/template.md when that template is present.
+The quality standard for all documentation, and for manual pages in particular, is `ai/DOCUMENTATION.md`: read it before writing or auditing documentation, and follow it (it points to `docs/manpages/template.md`).
 Update affected documentation alongside implementation changes. Do not silently rewrite specifications to justify implementation shortcuts. Documentation should describe reality; do not claim unimplemented features work.
 5. Engineering Philosophy and Data-Oriented Design
 Favor understandable, measurable designs that use resources economically. Performance and efficiency are architectural concerns, not merely last-minute optimization tasks.
