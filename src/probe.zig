@@ -454,7 +454,7 @@ pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error!
                 .enabled = linkPresent(io, link),
                 .in_usr = dd.usr,
                 .network = inList(&network_services, e.name),
-                .core = inList(&core_services, e.name) or std.mem.startsWith(u8, e.name, "tty"),
+                .core = inList(&core_services, e.name) or serialTty(e.name),
                 .recommended = inList(&recommended_services, e.name),
             });
         }
@@ -470,7 +470,7 @@ pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error!
         text.* = readIn(arena, io, root, path) orelse "";
     }
     markMissingDependencies(out.items, texts);
-    markTtySwaps(out.items);
+    for (out.items, texts) |sv, t| if (std.mem.eql(u8, sv.name, "boot")) markLegacyTty1(out.items, t);
     return out.items;
 }
 
@@ -533,20 +533,21 @@ pub fn applyServiceDefaults(arena: Allocator, io: Io, root: []const u8, services
     return bad.items;
 }
 
-/// dkconsole supplies `dktty1`..`dktty9`, optional swap-outs for the agetty `tty1`..`tty9`. A `ttyN` is needed for
-/// a login, so it is fixed, unless the image has a `dkttyN` to put on that console instead. `tty1` is always fixed
-/// and on: the image's `boot` service starts it itself (`depends-ms`), so it need not be in boot.d.
-pub fn markTtySwaps(services: []Service) void {
-    for (services) |*sv| {
-        if (!std.mem.startsWith(u8, sv.name, "tty") or sv.name.len == 3) continue;
-        if (std.mem.eql(u8, sv.name, "tty1")) {
-            sv.enabled = true;
-            continue;
-        }
-        var buf: [32]u8 = undefined;
-        const alt = std.fmt.bufPrint(&buf, "dk{s}", .{sv.name}) catch continue;
-        if (findService(services, alt) != null) sv.core = false;
-    }
+/// The serial console (`ttyS0`): not switched off here. Every other text console is a choice: `tty1` to `tty12` (agetty) and
+/// `dktty1` to `dktty12` (dkconsole). The image says which are on by default (links in boot.d): tty1 agetty, tty2 to tty6 dkconsole
+/// or agetty, tty7 the graphical login, the rest off.
+fn serialTty(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "ttyS");
+}
+
+/// Older dinit-services (up to 1-r27) start `tty1` from the `boot` service itself (`depends-ms: tty1`), not from boot.d: it is on whatever
+/// boot.d says, and switching it off would do nothing. Newer ones link it in boot.d like the others.
+pub fn markLegacyTty1(services: []Service, boot_text: []const u8) void {
+    if (std.mem.indexOf(u8, boot_text, "depends-ms: tty1") == null) return;
+    for (services) |*sv| if (std.mem.eql(u8, sv.name, "tty1")) {
+        sv.enabled = true;
+        sv.core = true;
+    };
 }
 
 /// The console number of an agetty `ttyN` or dkconsole `dkttyN` service; null for any other name.
@@ -649,6 +650,28 @@ pub fn serviceConflicts(arena: Allocator, services: []const Service, on: []const
         if (is_on and std.mem.eql(u8, sv.name, "hwclock"))
             try out.append(arena, .{ .a = n, .b = sv.name, .why = "Both set the clock: hwclock loads the hardware clock at boot and the NTP daemon then corrects it. Harmless if the hardware clock is right." });
     };
+    // Somebody has to be able to log in at the machine: a text console, or a graphical login.
+    {
+        var first_tty: ?[]const u8 = null;
+        var any_on = false;
+        for (services, on) |sv, is_on| {
+            if (ttyOf(sv.name) != null) {
+                if (first_tty == null) first_tty = sv.name;
+                if (is_on) any_on = true;
+            }
+            if (is_on and (std.mem.eql(u8, sv.name, "greetd") or std.mem.eql(u8, sv.name, "sddm"))) any_on = true;
+        }
+        if (first_tty) |f| if (!any_on)
+            try out.append(arena, .{ .a = f, .b = "every console", .why = "No text console (tty1 to tty12, dktty1 to dktty12) and no graphical login is switched on, so nobody could log in at this machine. Keep at least one." });
+    }
+    // The graphical login (greetd, sddm) runs on tty7: a text login there would fight it for the screen.
+    for (services, on) |sv, is_on| {
+        if (!is_on or !(std.mem.eql(u8, sv.name, "greetd") or std.mem.eql(u8, sv.name, "sddm"))) continue;
+        for (services, on) |other, other_on| {
+            if (other_on and (std.mem.eql(u8, other.name, "tty7") or std.mem.eql(u8, other.name, "dktty7")))
+                try out.append(arena, .{ .a = sv.name, .b = other.name, .why = "The graphical login runs on tty7, so a text login on tty7 would take the screen from it. Use tty8 to tty12 instead." });
+        }
+    }
     // One console can only run one login program: agetty (ttyN) or dkconsole (dkttyN), not both.
     for (services, on) |sv, is_on| {
         const t = ttyOf(sv.name) orelse continue;
@@ -662,21 +685,37 @@ pub fn serviceConflicts(arena: Allocator, services: []const Service, on: []const
     return out.items;
 }
 
-test "dkconsole: tty1 stays fixed and on, a dkttyN frees the other agetty ttyN, and both on the same console conflict" {
+test "every text console is a choice: both agetty and dkconsole on one console conflict, tty7 clashes with the graphical login, no console at all is a warning" {
     var st = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer st.deinit();
     const arena = st.allocator();
-    var svcs = [_]Service{
-        .{ .name = "dktty1" }, .{ .name = "dktty2" }, .{ .name = "tty1", .core = true }, .{ .name = "tty2", .core = true }, .{ .name = "tty3", .core = true },
-    };
-    markTtySwaps(&svcs);
-    try std.testing.expect(svcs[2].core and svcs[2].enabled and !svcs[3].core and svcs[4].core);
+    try std.testing.expect(serialTty("ttyS0") and !serialTty("tty1") and !serialTty("tty12") and !serialTty("dktty7"));
     // dkconsole on tty2 and agetty on tty1: fine. Both on tty1: a conflict.
+    const svcs = [_]Service{ .{ .name = "dktty1" }, .{ .name = "dktty2" }, .{ .name = "tty1" }, .{ .name = "tty2" }, .{ .name = "tty3" } };
     try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &svcs, &.{ false, true, true, false, true })).len);
     const c = try serviceConflicts(arena, &svcs, &.{ true, false, true, true, true });
     try std.testing.expectEqual(@as(usize, 1), c.len);
     try std.testing.expectEqualStrings("tty1", c[0].a);
     try std.testing.expectEqualStrings("dktty1", c[0].b);
+    // the graphical login is on tty7
+    const gui = [_]Service{ .{ .name = "greetd" }, .{ .name = "tty7" }, .{ .name = "tty8" } };
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &gui, &.{ true, false, true })).len);
+    const g = try serviceConflicts(arena, &gui, &.{ true, true, true });
+    try std.testing.expectEqual(@as(usize, 1), g.len);
+    try std.testing.expectEqualStrings("tty7", g[0].b);
+    // no text console on: a warning, unless a graphical login is
+    const none = try serviceConflicts(arena, &svcs, &.{ false, false, false, false, false });
+    try std.testing.expectEqual(@as(usize, 1), none.len);
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &gui, &.{ true, false, false })).len);
+}
+
+test "an older dinit-services starts tty1 from boot: it stays on and cannot be switched off" {
+    var svcs = [_]Service{ .{ .name = "tty1" }, .{ .name = "tty2" } };
+    markLegacyTty1(&svcs, "type = internal\ndepends-ms: tty1\nwaits-for.d: boot.d\n");
+    try std.testing.expect(svcs[0].enabled and svcs[0].core and !svcs[1].enabled and !svcs[1].core);
+    var newer = [_]Service{ .{ .name = "tty1" } };
+    markLegacyTty1(&newer, "type = internal\nwaits-for.d: boot.d\n");
+    try std.testing.expect(!newer[0].enabled and !newer[0].core);
 }
 
 test "conflicts: two NTP daemons, and an NTP daemon with hwclock" {
@@ -1245,13 +1284,12 @@ fn fixtureServices(arena: Allocator, v: ?json.Value) ![]const Service {
             .enabled = flag(o.get("enabled")),
             .in_usr = flag(o.get("in_usr")),
             .network = inList(&network_services, name),
-            .core = inList(&core_services, name) or std.mem.startsWith(u8, name, "tty"),
+            .core = inList(&core_services, name) or serialTty(name),
             .recommended = inList(&recommended_services, name),
             .missing_dep = str(o.get("missing_dep")),
             .preset = if (o.get("preset")) |x| flag(x) else null,
         });
     }
-    markTtySwaps(out.items);
     return out.items;
 }
 
@@ -1482,7 +1520,7 @@ pub fn live(arena: Allocator, io: Io) !Probe {
         .luks = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/30-luks") and hasProgram(arena, io, image, "dkinitramfs") and
             (existsIn(arena, io, image, "/usr/sbin/cryptsetup") or existsIn(arena, io, image, "/usr/bin/cryptsetup")),
         .initramfs = hasProgram(arena, io, image, "dkinitramfs"),
-        .text_boot = existsIn(arena, io, image, "/etc/dinit.d/text-boot"),
+        .text_boot = existsIn(arena, io, image, "/usr/lib/dinit.d/text-boot") or existsIn(arena, io, image, "/etc/dinit.d/text-boot"),
         .zfs = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs") and hasProgram(arena, io, image, "dkinitramfs") and
             existsIn(arena, io, image, "/usr/sbin/zpool") and hasZfsModule(arena, io, image, kernel),
         .net_ifaces = try readNetIfaces(arena, io),

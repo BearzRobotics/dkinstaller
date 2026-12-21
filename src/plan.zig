@@ -979,8 +979,8 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     for (layout.extra) |x| if (std.mem.eql(u8, x.mount.at, "/var") or std.mem.eql(u8, x.mount.at, "/var/log")) {
         try b.steps.append(arena, .{
             .desc = "Log the boot's mounting to /run, where a separate /var can't hide it",
-            .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "sed", "-i", "s|^logfile = /var/log/dinit-filesystems.log$|logfile = /run/dinit-filesystems.log|", target ++ "/etc/dinit.d/filesystems" }) } },
-            .when = .{ .exists = &.{target ++ "/etc/dinit.d/filesystems"} },
+            .action = .{ .command = .{ .argv = try arena.dupe([]const u8, &.{ "sh", "-c", "[ -f \"$2\" ] || cp \"$1\" \"$2\"; sed -i 's|^logfile = /var/log/dinit-filesystems.log$|logfile = /run/dinit-filesystems.log|' \"$2\"", "sh", target ++ "/usr/lib/dinit.d/filesystems", target ++ "/etc/dinit.d/filesystems" }) } },
+            .when = .{ .any_of = &.{ target ++ "/usr/lib/dinit.d/filesystems", target ++ "/etc/dinit.d/filesystems" } },
         });
         break;
     };
@@ -1366,8 +1366,9 @@ fn planSystemdBoot(b: *Builder, p: Probe, layout: Layout, disk: Disk) BuildError
 /// system was copied from, so the target has it exactly when the live one does).
 pub const setfiles_paths = [_][]const u8{ "/usr/sbin/setfiles", "/sbin/setfiles", "/usr/bin/setfiles", "/bin/setfiles" };
 pub const selinux_config = target ++ "/etc/selinux/config";
-/// The dinit service that loads the policy at boot.
-pub const selinux_service = target ++ "/etc/dinit.d/selinux";
+/// The dinit service that loads the policy at boot: dinit-services 1-r27 and later keep it in /usr/lib/dinit.d, older ones in /etc/dinit.d.
+pub const selinux_service = target ++ "/usr/lib/dinit.d/selinux";
+pub const selinux_service_etc = target ++ "/etc/dinit.d/selinux";
 pub const selinux_file_contexts = target ++ "/etc/selinux/targeted/contexts/files/file_contexts";
 
 /// SELinux: label the new root when the policy is installed in it. Fail-safe: a system
@@ -1401,14 +1402,14 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
     // the image has the policy but not the service.
     try b.steps.append(b.arena, .{
         .desc = "SELinux: start the selinux service at boot (it loads the policy)",
-        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "ln", "-sf", "../selinux", target ++ "/etc/dinit.d/boot.d/selinux" }) } },
-        .when = .{ .exists = &.{ selinux_config, selinux_file_contexts, selinux_service } },
+        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "ln", "-sf", "/usr/lib/dinit.d/selinux", target ++ "/etc/dinit.d/boot.d/selinux" }) } },
+        .when = .{ .exists = &.{ selinux_config, selinux_file_contexts }, .any_of = &.{ selinux_service, selinux_service_etc } },
         .soft = true,
     });
     try b.steps.append(b.arena, .{
         .desc = "SELinux: the image has the policy but no selinux service (dinit-services r17 or later), so nothing loads it at boot and the mode has no effect",
         .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{"false"}) } },
-        .when = .{ .exists = &policy, .none_of = &.{selinux_service} },
+        .when = .{ .exists = &policy, .none_of = &.{ selinux_service, selinux_service_etc } },
         .soft = true,
     });
     // Mount points of the target's own pseudo filesystems and the FAT ESP
@@ -3672,8 +3673,9 @@ test "SELinux: label step is conditional and never fatal; mode is written" {
     try expectSoft(r.plan, "SELinux", 6);
     try std.testing.expect(contains(out, "touch /run/dkrescue-install/target/.autorelabel"));
     // The policy is loaded by the image's selinux service: linked into boot.d, or a warning when the image lacks it.
-    try std.testing.expect(contains(out, "ln -sf ../selinux /run/dkrescue-install/target/etc/dinit.d/boot.d/selinux"));
-    try std.testing.expect(contains(out, "runs only if all of these exist: /run/dkrescue-install/target/etc/selinux/config /run/dkrescue-install/target/etc/selinux/targeted/contexts/files/file_contexts /run/dkrescue-install/target/etc/dinit.d/selinux"));
+    try std.testing.expect(contains(out, "ln -sf /usr/lib/dinit.d/selinux /run/dkrescue-install/target/etc/dinit.d/boot.d/selinux"));
+    try std.testing.expect(contains(out, "runs only if all of these exist: /run/dkrescue-install/target/etc/selinux/config /run/dkrescue-install/target/etc/selinux/targeted/contexts/files/file_contexts"));
+    try std.testing.expect(contains(out, "one of these exists: /run/dkrescue-install/target/usr/lib/dinit.d/selinux /run/dkrescue-install/target/etc/dinit.d/selinux"));
     try std.testing.expect(contains(out, "no selinux service (dinit-services r17 or later)"));
     // Enforcing is fail-safe: a failed or impossible labelling drops to permissive.
     try std.testing.expect(contains(out, "|| { sed -i "));

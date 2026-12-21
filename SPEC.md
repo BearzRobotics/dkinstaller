@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.19). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.20). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -647,9 +647,12 @@ session don't count; without that mount, the running system is read.
   it unless `allow_lockout` is set. A generated key doesn't count: its private
   half (no passphrase) exists only on the new system. An `[ssh]` section on an
   image without sshd is refused.
-- **Consoles.** dkconsole's `dktty1`..`dktty9` are optional swap-outs for the agetty
-  `tty1`..`tty9`. `tty1` is always on and fixed (the image's `boot` service starts it). Another `ttyN` is fixed unless the image has a `dkttyN`; both on the same console is a conflict (a warning,
-  nothing is unticked). agetty on one console and dkconsole on another is fine.
+- **Consoles.** dkconsole's `dktty1`..`dktty12` are optional swap-outs for the agetty
+  `tty1`..`tty12`. Every one is a choice in the services list; the image decides which start ticked
+  (the defaults: `tty1` agetty, `tty2`..`tty6` dkconsole, `tty7` the graphical login, the rest off). Both
+  agetty and dkconsole on the same console is a conflict, a text login on `tty7` clashes with greetd/sddm, and
+  no text console and no graphical login at all is a warning (nothing is unticked). Older images (dinit-services up to
+  1-r27) start `tty1` from the `boot` service itself, so there it stays on and fixed. `ttyS*` is not offered for switching off.
 - **SELinux.** NTP and the firewall are services, so they are chosen in the
   services list only (the answers file also has `ntp` and `firewall` keys).
   SELinux mode (`enforcing` is the installer's default, as in AlmaLinux; `permissive`,
