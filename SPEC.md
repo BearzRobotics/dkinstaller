@@ -487,9 +487,12 @@ NetworkManager has a connection file), **Manual: configure nothing, network
 services off**, **Manual: configure by hand now**, or **Skip** (nothing is
 written; the system's own default, DHCP on wired interfaces).
 
-- *Guided*: per interface (from `/sys/class/net`, not `lo`): DHCP,
-  static IPv4/IPv6 (`address/prefix`, gateway, validated) or disabled; DNS
-  servers and a search domain; WiFi (scan with `nmcli`, else `iw`; hidden
+- *Guided*: a list of the interfaces found (from `/sys/class/net`, not `lo`),
+  each with its current setting. Pick one to set only that one: DHCP,
+  static IPv4/IPv6 (`address/prefix`, gateway, validated), disabled, or back
+  to the default. Interfaces you don't pick get no setting. A separate
+  entry holds the DNS servers and search domain, and **Done** keeps it all.
+  Coming back to the screen shows what was chosen. WiFi, for a wireless interface (scan with `nmcli`, else `iw`; hidden
   network; passphrase typed in a password field; optional test connect on
   the live system). The format follows the stack in the image:
   NetworkManager keyfiles `dk-IFACE.nmconnection` / `wifi-SSID.nmconnection`

@@ -1433,11 +1433,14 @@ fn testWifi(ui: *Ui, wf: answers_mod.Wifi) []const u8 {
 }
 
 /// The network screens: how (guided, copy the live connection, manual, skip),
-/// then for guided: each wired interface, DNS, search domain, WiFi. Esc goes
-/// back a step; the first Esc leaves.
+/// then for guided a list of the interfaces found, to set up one at a time, and
+/// DNS. Esc goes back a step; the first Esc leaves.
 fn screenNetwork(ui: *Ui, p: *Probe, d: *Draft) !bool {
-    var net: answers_mod.Network = d.network orelse .{};
+    // Coming back keeps what was chosen before (guided only; the other modes have nothing to keep).
+    var net: answers_mod.Network = if (d.network) |n| (if (n.mode == .guided) n else .{}) else .{};
     var ifaces: std.ArrayList(answers_mod.Iface) = .empty;
+    try ifaces.appendSlice(ui.arena, net.ifaces);
+    var hub_cur: usize = 0;
     var step: usize = 0;
     while (true) {
         switch (step) {
@@ -1489,111 +1492,151 @@ fn screenNetwork(ui: *Ui, p: *Probe, d: *Draft) !bool {
                     },
                 }
             },
-            1 => { // wired interfaces
-                ifaces.clearRetainingCapacity();
-                var i: usize = 0;
-                var back = false;
+            else => {
+                // The hub: every interface found, with what it is set to. Pick one to change
+                // just that one. What was chosen stays (it is kept in `net`, and in the draft
+                // once you leave with Done), so coming back shows it again.
+                var items: std.ArrayList(Item) = .empty;
                 for (p.net_ifaces) |ifc| {
-                    if (ifc.wireless) continue;
-                    const items = [_]Item{
-                        .{ .label = "DHCP", .detail = "automatic (default)" },
-                        .{ .label = "Static", .detail = "address, gateway" },
-                        .{ .label = "Disabled", .detail = "not brought up" },
-                    };
-                    const pick = try menu(ui, ui.fmt("Interface {s}", .{ifc.name}), "How should this interface get its address?", &items, 0) orelse {
-                        back = true;
-                        break;
-                    };
-                    i += 1;
-                    if (pick == 0) {
-                        try ifaces.append(ui.arena, .{ .name = ifc.name, .kind = .dhcp });
-                    } else if (pick == 2) {
-                        try ifaces.append(ui.arena, .{ .name = ifc.name, .kind = .disabled });
-                    } else {
-                        const addr = try input(ui, ui.fmt("{s}: address", .{ifc.name}), "Address and prefix length, IPv4 or IPv6, for example 192.168.1.5/24.", "", .{ .validate = ipError }) orelse {
-                            back = true;
-                            break;
-                        };
-                        const gw = try input(ui, ui.fmt("{s}: gateway", .{ifc.name}), "Default gateway (same family as the address). Leave empty for none.", "", .{ .validate = optIpError }) orelse {
-                            back = true;
-                            break;
-                        };
-                        try ifaces.append(ui.arena, .{ .name = ifc.name, .kind = .static, .address = addr, .gateway = if (gw.len > 0) gw else null });
-                    }
+                    const label = if (ifc.wireless) ui.fmt("{s} (WiFi)", .{ifc.name}) else ifc.name;
+                    try items.append(ui.arena, .{ .label = label, .detail = ifaceSummary(ui, net, ifaces.items, ifc) });
                 }
-                if (back) {
+                const dns_idx = items.items.len;
+                const dns_detail = if (net.dns.len == 0 and net.search == null) "from DHCP" else ui.fmt("{s}{s}{s}", .{ try std.mem.join(ui.arena, " ", net.dns), if (net.dns.len > 0 and net.search != null) ", search " else if (net.search != null) "search " else "", net.search orelse "" });
+                try items.append(ui.arena, .{ .label = "DNS servers and search domain", .detail = dns_detail });
+                try items.append(ui.arena, .{ .label = "Done", .detail = "keep these settings" });
+                const prompt = if (p.net_ifaces.len == 0)
+                    "No network interface was found. Interfaces you don't list keep the system's default (DHCP)."
+                else
+                    "Pick an interface to set it up. Interfaces you don't touch keep the system's default (DHCP).";
+                const pick = try menu(ui, "Network interfaces", prompt, items.items, hub_cur) orelse {
                     step = 0;
                     continue;
-                }
-                net.ifaces = ifaces.items;
-                step = 2;
-            },
-            2 => {
-                const joined = try std.mem.join(ui.arena, " ", net.dns);
-                const v = try input(ui, "DNS servers", "DNS servers for these connections, IPv4 or IPv6, separated by spaces. Leave empty to take them from DHCP.", joined, .{ .validate = dnsError }) orelse {
-                    // With no wired interface, step 1 asks nothing and would come straight back.
-                    var any_wired = false;
-                    for (p.net_ifaces) |ifc| any_wired = any_wired or !ifc.wireless;
-                    step = if (any_wired) 1 else 0;
-                    continue;
                 };
-                var list: std.ArrayList([]const u8) = .empty;
-                var it = std.mem.tokenizeAny(u8, v, " \t,");
-                while (it.next()) |t| try list.append(ui.arena, t);
-                net.dns = list.items;
-                step = 3;
-            },
-            3 => {
-                const v = try input(ui, "Search domain", "DNS search domain. Leave empty for none.", net.search orelse "", .{ .validate = domainError }) orelse {
-                    step = 2;
-                    continue;
-                };
-                net.search = if (v.len == 0) null else v;
-                var any_wifi = false;
-                for (p.net_ifaces) |ifc| if (ifc.wireless) {
-                    any_wifi = true;
-                };
-                if (!any_wifi) {
-                    // Nothing to apply them to.
-                    if (net.ifaces.len == 0) net.dns = &.{};
+                hub_cur = pick;
+                if (pick == items.items.len - 1) {
+                    net.ifaces = ifaces.items;
+                    // DNS needs something to apply to.
+                    if (net.ifaces.len == 0 and net.wifi == null) {
+                        net.dns = &.{};
+                        net.search = null;
+                    }
                     d.network = net;
                     return true;
                 }
-                step = 4;
-            },
-            else => { // WiFi
-                var items: std.ArrayList(Item) = .empty;
-                try items.append(ui.arena, .{ .label = "No WiFi", .detail = "skip" });
-                try items.append(ui.arena, .{ .label = "Type the network name", .detail = "a hidden network, or one not listed" });
-                const found = try scanWifi(ui, p.*);
-                for (found) |n| try items.append(ui.arena, .{ .label = n });
-                const pick = try menu(ui, "WiFi", "Connect to a wireless network. Networks in range are listed when the live system can scan.", items.items, 0) orelse {
-                    step = 3;
+                if (pick == dns_idx) {
+                    const joined = try std.mem.join(ui.arena, " ", net.dns);
+                    const v = try input(ui, "DNS servers", "DNS servers for the interfaces you set up, IPv4 or IPv6, separated by spaces. Leave empty to take them from DHCP.", joined, .{ .validate = dnsError }) orelse continue;
+                    const sd = try input(ui, "Search domain", "DNS search domain. Leave empty for none.", net.search orelse "", .{ .validate = domainError }) orelse continue;
+                    var list: std.ArrayList([]const u8) = .empty;
+                    var it = std.mem.tokenizeAny(u8, v, " \t,");
+                    while (it.next()) |t| try list.append(ui.arena, t);
+                    net.dns = list.items;
+                    net.search = if (sd.len == 0) null else sd;
+                    if (list.items.len > 0 or net.search != null) {
+                        // Settings apply to interfaces that have a file; make sure something does.
+                        if (ifaces.items.len == 0 and net.wifi == null) {
+                            for (p.net_ifaces) |ifc| if (!ifc.wireless) try setIface(ui, &ifaces, .{ .name = ifc.name, .kind = .dhcp });
+                        }
+                    }
                     continue;
-                };
-                if (pick == 0) {
-                    net.wifi = null;
-                    if (net.ifaces.len == 0) net.dns = &.{};
-                    d.network = net;
-                    return true;
                 }
-                var hidden = false;
-                const ssid = if (pick == 1) blk: {
-                    hidden = true;
-                    break :blk try input(ui, "WiFi name", "The network name (SSID).", "", .{ .validate = ssidError }) orelse continue;
-                } else found[pick - 2];
-                const psk = try input(ui, ui.fmt("Passphrase for {s}", .{ssid}), "The WPA passphrase (8-63 characters). It is never shown or logged.", "", .{ .secret = true, .validate = pskError }) orelse continue;
-                if (pick != 1) hidden = (try yesNo(ui, "Hidden network", "Is this network hidden (does it not announce its name)?", "hidden", "visible", false)) orelse continue;
-                const wf: answers_mod.Wifi = .{ .ssid = ssid, .psk = psk, .hidden = hidden };
-                if (try yesNo(ui, "Test the connection", "Try to connect now, on the live system?", "test it", "skip the test", false) orelse false) {
-                    _ = try message(ui, "WiFi test", &.{testWifi(ui, wf)}, normal, "Enter: continue");
+                const ifc = p.net_ifaces[pick];
+                if (ifc.wireless) {
+                    try wifiScreen(ui, p, &net);
+                } else {
+                    try wiredScreen(ui, &ifaces, ifc.name);
                 }
-                net.wifi = wf;
-                d.network = net;
-                return true;
             },
         }
     }
+}
+
+/// What an interface is set to, for the hub.
+fn ifaceSummary(ui: *Ui, net: answers_mod.Network, ifaces: []const answers_mod.Iface, ifc: probe_mod.NetIface) []const u8 {
+    if (ifc.wireless) {
+        if (net.wifi) |w| return ui.fmt("WiFi: {s}", .{w.ssid});
+    }
+    for (ifaces) |c| if (std.mem.eql(u8, c.name, ifc.name)) return switch (c.kind) {
+        .dhcp => "DHCP",
+        .disabled => "disabled",
+        .static => ui.fmt("static {s}{s}{s}", .{ c.address orelse "?", if (c.gateway != null) " via " else "", c.gateway orelse "" }),
+    };
+    return if (ifc.wireless) "not set up" else "default (DHCP)";
+}
+
+/// Adds or replaces the entry for `new.name`.
+fn setIface(ui: *Ui, list: *std.ArrayList(answers_mod.Iface), new: answers_mod.Iface) !void {
+    for (list.items) |*c| if (std.mem.eql(u8, c.name, new.name)) {
+        c.* = new;
+        return;
+    };
+    try list.append(ui.arena, new);
+}
+
+fn dropIface(list: *std.ArrayList(answers_mod.Iface), name: []const u8) void {
+    for (list.items, 0..) |c, i| if (std.mem.eql(u8, c.name, name)) {
+        _ = list.orderedRemove(i);
+        return;
+    };
+}
+
+/// One wired interface: DHCP, static, disabled, or back to the default. Esc changes nothing.
+fn wiredScreen(ui: *Ui, ifaces: *std.ArrayList(answers_mod.Iface), name: []const u8) !void {
+    var cur: ?answers_mod.Iface = null;
+    for (ifaces.items) |c| if (std.mem.eql(u8, c.name, name)) {
+        cur = c;
+    };
+    const items = [_]Item{
+        .{ .label = "DHCP", .detail = "automatic" },
+        .{ .label = "Static", .detail = "address, gateway" },
+        .{ .label = "Disabled", .detail = "not brought up" },
+        .{ .label = "Default", .detail = "no setting of its own" },
+    };
+    const start: usize = if (cur) |c| switch (c.kind) {
+        .dhcp => 0,
+        .static => 1,
+        .disabled => 2,
+    } else 0;
+    const pick = try menu(ui, ui.fmt("Interface {s}", .{name}), "How should this interface get its address?", &items, start) orelse return;
+    switch (pick) {
+        0 => try setIface(ui, ifaces, .{ .name = name, .kind = .dhcp }),
+        2 => try setIface(ui, ifaces, .{ .name = name, .kind = .disabled }),
+        3 => dropIface(ifaces, name),
+        else => {
+            const old_addr = if (cur) |c| c.address orelse "" else "";
+            const old_gw = if (cur) |c| c.gateway orelse "" else "";
+            const addr = try input(ui, ui.fmt("{s}: address", .{name}), "Address and prefix length, IPv4 or IPv6, for example 192.168.1.5/24.", old_addr, .{ .validate = ipError }) orelse return;
+            const gw = try input(ui, ui.fmt("{s}: gateway", .{name}), "Default gateway (same family as the address). Leave empty for none.", old_gw, .{ .validate = optIpError }) orelse return;
+            try setIface(ui, ifaces, .{ .name = name, .kind = .static, .address = addr, .gateway = if (gw.len > 0) gw else null });
+        },
+    }
+}
+
+/// The WiFi network. Esc changes nothing.
+fn wifiScreen(ui: *Ui, p: *Probe, net: *answers_mod.Network) !void {
+    var items: std.ArrayList(Item) = .empty;
+    try items.append(ui.arena, .{ .label = "No WiFi", .detail = "remove the WiFi setting" });
+    try items.append(ui.arena, .{ .label = "Type the network name", .detail = "a hidden network, or one not listed" });
+    const found = try scanWifi(ui, p.*);
+    for (found) |n| try items.append(ui.arena, .{ .label = n });
+    const pick = try menu(ui, "WiFi", "Connect to a wireless network. Networks in range are listed when the live system can scan.", items.items, if (net.wifi == null) 0 else 1) orelse return;
+    if (pick == 0) {
+        net.wifi = null;
+        return;
+    }
+    var hidden = false;
+    const ssid = if (pick == 1) blk: {
+        hidden = true;
+        break :blk try input(ui, "WiFi name", "The network name (SSID).", if (net.wifi) |w| w.ssid else "", .{ .validate = ssidError }) orelse return;
+    } else found[pick - 2];
+    const psk = try input(ui, ui.fmt("Passphrase for {s}", .{ssid}), "The WPA passphrase (8-63 characters). It is never shown or logged.", "", .{ .secret = true, .validate = pskError }) orelse return;
+    if (pick != 1) hidden = (try yesNo(ui, "Hidden network", "Is this network hidden (does it not announce its name)?", "hidden", "visible", false)) orelse return;
+    const wf: answers_mod.Wifi = .{ .ssid = ssid, .psk = psk, .hidden = hidden };
+    if (try yesNo(ui, "Test the connection", "Try to connect now, on the live system?", "test it", "skip the test", false) orelse false) {
+        _ = try message(ui, "WiFi test", &.{testWifi(ui, wf)}, normal, "Enter: continue");
+    }
+    net.wifi = wf;
 }
 
 fn netService(name: []const u8) bool {
@@ -2566,6 +2609,33 @@ test "with only WiFi, Esc leaves the DNS screen and then the network screens" {
     defer ui.screen.deinit(gpa);
     var d: Draft = .{};
     try std.testing.expect(!try screenNetwork(&ui, &p, &d));
+}
+
+test "network hub: set up one interface of several, the others keep the default, and it is remembered" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    p.net_ifaces = &.{ .{ .name = "eth0" }, .{ .name = "eth1" } };
+    var keys: std.ArrayList(Key) = .empty;
+    // Guided; eth1; Static; address; no gateway; then Done (eth0, eth1, DNS, Done).
+    try keys.appendSlice(arena, &.{ .enter, .down, .enter, .down, .enter });
+    for ("10.0.0.5/24") |c| try keys.append(arena, .{ .char = c });
+    try keys.appendSlice(arena, &.{ .enter, .enter, .down, .down, .enter });
+    var ui = try testUi(gpa, arena, keys.items);
+    defer ui.screen.deinit(gpa);
+    var d: Draft = .{};
+    try std.testing.expect(try screenNetwork(&ui, &p, &d));
+    const n = d.network.?;
+    try std.testing.expectEqual(@as(usize, 1), n.ifaces.len);
+    try std.testing.expectEqualStrings("eth1", n.ifaces[0].name);
+    try std.testing.expectEqualStrings("10.0.0.5/24", n.ifaces[0].address.?);
+    // Back in the screen, the choice is still there: Guided, Done keeps it.
+    var ui2 = try testUi(gpa, arena, &[_]Key{ .enter, .down, .down, .down, .enter });
+    defer ui2.screen.deinit(gpa);
+    try std.testing.expect(try screenNetwork(&ui2, &p, &d));
+    try std.testing.expectEqual(@as(usize, 1), d.network.?.ifaces.len);
 }
 
 test "Ctrl-C at a failed soft step stops the install" {
