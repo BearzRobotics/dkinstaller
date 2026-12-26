@@ -127,7 +127,7 @@ def main():
         child.expect("READY> ")
 
     run("mkdir -p /mnt/seed && mount -o ro /dev/vdc /mnt/seed && cp /mnt/seed/dkrescue-install /usr/sbin/dkrescue-install && chmod +x /usr/sbin/dkrescue-install")
-    run("IF=$(ls /sys/class/net | grep -v '^lo$' | head -1); sed \"s/@IFACE@/$IF/\" /mnt/seed/answers.toml > /tmp/answers.toml; echo IFACE=$IF")
+    iface = re.search(r"IFACE=(\S+)", re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", run("IF=$(ls /sys/class/net | grep -v '^lo$' | head -1); sed \"s/@IFACE@/$IF/\" /mnt/seed/answers.toml > /tmp/answers.toml; echo IFACE=$IF"))).group(1)
     live_user = last_line(run("awk -F: '$3>=1000 && $3<60000 && $6 ~ /^\\/home\\// {print $1; exit}' /etc/passwd"))
     child.sendline("dkrescue-install --answers /tmp/answers.toml --yes-really-erase vda --repo /mnt/seed/repo 2>&1 | tee /tmp/install.out; echo EXIT=${PIPESTATUS[0]}")
     child.expect(r"EXIT=(\d+)", timeout=q.INSTALL_TIMEOUT)
@@ -151,7 +151,9 @@ def main():
     boot = run("ls /mnt/t/etc/dinit.d/boot.d")
     check("bluetoothd enabled, greetd disabled, firewalld disabled, chronyd enabled, sshd enabled",
           "bluetoothd" in boot and "greetd" not in boot and "firewalld" not in boot and "chronyd" in boot and "sshd" in boot, boot)
-    check("network services left as the image has them (guided)", "networkmanager" in boot, boot)
+    # The network stack of the image decides the format of the files (SPEC.md 5.9): the same test as the installer's.
+    nm_stack = has("test -x /mnt/t/usr/sbin/NetworkManager || test -x /mnt/t/usr/bin/NetworkManager")
+    check("network services left as the image has them (guided)", ("networkmanager" if nm_stack else "dhcpcd") in boot, boot)
     dropin = file("/etc/ssh/sshd_config.d/10-dkinstall.conf")
     check("sshd drop-in", "PermitRootLogin no" in dropin and "PasswordAuthentication no" in dropin, dropin)
     check("sshd_config includes the drop-in directory", "Include /etc/ssh/sshd_config.d/" in file("/etc/ssh/sshd_config"))
@@ -162,8 +164,17 @@ def main():
     stats = [l.split()[1:3] for l in owners.splitlines() if l.startswith("ST ")]
     check("authorized_keys: key, mode 600, owned by the user", KEY in ak and len(ids) == 1 and stats == [["700", ids[0]], ["600", ids[0]]], ak + owners)
     check("ssh host keys generated at install", has("test -f /mnt/t/etc/ssh/ssh_host_ed25519_key"))
-    nm = run("ls -l /mnt/t/etc/NetworkManager/system-connections/; cat /mnt/t/etc/NetworkManager/system-connections/dk-*.nmconnection")
-    check("NetworkManager connection: static, 0600", "address1=10.0.2.15/24,10.0.2.2" in nm and "-rw-------" in nm and "dns=10.0.2.3;" in nm, nm)
+    if nm_stack:
+        nm = run("ls -l /mnt/t/etc/NetworkManager/system-connections/; cat /mnt/t/etc/NetworkManager/system-connections/dk-*.nmconnection")
+        check("NetworkManager connection: static, 0600", "address1=10.0.2.15/24,10.0.2.2" in nm and "-rw-------" in nm and "dns=10.0.2.3;" in nm, nm)
+    else:
+        conf = file("/etc/dhcpcd.conf")
+        want = [f"interface {iface}", "static ip_address=10.0.2.15/24", "static routers=10.0.2.2",
+                "static domain_name_servers=10.0.2.3", "static domain_search=lab.test"]
+        # The block the installer appended: the lines come in this order after its marker.
+        block = conf.split("# Added by the installer.")[-1].splitlines()
+        lines = [l.strip() for l in block if l.strip()]
+        check("dhcpcd.conf: static address, router, DNS and search for the interface", "# Added by the installer." in conf and lines[:len(want)] == want, conf[-500:])
     check("log copied to the new system", has("test -s /mnt/t/var/log/fenriros-install.log"))
     check("live user gone", bool(live_user) and not has(f"grep '^{live_user}:' /mnt/t/etc/passwd"), live_user)
     skip("SELinux mode written to /etc/selinux/config", "this ISO has no /etc/selinux/config; the step is skipped as designed; needs the next ISO")
