@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.8). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.21). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -27,7 +27,7 @@ halfway, the log shows exactly where, and the rest can be finished by hand.
   `cfdisk`).
 - Copy the system exactly as it is on the disc, unaffected by anything done
   in the live session.
-- Set the hostname, root password, one user, timezone and console keymap.
+- Set the hostname, root password, the users, timezone and console keymap.
 - Install dklilo, with a working `dklilo.conf`.
 - Work on the kernel console at 80×24 with 16 colours, on dkde-console,
   and over a serial line.
@@ -36,13 +36,29 @@ halfway, the log shows exactly where, and the rest can be finished by hand.
 
 ### Non-goals (v1)
 
-- Installing alongside another operating system in free space
-  (**post-v1**: "use free space", and adding Windows to the boot menu).
-- Encrypted root, LVM or RAID as the install target.
+- Moving another system's partitions, or shrinking anything but NTFS (5.3.9), to make room.
+- LVM or RAID as the install target. (Encrypted root: only as in 5.3, "Encrypted root".)
 - A graphical installer.
-- Network installs. The install is offline: the system comes from the live medium, and extra packages (5.8) from the live medium or a mounted package repository (a disc or USB stick). Nothing is downloaded. (WiFi and DHCP settings written to the new system, 5.9, are configuration, not a download.)
+- Network installs. The system itself comes from the live medium. Extra packages and an upgrade (5.10) come from a mounted package repository (a disc or USB stick) or, only when the user chooses it and the live system is online, from the live system's own repositories. (WiFi and DHCP settings written to the new system, 5.9, are configuration, not a download.)
 
 ## 3. Constraints
+
+- **Windows is protected.** Before planning anything, the installer looks for NTFS, ReFS and BitLocker
+  volumes, Windows recovery and dynamic-disk partitions, and Windows Boot Manager on FAT partitions
+  (mounted read-only, on UEFI and BIOS). NTFS is not mounted, so an NTFS data disk counts too; a
+  Microsoft reserved partition alone does not. A plan that erases or formats any of these needs the
+  phrase `erase windows`, typed before the disk's name, or `[install] erase_windows = true` in an
+  answers file (also needed with `--yes-really-erase` and autoinstall). `cfdisk` is not covered: its
+  screen warns first. A BIOS install on chosen partitions that would keep any of them on the disk
+  getting the boot loader (which replaces that disk's startup code) is refused unless the phrase
+  `replace boot code` is typed, or `[install] replace_windows_boot_code = true` is set. When any of these stays on the computer, a screen before the final
+  confirmation explains Fast Startup, the clock, the BitLocker recovery key and backups (unattended
+  installs print it). With Secure Boot on, the checks screen says the installed system won't start.
+- **GRUB** enables os-prober (`GRUB_DISABLE_OS_PROBER=false`) and gets the live system's `/run/udev`,
+  read-only, while it is set up. os-prober looks at other partitions.
+- **Beside Windows** (5.3.6, since 0.0.9): neither the install nor either boot menu entry has been
+  tested with a real Windows.
+
 
 DKRescue's CONSTRAINTS.md applies, and these follow from it:
 
@@ -51,7 +67,7 @@ DKRescue's CONSTRAINTS.md applies, and these follow from it:
   screen (5.5) is confirmed by typing the disk's name.
 - **The live disc is never offered as a target,** nor is any disk with a
   mounted partition.
-- **Offline.** Everything comes from the live medium, or from a package repository medium the user has mounted (5.8).
+- **Offline by default.** The system comes from the live medium; packages from a repository medium the user has mounted (5.10). The network is used only when the user picks *Online repositories* (or `[packages] online = true`), and then only for apk.
 - **Static.** On musl, `dkrescue-install` is one statically linked binary.
 - **Runs on baseline x86-64**, like everything else on the disc.
 
@@ -146,7 +162,7 @@ free space for the installed system to use, rounded up to a whole GiB.
 
 ### 5.3 Partitioning
 
-Three choices:
+Four choices (the fourth is 5.3.6):
 
 - **Erase the disk and partition it automatically** (5.3.1)
 - **Partition by hand with `cfdisk`** (5.3.2)
@@ -161,8 +177,8 @@ Always GPT:
 | # | Size | Type | Filesystem | Mounted at |
 |---|---|---|---|---|
 | 1 | 1 MiB | BIOS boot (`21686148-6449-6E6F-744E-656564454649`) | none | |
-| 2 | 512 MiB | EFI System | FAT32, label `ESP` | `/boot/efi` |
-| 3 | the rest | Linux filesystem | ext4, label `dkrescue` | `/` |
+| 2 | 512 MiB | EFI System | FAT32, no label | `/boot/efi` |
+| 3 | the rest | Linux filesystem | ext4, no label | `/` |
 
 Partition 1 is created on **both** firmware types: it's where dklilo's
 stage 2 lives on BIOS machines, and it costs 1 MiB. Partition 2 is likewise
@@ -191,8 +207,16 @@ answers.
   filesystem, label) and asks which is **root**, and, on UEFI, which is
   the **EFI System Partition**. The ESP is preselected if exactly one
   partition has the EFI System type.
-- For each partition chosen, it asks whether to format it. Root is always
-  formatted, and the screen says so. Not formatting an existing ESP is the
+- For each partition chosen, it asks whether to format it. A root that holds
+  ext2, ext3, ext4, btrfs or XFS may be kept, files and all, and keeping is
+  preselected; the summary warns that the system is copied over what is there.
+  Otherwise it is formatted, and the filesystem is asked for only then (not
+  before the partition is chosen). In an answers file formatting stays the
+  default (`format_root = false` keeps). A kept root is refused with
+  systemd-boot (it moves `/boot` to the ESP), and, unless `/home` is separate,
+  checked read-only for the live user's folder (which the install would delete)
+  and, when an SSH key is set up, the new user's `.ssh`. Free space and XFS
+  features GRUB can't read are not checked. Not formatting an existing ESP is the
   default, so other systems' bootloaders on it are kept. An unformatted ESP
   must already hold a FAT filesystem.
 - **Checks,** with the reason shown when one fails:
@@ -212,6 +236,9 @@ answers.
   becomes one `sfdisk --part-type` step in the plan, shown in the summary
   like every other change, so it's written only after confirmation.
 - No partition is created, resized or deleted in this path.
+- **A shrunk Windows partition** (also in unused space): cfdisk's Resize changes the table only. Each partition's
+  NTFS boot sector is read, and one that records a larger filesystem than its partition stops the install, after
+  cfdisk and again in the plan, unless that partition is itself formatted.
 
 #### 5.3.4 Root filesystem (0.0.6)
 
@@ -223,14 +250,17 @@ and cannot be picked. A filesystem is available when all three checks pass:
    package. If one is missing the reason reads, for example, `the live disc is
    missing mkfs.btrfs (package btrfs-progs)`. The checks use `PATH` of the live
    system; the installer does not install packages.
-2. **The installed kernel can mount it without an initramfs.** The installer
-   reads the target's kernel config (`/boot/config-<kernel>`): `=y` means built
-   in. A filesystem that is only a module needs an initramfs, which installed
-   systems do not have yet (docs/initramfs.md in the dkbuild repository), so it is
-   shown as `needs an initramfs (not available yet)`. ZFS is never built in.
+2. **The installed system can mount it.** The installer reads the target's
+   kernel config (`/boot/config-<kernel>`): `=y` means built in. A filesystem
+   that is only a module needs an initramfs, so the image must have
+   `dkinitramfs`; the initramfs step is then required, and no boot entry is
+   written without it. ZFS has its own conditions ("ZFS root", below).
 3. **The chosen boot loader can read `/boot`.** dklilo reads ext2/3/4, btrfs
    and FAT but not XFS or ZFS; GRUB also reads XFS; under systemd-boot the
-   kernels are on the ESP, so any root works. The boot loader (`bootloader` in
+   kernels are on the ESP, so any root works. With dklilo, an XFS or ZFS root
+   gets a separate ext4 `/boot` (2 GiB): the installer makes it on the whole
+   disk and in unused space, and with existing partitions it is chosen on the
+   Mount points screen, which does not go on without it. The boot loader (`bootloader` in
    the answers file: `dklilo`, the default, `grub` or `systemd-boot`) is chosen
    on the screen before this one.
 
@@ -240,30 +270,42 @@ and cannot be picked. A filesystem is available when all three checks pass:
 | ext3 | `mkfs.ext3` | e2fsprogs | built in (the ext4 driver) | on root |
 | ext2 | `mkfs.ext2` | e2fsprogs | built in (the ext4 driver) | on root |
 | btrfs | `mkfs.btrfs` | btrfs-progs | built in from linux r4 (a module before) | on root |
-| XFS | `mkfs.xfs` | xfsprogs | built in from linux r4 | on root with GRUB, on the ESP with systemd-boot; not with dklilo |
-| ZFS | `zpool`, `zfs` | zfs | module (linux-lts only); needs an initramfs with ZFS | **not selectable yet** |
+| XFS | `mkfs.xfs` | xfsprogs | built in from linux r4 | on root with GRUB, on the ESP with systemd-boot, its own partition with dklilo |
+| ZFS | `zpool`, `zfs` | zfs | module; needs an initramfs with ZFS | its own partition (see "ZFS root") |
 | FAT32 | `mkfs.vfat` | dosfstools | built in | the ESP only (never the root) |
 
 `mkfs.vfat` (the ESP, 5.3.1) and `mkfs.ext4` are required programs, on every
-live disc. No layout has a separate `/boot` partition.
+live disc.
 
-Formatting: `mkfs.ext{2,3,4} -L <label> -U <uuid>`, `mkfs.btrfs -f -L <label> -U
-<uuid>`, `mkfs.xfs -f -L <label> -m uuid=<uuid>`. When GRUB is the boot loader, XFS is made
+Formatting: `mkfs.ext{2,3,4} -U <uuid>`, `mkfs.btrfs -f -U
+<uuid>`, `mkfs.xfs -f -m uuid=<uuid>`. When GRUB is the boot loader, XFS is made
 with `-i nrext64=0,exchange=0 -n parent=0` (since 0.0.7): GRUB 2.12 cannot read
 XFS with those features, which `mkfs.xfs` 7.x turns on by default. The fstab line carries the type
-and `0 0` as the fsck pass for btrfs, XFS and ZFS (`1 1` for ext2/3/4). With ZFS
-the installer would create the pool and dataset itself (`zpool create`, one
-`ROOT/fenriros` dataset, `bootfs`), set the hostid and write the cache file; that
-part is **not implemented** until the initramfs exists, which is why ZFS is
-listed but not selectable.
+and `0 0` as the fsck pass for btrfs, XFS and ZFS (`1 1` for ext2/3/4). With ZFS the root has no `fstab` line ("ZFS root", below).
 
 The choice is `root_fs` in the answers file (`ext4` by default) and a screen
 after the partitioning choice.
 
-#### 5.3.5 Mount points (manual partitioning only)
+#### 5.3.5 Mount points and other drives
 
 With existing partitions (also after `cfdisk`), a **Mount points** screen
-follows the partition choices. It adds partitions, from any disk but the live
+follows the partition choices. With the other layouts the same screen, named
+**Other drives**, follows the root filesystem when there is a partition it can
+offer: with a whole-disk install none of that disk's; with unused space, those
+on that disk are only kept. There `/boot` and options for `/` are not offered,
+a ZFS root has no `/home` dataset when a drive is mounted at `/home`, and the
+drives are not encrypted.
+
+A formatted data drive (not `/boot`, `/var`, `/opt`, `/root`, `/home` or `/tmp`)
+is given to the first user (`chown` of its top directory); a kept one is left as
+it is.
+
+A drive with no partitions is offered whole. Kept, its filesystem is mounted as
+it is; formatted, it first gets a GPT table with one partition. An NTFS
+filesystem can be kept (not formatted as NTFS), not on `/boot`, `/var`, `/opt`,
+`/root`, `/home` or `/tmp`. It goes into `fstab` as `ntfs3` with
+`defaults,noatime,nofail,uid=1000,umask=022` (the files belong to the first
+user), needs `nofail`, and the installer never mounts it. It adds partitions, from any disk but the live
 medium's, to the new system's `fstab`, and sets mount options for them and for
 `/`. `cfdisk` runs only on the target disk: other disks are partitioned
 beforehand. Answers file: `[partitions] root_options` and
@@ -291,6 +333,9 @@ beforehand. Answers file: `[partitions] root_options` and
   dklilo its kernel paths are relative to that partition, and `install-bios`
   gets `--config-partition`. The root filesystem choices are the same as
   without it.
+- Without typed options a mount gets `defaults,noatime`, plus `nofail` unless it
+  is at or under `/boot`, `/var`, `/opt`, `/root`, `/home` or `/tmp`. The screen
+  fills these in to be edited.
 - Options are a comma-separated list. The install mounts with them too (with
   `rw,exec,suid,dev` added), so that `subvol=` means the same during the install
   and after. Options that were typed are tried with a
@@ -307,20 +352,128 @@ beforehand. Answers file: `[partitions] root_options` and
   on other disks. With no typed confirmation (autoinstall,
   `--yes-really-erase`), formatting on another disk is refused.
 
+#### 5.3.8 What is removed from the new system
+
+After the copy and the extra packages, offline: `live-initramfs`, `dkinstaller`
+and `/etc/dkinstaller`, `rescue-tools` (the bundle; its tools stay),
+`cryptsetup-initramfs` unless the root is encrypted, and the boot loaders not
+chosen (GRUB keeps only this firmware's platform package; `efibootmgr` stays).
+A package named among the extra packages stays. The initramfs is made after.
+
+#### 5.3.7 Layout for system snapshots
+
+Made with dklilo on ZFS, wherever its pool is, or on btrfs when the whole disk
+is used and the live system has the `btrfs` program. The root can then be rolled back (by
+`dksysconf snapshot`, in the image) without losing home folders or logs.
+
+- `/boot` is its own ext4 partition (2 GiB), as with an encrypted root.
+- btrfs: subvolumes `@` (`/`, booted with `rootflags=subvol=@`), `@home`,
+  `@log` (`/var/log`), `@cache` (`/var/cache`) and `@snapshots`
+  (`/.snapshots`), each mounted from `fstab` by `subvol=`.
+- ZFS: `rpool/ROOT/fenriros` (`/`), `rpool/home`, `rpool/var` (not mounted),
+  `rpool/var/log` and `rpool/var/cache`.
+- Another drive mounted at one of these places takes it instead. Nothing can be
+  mounted at or under `/.snapshots`.
+- A "system snapshots" screen (`[install] system_snapshots`, default true).
+  Off, the layout is the same and `/etc/dksysconf/snapshots.toml` gets
+  `enabled = "no"`; on, no file is written.
+
+GRUB and systemd-boot keep the plain layout, as do btrfs in free space and on existing partitions.
+
+#### 5.3.6 Unused space (0.0.9)
+
+**Install into the unused space** adds a root partition to the disk (with dklilo on XFS or ZFS, a 2 GiB `/boot`
+before it) and changes
+nothing else in the table. For a computer that keeps Windows. Answers file:
+`partitioning = "free-space"`, with `[partitions] esp` as the only partition key.
+
+- UEFI and GPT only. The disk's EFI System Partition (FAT, at least 100 MiB) is
+  shared and never formatted. With several, the one holding Windows Boot Manager
+  is used; if that does not decide it, the choice is refused.
+- The new partition takes the largest 1 MiB aligned unused stretch
+  (`sfdisk --json`), which must be at least the minimum root size (8 GiB when
+  `rootfs.size` is unknown). It gets the lowest free number. Nothing is shrunk.
+- The table is dumped into the log first, then `sfdisk --append --wipe never
+  --wipe-partitions always`, which refuses a partition overlapping another.
+- systemd-boot needs an ESP of at least 256 MiB, because it keeps kernels there.
+- The advice screen for kept Windows (section 3) applies.
+
+#### 5.3.9 Shrink Windows to make room
+
+For a UEFI machine whose GPT disk Windows fills. Every NTFS partition is checked while probing, with commands that
+only read: the boot sector's size, `ntfs-3g.probe --readwrite` (hibernated, or not shut down cleanly) and
+`ntfsresize --info` (marked for checking, and the smallest size). Nothing is ever repaired: `ntfsfix` is not run.
+The user gives the GiB the new system gets; Windows keeps at least 4 GiB beyond its smallest size. Then the steps,
+any of which stops the install: the probe again, `ntfsresize --no-action`, `ntfsresize`, only then `sfdisk -N` with
+the new size (the start stays), `ntfsresize --info --force`, and the install into unused space (5.3.6). Needs
+`ntfsresize` and `ntfs-3g.probe` on the live disc (package `ntfs-3g`). Answers file: `partitioning = "free-space"`
+with `[partitions] shrink` and `shrink_gib`. BitLocker volumes are not shrunk.
+
+#### Encrypted root
+
+Offered after the keymap screen when the whole disk is used, the boot loader is
+dklilo, and the image has `cryptsetup`, `dkinitramfs` and the hook
+`/usr/lib/dkinitramfs/hooks/pre-mount.d/30-luks` (package
+`cryptsetup-initramfs`). Layout: BIOS boot, ESP, 2 GiB `/boot` (ext4, not
+encrypted: dklilo reads the kernel there), and the root in LUKS2.
+
+The screens load the chosen keymap on the live console (`loadkeys`) before
+asking for the passphrase, which is 8 to 128 printable ASCII characters. It
+goes to `cryptsetup` on stdin without a newline, never in a command line or the
+log. The initramfs step is then required, no boot entry is written without it,
+and every entry has `root = /dev/mapper/luks-UUID` and `rd.luks.uuid=UUID`.
+The mapper is closed at the end and after a failure. An answers file asks with
+`encrypt_public_key`: the passphrase is generated, encrypted to that SSH key
+with `age`, and only that form is written (docs/AUTOINSTALL.md). Free space, existing partitions, GRUB and systemd-boot are not
+supported yet.
+
+#### ZFS root
+
+Selectable when the boot loader is dklilo and the image
+has `zpool` and `zfs`, the module for its kernel, `dkinitramfs`, the hook
+`/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs` and the `zfs` service. The pool
+takes one partition and needs a separate `/boot`; it does not need the whole
+disk. With existing partitions the chosen root partition is wiped and becomes the
+pool (its type is not changed), `/boot` is chosen on the Mount points screen, and
+mount options for `/` are refused. Another partition holding a pool named `rpool`
+that the install leaves alone is refused, because the pool is imported by name.
+Whole-disk layout:
+BIOS boot, ESP, 2 GiB `/boot` (ext4), and a pool `rpool` (`ashift=12`, lz4,
+`acltype=posixacl`, `xattr=sa`, `relatime=on`) with `rpool/ROOT/fenriros` as `/`
+and `rpool/home` as `/home`. `/etc/hostid` is made in the new system before the
+initramfs, `fstab` has no line for `/`, the entries have
+`root = ZFS=rpool/ROOT/fenriros`, the `zfs` service is enabled, and the pool is
+exported at the end (also after a failure). Encryption is not offered with ZFS
+yet.
+
+A system that has no use for ZFS has `zfs` and `zfs-initramfs` removed (soft,
+before dksysconf and the initramfs): `zfs-kmod` is built for one kernel and holds
+kernel upgrades back. It stays when the root is ZFS, the `zfs` service or a
+`zfs*` package was asked for, or a partition that is kept holds a pool.
+
+#### Extra boot entries (dklilo)
+
+With `/usr/sbin/plymouthd` in the new system the default entry gets `splash`.
+`text_login_entry` (a question, default no, when the image has the `text-boot`
+service and greetd or sddm) adds "(text login)" with `nosplash fenriros.text`.
+
 ### 5.4 System settings
 
-One screen per item, each with a sensible default:
+One screen per item (the passwords and the users each take one screen, not one per field), each with a sensible default:
 
 | Setting | Default | Source of choices |
 |---|---|---|
 | Hostname | `dkrescue` | Checked against RFC 1123 hostname rules |
-| Root password | none (must be entered twice) | |
-| User name | none (must be entered) | Checked against `useradd`'s rules; `root` and names of existing accounts and groups are refused (the live user's is free: it is removed first) |
-| User password | none (must be entered twice) | |
+| Root password | none (must be entered twice) | One screen, two fields |
+| User | none (name and password must be entered) | One screen: name, password, confirmation and an *Administrator* box (ticked for the first user, unticked for added ones). The name is checked against `useradd`'s rules; `root`, names of existing accounts and groups, and names already used here are refused (the live user's is free: it is removed first) |
+| More users | none | A *Users* list after the first user: add another, change or remove one, or continue |
 | Timezone | `UTC` | `/usr/share/zoneinfo` |
 | Console keymap | `us` (the installer writes its keymap service even for this) | `/usr/share/keymaps` |
 
-The user goes into `wheel`, `video` and `render`. An empty root password
+Every user goes into the device groups (`video`, `render`, ...); only administrators go into `wheel`
+(sudo). The first user owns the ssh key and the `.ssh` directory. In an answers file the first user
+is `user`, `user_hash` and `user_admin` (default true); more users are `[[users]]` tables with `name`,
+`hash` and `admin` (default false). An empty root password
 isn't accepted: on an installed system, root is locked if the user prefers
 sudo only (**OPEN:** offer "lock root, use sudo" as a choice?).
 
@@ -347,7 +500,7 @@ area below a progress list. The steps, in order:
 1. **Partition and format** (automatic layout): `wipefs -a`, `sfdisk`,
    `udevadm settle` (when udevadm exists: udev removes and re-adds the
    partition nodes after `sfdisk`, and `mkfs` right after could find
-   `/dev/vda2` missing, as seen in QEMU), `mkfs.vfat -F 32 -n ESP`,
+   `/dev/vda2` missing, as seen in QEMU), `mkfs.vfat -F 32`,
    `mkfs.ext4 -L dkrescue`.
 2. **Mount** root at `/run/dkrescue-install/target`, and the ESP at
    `target/boot/efi`.
@@ -369,15 +522,26 @@ area below a progress list. The steps, in order:
    linked from `/etc/dinit.d/boot.d/keymap`, because lfs-dinit
    (dkrescue-12.3) has none. `/etc/machine-id` is removed if present; the first
    boot creates one.
-6. **Users:** `chpasswd -R <target>` for root; `useradd -R <target> -m -G
+6. **Users** (`/proc` is mounted in the target around `useradd`: the image's
+   libacl needs it to copy a file's permissions, and without it `useradd -m`
+   copies nothing after the first file and still exits 0; unless the home
+   directory may be a kept one, every file of `/etc/skel` is then compared with
+   the new home, and a difference is a warning): `chpasswd -R <target>` for root; `useradd -R <target> -m -G
    wheel,video,render -s /bin/bash <name>` and `chpasswd -R` for the user;
    `userdel -R <target> -r <live user>`, run **before** `useradd`, removes the live disc's user (read
    from the live `/etc/passwd`: the first login with uid 1000-59999 and a
    `/home/` directory; `rescue` on the rescue image, `live` on dkde).
 6a. **Live desktop login** (when the files exist; a failure stops the
-   install): `[initial_session]` is removed from `/etc/greetd/config.toml`,
-   and an image that had one also gets a plain `/etc/issue`; `nullok` is
-   taken out of `/etc/pam.d/greetd`.
+   install): `[initial_session]` is removed from `/etc/greetd/config.toml`, and
+   `nullok` is taken out of `/etc/pam.d/greetd`. `/etc/issue` is only
+   written from the image's own text: when the live system has
+   `/etc/dkinstaller/target-issue`, it is copied to the installed `/etc/issue`
+   after the packages (a soft step); without that file nothing is written and
+   the base-files default stays. An `issue.d` drop-in does not show.
+   Likewise `/etc/dkinstaller/target-repositories`, when the live system has it,
+   replaces `/etc/apk/repositories` before the extra packages step. After that
+   step `dksysconf --root TARGET run --all` runs (soft), when the live system
+   and the new one have `dksysconf`: before the initramfs and the labelling.
 7. **sudo:** `/etc/sudoers.d/00-wheel` is replaced with
    `%wheel ALL=(ALL:ALL) ALL`. The live disc's password-free policy says in
    its own comment that it must not reach an installed system; this is
@@ -392,7 +556,8 @@ area below a progress list. The steps, in order:
      target's `/boot`.
    - **UEFI:** `dklilo install-uefi --yes <esp-mountpoint>` (dklilo takes the mounted ESP
      directory and finds the device itself) creates the boot entry. If the
-     ESP has no `\EFI\BOOT\BOOTX64.EFI` yet, `--removable` is run too, so
+     ESP has no `\EFI\BOOT\BOOTX64.EFI` yet, `--removable` is run too, first
+     (a boot entry the firmware then refuses is only a warning), so
      firmware that loses its boot entries still finds dklilo. An existing
      `BOOTX64.EFI` (another system's) is never replaced. To know, the probe
      mounts each unmounted FAT partition read-only; one it can't check counts
@@ -400,9 +565,14 @@ area below a progress list. The steps, in order:
      systemd-boot the file on a kept ESP is saved and put back, and with
      read-only efivars that combination is refused.
    - **BIOS:** `dklilo install-bios --yes <disk>`.
+   - **Windows** that stays gets `other = windows` in `dklilo.conf`: on UEFI when
+     Windows Boot Manager is on any disk; on BIOS when the target disk is MBR with
+     NTFS and no UEFI loader.
+   - **GRUB** follows the same order. On UEFI, where only a boot entry can be
+     added, it needs `efibootmgr` on the live disc, or the plan is refused.
    - `dklilo check <target>/boot/dklilo.conf` must pass.
 9. **Finish:** SELinux mode and labelling (5.8), then the log is copied to the
-   target's `/var/log/dkrescue-install.log` (6.4, mode 0600), `sync`, unmount the ESP and root, and show "Installation
+   target's `/var/log/fenriros-install.log` (6.4, mode 0600), `sync`, unmount the ESP and root, and show "Installation
    complete" with the choice to reboot or return to the live system.
 
 ### 5.7 When a step fails
@@ -432,7 +602,13 @@ session don't count; without that mount, the running system is read.
 - **Services.** Every dinit service of the image with the first comment line
   (or `description =`) of its file as the label, ticked when linked in
   `/etc/dinit.d/boot.d`. Servers that listen on the network are marked.
-  Services needed to boot are shown but not switchable. A service whose
+  Services needed to boot are shown but not switchable. Services that work
+  against each other and are both ticked are drawn in red (the screen says so);
+  nothing is unticked. In an image with SELinux, the `selinux` service and the
+  SELinux mode are one setting: unticked means `disabled`, on the screens and
+  for `selinux` in `services.disable` (which refuses `permissive` or
+  `enforcing`). `services.d` defaults do not change it. `elogind-prepare`,
+  `selinux-dev` and `dkinstall-auto` are not listed. A service whose
   `depends-on`/`depends-ms`/`waits-for` names a service the image lacks
   (the dkde image's `cupsd` needs `avahi-daemon`) can't be enabled: dinit
   stops the boot with "could not load dependency" (seen in QEMU); the same
@@ -440,6 +616,21 @@ session don't count; without that mount, the running system is read.
   dkbuild's image step does: `ln -sfn ../NAME boot.d/NAME` (service in
   `/etc/dinit.d`) or `ln -sfn /usr/lib/dinit.d/NAME boot.d/NAME`; disabling
   removes the link. Only differences from the image become steps.
+- **Service defaults.** The image may ship `*.toml` drop-ins that say what
+  starts ticked, in `/usr/lib/dkinstaller/services.d/` (from packages) and
+  `/etc/dkinstaller/services.d/` (the image's own):
+
+      [services]
+      enable  = ["dktty2"]
+      disable = ["tty2"]
+
+  They are read in that order, by file name within each directory, and a later
+  file wins. Over them come the user's ticks or the answers file; unattended
+  installs get the defaults too. Ignored: a name the image has no service for,
+  switching off a needed service, and switching on one with a missing
+  dependency (a `ttyN` then stays on if its `dkttyN` can't be). A file that
+  does not parse is skipped whole, with a warning during the install. With no
+  drop-ins, `boot.d` alone decides.
 - **SSH.** Only when sshd is ticked in the services list (which is where it
   is switched on or off; the screens don't ask again): root login (`no` default, `prohibit-password`,
   `yes`), password login, and a key for the new user: pasted, read from a
@@ -456,24 +647,47 @@ session don't count; without that mount, the running system is read.
   it unless `allow_lockout` is set. A generated key doesn't count: its private
   half (no passphrase) exists only on the new system. An `[ssh]` section on an
   image without sshd is refused.
+- **Consoles.** dkconsole's `dktty1`..`dktty12` are optional swap-outs for the agetty
+  `tty1`..`tty12`. Every one is a choice in the services list; the image decides which start ticked
+  (the defaults: `tty1` agetty, `tty2`..`tty6` dkconsole, `tty7` the graphical login, the rest off). Both
+  agetty and dkconsole on the same console is a conflict, a text login on `tty7` clashes with greetd/sddm, and
+  no text console and no graphical login at all is a warning (nothing is unticked). Older images (dinit-services up to
+  1-r27) start `tty1` from the `boot` service itself, so there it stays on and fixed. `ttyS*` is not offered for switching off.
 - **SELinux.** NTP and the firewall are services, so they are chosen in the
   services list only (the answers file also has `ntp` and `firewall` keys).
-  SELinux mode (`permissive` default, `enforcing`,
-  `disabled`: `SELINUX=` in `/etc/selinux/config`, with `sed`).
+  SELinux mode (`enforcing` is the installer's default, as in AlmaLinux; `permissive`,
+  `disabled`, or "as the image has it" (answers file without the key): `SELINUX=` in `/etc/selinux/config`, with `sed`).
 - **Timezone** must be a file in the image's `/usr/share/zoneinfo` when it
-  has one, for the screens and answers files alike. **Hostname** is followed by an optional **domain**;
+  has one, for the screens and answers files alike. The screen is a list of the image's
+  zones with a scroll bar: typing narrows it (`new york` finds `America/New_York`), Enter picks. Without zoneinfo it is a
+  text field. **Hostname** is followed by an optional **domain**;
   `/etc/hosts` gets `host.domain host`.
 
 SELinux labelling: when `/etc/selinux/config` and
 `/etc/selinux/targeted/contexts/files/file_contexts` exist in the new system
 and `setfiles` exists, the last steps run `setfiles -F -r TARGET -e ... 
-file_contexts TARGET` (skipping `/proc /sys /dev /run /tmp` and the ESP).
+file_contexts TARGET` (skipping `/proc /sys /dev /run` and the ESP). `setfiles` does not cross into
+another filesystem, so every other one mounted there (a separate `/boot` or
+`/home`, the ZFS `/home` dataset) is named after `TARGET`.
 With the policy but no `setfiles`, the installer writes `/.autorelabel`.
 Without the policy the steps are skipped silently (the dry run says they run
 only if the policy exists). A labelling failure is a warning, never an
-error: the system boots permissive. The kernel command line is not touched
-(SELinux is the kernel's default security module; `/etc/selinux/config`
-decides the mode).
+error. When the mode is enforcing it is also fail-safe: if `setfiles` fails, or
+the policy is there but `setfiles` is not, the installer writes
+`SELINUX=permissive` (and `/.autorelabel`) so the system does not boot
+enforcing with unlabelled files. The default boot entry's command line is not
+touched (SELinux is the kernel's default security module;
+`/etc/selinux/config` decides the mode). With dklilo, an image with SELinux also
+gets a "(SELinux permissive)" menu entry that adds `enforcing=0`.
+
+Something has to load the policy at boot, or the mode has no effect (the
+installed system boots with SELinux disabled). The image does that with the
+dinit `selinux` service (`load_policy -i`, dinit-services r17 or later) and, before init, a dkinitramfs
+post-mount hook. When the image has the policy and that service, the installer
+links it into `/etc/dinit.d/boot.d/`; the service is never listed on the services
+screen. When the image has the policy but no `selinux` service, a soft step
+warns at the end that nothing loads the policy. The initramfs is regenerated
+after the packages and the policy are installed, before the SELinux finish steps.
 
 Steps can be **conditional** (they run only if paths exist when reached) and
 **soft** (a failure is logged and shown as a warning at the end; the screens
@@ -547,8 +761,14 @@ an error if it is missing or has no layout), else the first of
 that has the layout. If none is mounted, the *Package repository* screen
 lists block devices (iso9660, vfat, ext4, exfat; not the target disk, not
 the live medium, not mounted) and mounts the chosen one read-only at
-`/mnt/cdrom`. The *Additional packages* screen ticks sets, or takes
-package names when the medium has no set list, and asks whether to keep
+`/mnt/cdrom`. The *Package source* screen also offers *Online repositories* when the live
+system has a default route: apk then uses the live `/etc/apk/repositories` and
+`/etc/apk/keys` (`[packages] online = true`; nothing is kept). The *Packages and
+upgrade* screen ticks sets, takes other package names, and ticks *Upgrade the
+installed system* (`[packages] upgrade = true`): `apk upgrade` runs before the
+add, before the initramfs and boot loader, and a step then keeps the kernel's
+file names the boot loader was planned with (a copy of the new image and a link for
+its modules) if the upgrade changed the kernel. It asks whether to keep
 the repository: if so a commented-out line is appended to the new
 system's `/etc/apk/repositories` with an explanation. The step runs after
 the system copy and before the bootloader:
@@ -635,7 +855,7 @@ missing one makes that filesystem unavailable instead of stopping the installer.
 
 Everything (each step, its command line, its output and exit code) goes to
 `/run/dkrescue-install/install.log` while installing, and is copied to the
-target's `/var/log/dkrescue-install.log` at the end. Both are mode 0600.
+target's `/var/log/fenriros-install.log` at the end. Both are mode 0600.
 Passwords never appear
 in the log or on screen: they're passed to `chpasswd` on its standard input.
 

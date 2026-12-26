@@ -74,8 +74,8 @@ pub const FstabEntry = struct {
 pub fn fstabWith(arena: Allocator, root_fs: fs_mod.Fs, root_uuid: []const u8, root_options: ?[]const u8, extra: []const FstabEntry, esp_uuid: ?[]const u8, esp_at: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     const fi = fs_mod.info(root_fs);
-    const root = try std.fmt.allocPrint(arena, "UUID={s}  /          {s}  {s}    {d} {d}\n", .{ root_uuid, fi.fstab_type, root_options orelse fi.fstab_options, fi.fsck_pass, fi.fsck_pass });
-    try out.appendSlice(arena, root);
+    // A ZFS root is named on the kernel command line and mounted by the initramfs: no line.
+    if (root_fs != .zfs) try out.appendSlice(arena, try std.fmt.allocPrint(arena, "UUID={s}  /          {s}  {s}    {d} {d}\n", .{ root_uuid, fi.fstab_type, root_options orelse fi.fstab_options, fi.fsck_pass, fi.fsck_pass }));
     for (extra) |e| {
         try out.appendSlice(arena, try std.fmt.allocPrint(arena, "UUID={s}  {s}  {s}  {s}  0 {d}\n", .{ e.uuid, e.at, e.fstype, e.options, e.pass }));
     }
@@ -88,23 +88,26 @@ pub fn fstabWith(arena: Allocator, root_fs: fs_mod.Fs, root_uuid: []const u8, ro
     return out.items;
 }
 
-/// `/etc/default/grub.d/50-dkrescue-install.cfg`: the kernel has no initramfs, so it can only
-/// find the root by `root=/dev/...` or `root=PARTUUID=`; GRUB's default `root=UUID=` would not boot.
+/// `/etc/default/grub.d/50-dkrescue-install.cfg`: the root is given as `root=PARTUUID=` (which boots with
+/// or without an initramfs; `update-grub` adds `initrd.img-*` itself) and `rootwait` for slow disks.
 pub const grub_dropin =
-    \\# Written by dkrescue-install. The installed kernel has no initramfs, which is what turns a
-    \\# root=UUID=... into a device, so the kernel is given root=PARTUUID=... instead.
+    \\# Written by dkrescue-install. The kernel is given root=PARTUUID=..., which it resolves with or
+    \\# without an initramfs, and waits (rootwait) for a slow or USB disk to appear.
     \\GRUB_DISABLE_LINUX_UUID=true
     \\GRUB_DISABLE_LINUX_PARTUUID=false
+    \\GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX rootwait"
+    \\# Let update-grub run os-prober, which adds other installed systems to the menu.
+    \\GRUB_DISABLE_OS_PROBER=false
     \\
 ;
 
 /// `/etc/default/systemd-boot`: `gen-systemd-boot` writes root=UUID=...; a later root= on the
-/// command line wins, so the PARTUUID given here (which the kernel can resolve without an initramfs) is used.
+/// command line wins, so the PARTUUID given here (which works with or without an initramfs) is used.
 pub fn systemdBootDefaults(arena: Allocator, root_partuuid: []const u8) ![]u8 {
     return std.fmt.allocPrint(arena,
-        \\# Written by dkrescue-install. No initramfs: the kernel resolves root=PARTUUID, not root=UUID;
+        \\# Written by dkrescue-install. root=PARTUUID works with or without an initramfs;
         \\# the last root= on the command line is the one used.
-        \\SD_BOOT_CMDLINE="root=PARTUUID={s} quiet"
+        \\SD_BOOT_CMDLINE="root=PARTUUID={s} rootwait quiet"
         \\
     , .{root_partuuid});
 }
@@ -131,44 +134,84 @@ pub fn hosts(arena: Allocator, hostname: []const u8, domain: ?[]const u8) ![]u8 
 /// `/etc/sudoers.d/00-wheel`.
 pub const sudoers_wheel = "%wheel ALL=(ALL:ALL) ALL\n";
 
+/// kbd's Ctrl+AltGr+F1..F12 console switch (kbd r15). Loaded after the layout, which it only adds to; safe
+/// for AltGr layouts, unlike ralt-is-alt.map. The service names it only when it is on the system.
+pub const fn_map = "/usr/share/keymaps/fenriros/ctrl-altgr-fn.map";
+
 /// `/etc/dinit.d/keymap`: loads the console keymap at boot. lfs-dinit
 /// (dkrescue-12.3) loads none itself, so the installer adds this service;
 /// `boot.d/keymap` links to it. It is in `boot.d` (waits-for), so a failure
 /// here never stops the boot.
-pub fn keymapService(arena: Allocator, keymap: []const u8) ![]u8 {
+pub fn keymapService(arena: Allocator, keymap: []const u8, with_fn_map: bool) ![]u8 {
     return std.fmt.allocPrint(arena,
         \\# Loads the console keymap chosen at install time (dkrescue-install).
         \\
         \\type = scripted
-        \\command = /usr/bin/loadkeys -q {s}
+        \\command = /usr/bin/loadkeys -q {s}{s}
         \\restart = false
         \\
         \\depends-on: rcboot
         \\
-    , .{keymap});
+    , .{ keymap, if (with_fn_map) " " ++ fn_map else "" });
 }
 
+/// CPU microcode (the cpu-microcode package, x86_64), early-loaded ahead of any other initrd.
+pub const microcode_img = "/boot/microcode.img";
+
+/// What the installed system is called in the boot menu.
+pub const product_name = "FenrirOS";
+
+/// What goes into `/boot/dklilo.conf`.
+pub const Boot = struct {
+    /// The kernel's file name under `/boot`.
+    kernel: []const u8,
+    /// The value of `root =`: `PARTUUID=...`, or the opened mapper of an encrypted root.
+    root: []const u8,
+    /// Kernel arguments every entry needs to find the root, each with a leading space.
+    root_args: []const u8 = "",
+    /// /boot is its own partition. Paths are relative to the filesystem the file is on, so there the files are at
+    /// the top.
+    separate_boot: bool = false,
+    /// Add an entry that starts Windows. dklilo finds it itself.
+    windows: bool = false,
+    microcode: bool = false,
+    /// File name of the kernel's initramfs under `/boot` (`initrd.img-X`), when it has one.
+    initrd: ?[]const u8 = null,
+    /// Add an entry that boots permissive, for a system that does not come up enforcing.
+    selinux: bool = false,
+    /// Add an entry that stops at a text login (the image's `text-boot` service).
+    text_login: bool = false,
+};
+
 /// `/boot/dklilo.conf`, in dklilo's syntax (docs/dklilo.conf.5.md): `image`
-/// starts an entry, `label`, `root` and `append` belong to it. `kernel` is
-/// the file name found under `/boot`.
-/// `separate_boot`: /boot is its own partition. Paths are relative to the filesystem the file is
-/// on, so there the kernel is at the top.
-pub fn dkliloConf(arena: Allocator, kernel: []const u8, root_partuuid: []const u8, separate_boot: bool) ![]u8 {
-    return std.fmt.allocPrint(arena,
-        \\timeout = 50
-        \\default = dkrescue
-        \\
-        \\image = {[d]s}/{[k]s}
-        \\    label = dkrescue
-        \\    root = PARTUUID={[r]s}
-        \\    append = "ro quiet"
-        \\
-        \\image = {[d]s}/{[k]s}
-        \\    label = dkrescue-safe
-        \\    root = PARTUUID={[r]s}
-        \\    append = "ro nomodeset"
-        \\
-    , .{ .k = kernel, .r = root_partuuid, .d = if (separate_boot) "" else "/boot" });
+/// starts an entry, `label`, `root` and `append` belong to it.
+pub fn dkliloConf(arena: Allocator, b: Boot) ![]u8 {
+    const dir: []const u8 = if (b.separate_boot) "" else "/boot";
+    var initrds: []const u8 = if (b.microcode) try std.fmt.allocPrint(arena, "    initrd = {s}/{s}\n", .{ dir, std.fs.path.basename(microcode_img) }) else "";
+    if (b.initrd) |i| initrds = try std.fmt.allocPrint(arena, "{s}    initrd = {s}/{s}\n", .{ initrds, dir, i });
+
+    const Entry = struct { suffix: []const u8, mode: []const u8, on: bool };
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "timeout = 50\ndefault = " ++ product_name ++ "\n");
+    for ([_]Entry{
+        // The default entry ends in `quiet`: the splash step looks for that.
+        .{ .suffix = "", .mode = "quiet", .on = true },
+        .{ .suffix = " (safe mode)", .mode = "nomodeset", .on = true },
+        .{ .suffix = " (SELinux permissive)", .mode = "enforcing=0", .on = b.selinux },
+        .{ .suffix = " (text login)", .mode = "nosplash fenriros.text", .on = b.text_login },
+    }) |e| {
+        if (!e.on) continue;
+        try out.appendSlice(arena, try std.fmt.allocPrint(arena,
+            \\
+            \\image = {s}/{s}
+            \\    label = {s}{s}
+            \\    root = {s}
+            \\{s}    append = "ro rootwait{s} {s}"
+            \\
+        , .{ dir, b.kernel, product_name, e.suffix, b.root, initrds, b.root_args, e.mode }));
+    }
+    if (b.windows) try out.appendSlice(arena, "\nother = windows\n    label = Windows\n");
+    return out.items;
 }
 
 /// The `sfdisk` script for the automatic layout (SPEC.md 5.3.1).
@@ -185,6 +228,28 @@ pub fn sfdiskScript(arena: Allocator, ids: Ids) ![]u8 {
         guid_bios_boot, ids.bios_partuuid,
         guid_esp,       ids.esp_partuuid,
         guid_linux,     ids.root_partuuid,
+    });
+}
+
+/// The partition type OpenZFS uses ("Solaris root").
+pub const guid_zfs = "6a85cf4d-1dd2-11b2-99a6-080020736631";
+
+/// The automatic layout for an encrypted or ZFS root: as `sfdiskScript`, with an ext4 /boot before the root.
+pub fn sfdiskScriptWithBoot(arena: Allocator, ids: Ids, boot_partuuid: []const u8, root_type: []const u8) ![]u8 {
+    return std.fmt.allocPrint(arena,
+        \\label: gpt
+        \\first-lba: 2048
+        \\
+        \\size=1MiB, type={s}, uuid={s}
+        \\size=512MiB, type={s}, uuid={s}
+        \\size=2GiB, type={s}, uuid={s}
+        \\type={s}, uuid={s}
+        \\
+    , .{
+        guid_bios_boot, ids.bios_partuuid,
+        guid_esp,       ids.esp_partuuid,
+        guid_linux,     boot_partuuid,
+        root_type,      ids.root_partuuid,
     });
 }
 
@@ -226,15 +291,46 @@ test "sfdisk script and partition paths" {
 test "keymap service" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const t = try keymapService(arena.allocator(), "de");
+    const t = try keymapService(arena.allocator(), "de", false);
     try std.testing.expect(std.mem.indexOf(u8, t, "command = /usr/bin/loadkeys -q de\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "depends-on: rcboot") != null);
+    const m = try keymapService(arena.allocator(), "de", true);
+    try std.testing.expect(std.mem.indexOf(u8, m, "command = /usr/bin/loadkeys -q de /usr/share/keymaps/fenriros/ctrl-altgr-fn.map\n") != null);
+}
+
+test "dklilo.conf: an image with SELinux gets a permissive entry" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const s = try dkliloConf(st.allocator(), .{ .kernel = "k", .root = "PARTUUID=abc", .windows = true, .microcode = true, .initrd = "initrd.img-k", .selinux = true });
+    try std.testing.expect(std.mem.indexOf(u8, s, "    label = FenrirOS (SELinux permissive)\n    root = PARTUUID=abc\n    initrd = /boot/microcode.img\n    initrd = /boot/initrd.img-k\n    append = \"ro rootwait enforcing=0\"\n\nother = windows\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "default = FenrirOS\n") != null);
+}
+
+test "dklilo.conf: encrypted root, separate /boot and a text login entry" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const s = try dkliloConf(st.allocator(), .{ .kernel = "k", .root = "/dev/mapper/luks-u", .root_args = " rd.luks.uuid=u", .separate_boot = true, .microcode = true, .initrd = "initrd.img-k", .text_login = true });
+    try std.testing.expect(std.mem.indexOf(u8, s, "image = /k\n    label = FenrirOS\n    root = /dev/mapper/luks-u\n    initrd = /microcode.img\n    initrd = /initrd.img-k\n    append = \"ro rootwait rd.luks.uuid=u quiet\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "label = FenrirOS (text login)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "append = \"ro rootwait rd.luks.uuid=u nosplash fenriros.text\"") != null);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, s, "rd.luks.uuid=u"));
 }
 
 test "dklilo.conf" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const s = try dkliloConf(arena_state.allocator(), "vmlinuz-6.12", "abc", false);
+    const s = try dkliloConf(arena_state.allocator(), .{ .kernel = "vmlinuz-6.12", .root = "PARTUUID=abc" });
+    try std.testing.expect(std.mem.indexOf(u8, s, "other") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "default = FenrirOS\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "label = FenrirOS (safe mode)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "label = dkrescue") == null);
+    const mc = try dkliloConf(arena_state.allocator(), .{ .kernel = "k", .root = "PARTUUID=abc", .microcode = true, .initrd = "initrd.img-k" });
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mc, "    initrd = /boot/microcode.img\n"));
+    try std.testing.expect(std.mem.indexOf(u8, s, "initrd") == null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mc, "    initrd = /boot/initrd.img-k\n"));
+    try std.testing.expect(std.mem.indexOf(u8, mc, "microcode.img\n    initrd = /boot/initrd.img-k") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, s, "ro rootwait "));
+    try std.testing.expect(std.mem.endsWith(u8, try dkliloConf(arena_state.allocator(), .{ .kernel = "k", .root = "PARTUUID=abc", .windows = true }), "\"ro rootwait nomodeset\"\n\nother = windows\n    label = Windows\n"));
     try std.testing.expect(std.mem.indexOf(u8, s, "image = /boot/vmlinuz-6.12") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "root = PARTUUID=abc") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "nomodeset") != null);

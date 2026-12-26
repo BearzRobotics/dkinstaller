@@ -1,0 +1,5 @@
+# Documentation audit prompt
+
+Perform a comprehensive documentation audit and carry out the necessary changes, not merely a plan. Read `DOCUMENTATION.md`, `docs/manpages/template.md` and applicable agent instructions. Treat existing docs as potentially incomplete. Inspect implementation, argument parsers, configuration, public APIs, errors, tests and platform behavior. Inventory public functionality and compare it against help and manuals. Correct omissions, superficial descriptions, incorrect defaults, syntax, restrictions, examples, configuration, troubleshooting and recovery. Add ASCII diagrams where useful. Preserve accurate content. Build and verify help and representative examples safely where possible. Do not change program behavior merely to match documentation. Report implementation defects separately.
+
+At completion report files reviewed and changed, undocumented functionality discovered, inaccuracies corrected, help improvements, checks performed with evidence, and unresolved issues or verification limitations. Apply the Definition of Done in `DOCUMENTATION.md`.

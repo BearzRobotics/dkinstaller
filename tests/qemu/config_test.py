@@ -158,7 +158,7 @@ def main():
     check("ssh host keys generated at install", has("test -f /mnt/t/etc/ssh/ssh_host_ed25519_key"))
     nm = run("ls -l /mnt/t/etc/NetworkManager/system-connections/; cat /mnt/t/etc/NetworkManager/system-connections/dk-*.nmconnection")
     check("NetworkManager connection: static, 0600", "address1=10.0.2.15/24,10.0.2.2" in nm and "-rw-------" in nm and "dns=10.0.2.3;" in nm, nm)
-    check("log copied to the new system", has("test -s /mnt/t/var/log/dkrescue-install.log"))
+    check("log copied to the new system", has("test -s /mnt/t/var/log/fenriros-install.log"))
     check("live user gone", bool(live_user) and not has(f"grep '^{live_user}:' /mnt/t/etc/passwd"), live_user)
     skip("SELinux mode written to /etc/selinux/config", "this ISO has no /etc/selinux/config; the step is skipped as designed; needs the next ISO")
     check("no stray .autorelabel without policy", not has("test -e /mnt/t/.autorelabel"))

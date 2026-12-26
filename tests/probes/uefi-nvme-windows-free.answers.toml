@@ -1,0 +1,13 @@
+# A Windows 11 layout with unused space: install beside it.
+[install]
+disk = "nvme0n1"
+partitioning = "free-space"
+bootloader = "grub"
+
+[system]
+hostname = "dkrescue"
+root_hash = "$6$saltsalt$rootrootrootroot"
+user = "dakota"
+user_hash = "$6$saltsalt$useruseruseruser"
+timezone = "Europe/Berlin"
+keymap = "us"

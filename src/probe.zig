@@ -7,6 +7,9 @@
 const std = @import("std");
 const fs_mod = @import("fs.zig");
 const bl_mod = @import("bootloader.zig");
+const windows = @import("windows.zig");
+const answers_mod = @import("answers.zig");
+const secure_boot_var = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = std.json;
@@ -33,6 +36,50 @@ pub const Partition = struct {
     /// Whether `\EFI\BOOT\BOOTX64.EFI` exists on this partition. Null when
     /// unknown (not an ESP, or not looked at); the plan then assumes it does.
     has_bootx64: ?bool = null,
+    /// Whether Windows Boot Manager is on this FAT partition. Null when not looked at.
+    has_windows_loader: ?bool = null,
+    /// The size an NTFS filesystem here says it has, from its boot sector. Null when there is none.
+    ntfs_bytes: ?u64 = null,
+    /// What `ntfsresize --info` says that filesystem could be shrunk to, in bytes.
+    ntfs_min: ?u64 = null,
+    /// Why that NTFS is not safe to change.
+    ntfs_problem: ?NtfsProblem = null,
+    /// First sector, on a GPT disk.
+    start: ?u64 = null,
+
+    /// NTFS larger than its partition: the partition was shrunk without the filesystem (cfdisk's Resize does
+    /// that), and files past the new end are lost as soon as something else is written there.
+    pub fn ntfsCutShort(self: Partition) bool {
+        return (self.ntfs_bytes orelse 0) > self.size;
+    }
+};
+
+/// What the read-only NTFS checks can find wrong.
+pub const NtfsProblem = enum {
+    hibernated,
+    unclean,
+    needs_check,
+    unreadable,
+
+    pub fn text(self: NtfsProblem) []const u8 {
+        return switch (self) {
+            .hibernated => "Windows is hibernated. Start it, turn off Fast Startup and use Shut down",
+            .unclean => "Windows was not shut down cleanly, or Fast Startup is on. Turn Fast Startup off and use Shut down",
+            .needs_check => "the filesystem is marked for checking. Start Windows and let it check the drive (chkdsk /f)",
+            .unreadable => "the NTFS filesystem could not be checked. Run chkdsk /f in Windows",
+        };
+    }
+};
+
+/// An unused stretch of a GPT disk, 1 MiB aligned at both ends.
+pub const Free = struct {
+    start: u64,
+    sectors: u64,
+    sector_size: u64,
+
+    pub fn bytes(self: Free) u64 {
+        return self.sectors * self.sector_size;
+    }
 };
 
 /// One whole block device.
@@ -51,8 +98,29 @@ pub const Disk = struct {
     /// Filesystem on the bare disk, if any.
     fstype: ?[]const u8 = null,
     label: ?[]const u8 = null,
+    /// Of that filesystem.
+    uuid: ?[]const u8 = null,
     mounted: bool = false,
     partitions: []const Partition = &.{},
+    /// The largest unused stretch of a GPT disk. Null: none, not GPT, or not looked at.
+    free: ?Free = null,
+    /// Bytes per sector, from the partition table of a GPT disk.
+    sector_size: u64 = 512,
+
+    /// A drive with no partitions (blank, or one filesystem on the bare drive), as something that can be
+    /// given a mount point; number 0. Null when it has partitions or is no real drive.
+    pub fn whole(self: Disk) ?Partition {
+        if (self.partitions.len > 0 or self.size == 0 or !std.mem.eql(u8, self.kind, "disk")) return null;
+        if (std.mem.startsWith(u8, self.name, "zram") or std.mem.startsWith(u8, self.name, "ram")) return null;
+        return .{ .name = self.name, .path = self.path, .number = 0, .size = self.size, .fstype = self.fstype, .label = self.label, .uuid = self.uuid, .mounted = self.mounted };
+    }
+
+    /// A partition, or the whole of a drive that has none.
+    pub fn findVolume(self: Disk, name_or_path: []const u8) ?Partition {
+        if (self.findPartition(name_or_path)) |p| return p;
+        const w = self.whole() orelse return null;
+        return if (std.mem.eql(u8, w.name, name_or_path) or std.mem.eql(u8, w.path, name_or_path)) w else null;
+    }
 
     /// Looks a partition up by kernel name or device path.
     pub fn findPartition(self: Disk, name_or_path: []const u8) ?Partition {
@@ -68,6 +136,8 @@ pub const Probe = struct {
     firmware: Firmware,
     /// `/sys/firmware/efi/efivars` is mounted read-write.
     efivars_rw: bool,
+    /// Secure Boot is on. Null: a BIOS boot, or it couldn't be read.
+    secure_boot: ?bool = null,
     /// `/run/live/medium/live/rootfs.sfs` exists.
     is_live: bool,
     /// Device mounted at `/run/live/medium`, e.g. "/dev/sr0" or "/dev/sdb1".
@@ -87,8 +157,18 @@ pub const Probe = struct {
     accounts: []const []const u8 = &.{},
     /// The dinit services of the system image (the live system is the image).
     services: []const Service = &.{},
+    /// `services.d` drop-ins that could not be used, one line each.
+    bad_service_defaults: []const []const u8 = &.{},
     /// The image has /etc/selinux/config.
     selinux: bool = false,
+    /// The image can boot an encrypted root: cryptsetup, dkinitramfs and the unlock hook.
+    luks: bool = false,
+    /// The image can boot a ZFS root: zpool, the module for its kernel, dkinitramfs and the import hook.
+    zfs: bool = false,
+    /// The image has dkinitramfs, so a root whose filesystem is a module can be booted.
+    initramfs: bool = false,
+    /// The image honours `fenriros.text` on the kernel command line (the `text-boot` service).
+    text_boot: bool = false,
     /// Network interfaces of the live system (not `lo`).
     net_ifaces: []const NetIface = &.{},
     /// Which network stack the image has (the target is a copy of it).
@@ -241,6 +321,15 @@ pub const Service = struct {
     /// in the image: enabling it would stop dinit at boot ("could not load
     /// dependency"). Null when all are there.
     missing_dep: ?[]const u8 = null,
+    /// Worth keeping, not needed: it may be switched off, after a confirmation.
+    recommended: bool = false,
+    /// What the image's `services.d` drop-ins ask for; null when they don't name it.
+    preset: ?bool = null,
+
+    /// On or off before the user or the answers file says otherwise.
+    pub fn wanted(self: Service) bool {
+        return self.preset orelse self.enabled;
+    }
 
     /// Where `boot.d/<name>` points when enabled (dkbuild's image step).
     pub fn linkTarget(self: Service, arena: Allocator) ![]const u8 {
@@ -255,8 +344,16 @@ const network_services = [_][]const u8{
     "bluetoothd", "tailscaled", "wpa_supplicant", "networkmanager",
 };
 
-/// Services the system needs to boot and log in.
-const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "syslogd", "dbus", "seatd", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "fsck", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw", "rootfscheck", "auxfscheck", "dbus-prepare", "sshd-keys", "hwclock" };
+/// Live-medium services that never belong on an installed system: not listed, so they can't be enabled
+/// (the plan still removes them from the copy).
+/// Not listed: they are not switches. Another service may depend on one, which is then not "missing".
+const hidden_services = [_][]const u8{ "dkinstall-auto", "elogind-prepare", "selinux-dev", "text-boot" };
+/// Services the system needs to boot and log in: not offered for switching off.
+const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-settle", "modules", "loginready", "rcboot", "single", "recovery", "system", "early-filesystems", "early-devices", "mount-all", "remount-rootfs", "hostname", "cgroups", "tmpfiles", "filesystems", "late-filesystems", "rootrw" };
+
+/// Good to have, so they start ticked, but nothing breaks without them: switching one off asks first.
+const recommended_services = [_][]const u8{ "rootfscheck", "auxfscheck", "fsck", "syslogd", "hwclock", "dbus", "seatd", "dbus-prepare", "sshd-keys" };
+
 
 fn inList(list: []const []const u8, name: []const u8) bool {
     for (list) |n| if (std.mem.eql(u8, n, name)) return true;
@@ -325,12 +422,12 @@ pub fn firstOrdinaryUser(text: []const u8) ?[]const u8 {
 /// among `services`; null if all are there.
 pub fn missingDependency(text: []const u8, services: []const Service) ?[]const u8 {
     var deps: Dependencies = .{ .lines = std.mem.splitScalar(u8, text, '\n') };
-    while (deps.next()) |name| if (findService(services, name) == null) return name;
+    while (deps.next()) |name| if (findService(services, name) == null and !inList(&hidden_services, name)) return name;
     return null;
 }
 
 /// Reads /etc/dinit.d and /usr/lib/dinit.d (files only) and boot.d of the system at `root`.
-pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error![]const Service {
+pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error![]Service {
     var out: std.ArrayList(Service) = .empty;
     const dirs = [_]struct { path: []const u8, usr: bool }{ .{ .path = "/etc/dinit.d", .usr = false }, .{ .path = "/usr/lib/dinit.d", .usr = true } };
     for (dirs) |dd| {
@@ -346,7 +443,7 @@ pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error!
             for (out.items) |o| if (std.mem.eql(u8, o.name, e.name)) {
                 dup = true;
             };
-            if (dup) continue;
+            if (dup or inList(&hidden_services, e.name)) continue;
             const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dd.path, e.name });
             const label = if (readIn(arena, io, root, path)) |t| try arena.dupe(u8, serviceLabel(t)) else "";
             const link = try std.fmt.allocPrint(arena, "{s}/etc/dinit.d/boot.d/{s}", .{ root, e.name });
@@ -357,7 +454,8 @@ pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error!
                 .enabled = linkPresent(io, link),
                 .in_usr = dd.usr,
                 .network = inList(&network_services, e.name),
-                .core = inList(&core_services, e.name) or std.mem.startsWith(u8, e.name, "tty"),
+                .core = inList(&core_services, e.name) or serialTty(e.name),
+                .recommended = inList(&recommended_services, e.name),
             });
         }
     }
@@ -372,7 +470,99 @@ pub fn readServices(arena: Allocator, io: Io, root: []const u8) Allocator.Error!
         text.* = readIn(arena, io, root, path) orelse "";
     }
     markMissingDependencies(out.items, texts);
+    for (out.items, texts) |sv, t| if (std.mem.eql(u8, sv.name, "boot")) markLegacyTty1(out.items, t);
     return out.items;
+}
+
+/// Drop-in directories, in the order they are read: packages first, then the image's own. A later file wins.
+const service_default_dirs = [_][]const u8{ "/usr/lib/dkinstaller/services.d", "/etc/dkinstaller/services.d" };
+
+/// Sets `preset` from the `*.toml` drop-ins of the system at `root`. Names the image has no service for are ignored,
+/// as is switching off a needed service or switching on one with a missing dependency. Returns one line for each
+/// file that could not be used.
+pub fn applyServiceDefaults(arena: Allocator, io: Io, root: []const u8, services: []Service) Allocator.Error![]const []const u8 {
+    var bad: std.ArrayList([]const u8) = .empty;
+    var asked: std.StringArrayHashMapUnmanaged(bool) = .empty;
+    for (service_default_dirs) |dir| {
+        var d = Io.Dir.cwd().openDir(io, try std.fmt.allocPrint(arena, "{s}{s}", .{ root, dir }), .{ .iterate = true }) catch continue;
+        defer d.close(io);
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = d.iterate();
+        while (it.next(io) catch null) |e| {
+            if (std.mem.endsWith(u8, e.name, ".toml")) try names.append(arena, try arena.dupe(u8, e.name));
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        for (names.items) |name| {
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name });
+            const text = readIn(arena, io, root, path) orelse {
+                try bad.append(arena, try std.fmt.allocPrint(arena, "{s}: can't be read", .{path}));
+                continue;
+            };
+            var diag: answers_mod.Diag = .{};
+            const file = answers_mod.parseServiceDefaults(arena, text, &diag) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    try bad.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, diag.message }));
+                    continue;
+                },
+            };
+            for (file.enable) |n| try asked.put(arena, n, true);
+            for (file.disable) |n| try asked.put(arena, n, false);
+        }
+    }
+    for (services) |*sv| {
+        const on = asked.get(sv.name) orelse continue;
+        if (!on and sv.core) continue;
+        // Whether this one runs is the SELinux mode, which a package default does not decide.
+        if (std.mem.eql(u8, sv.name, "selinux")) continue;
+        if (on and !sv.enabled and sv.missing_dep != null) continue;
+        sv.preset = on;
+    }
+    // A console keeps its agetty when the dkconsole meant to replace it can't be switched on.
+    for (services) |*sv| {
+        if (ttyOf(sv.name) == null or sv.preset != false) continue;
+        var buf: [32]u8 = undefined;
+        const alt = std.fmt.bufPrint(&buf, "dk{s}", .{sv.name}) catch continue;
+        const other = findService(services, alt) orelse continue;
+        if ((asked.get(alt) orelse false) and !other.wanted()) sv.preset = null;
+    }
+    return bad.items;
+}
+
+/// The serial console (`ttyS0`): not switched off here. Every other text console is a choice: `tty1` to `tty12` (agetty) and
+/// `dktty1` to `dktty12` (dkconsole). The image says which are on by default (links in boot.d): tty1 agetty, tty2 to tty6 dkconsole
+/// or agetty, tty7 the graphical login, the rest off.
+fn serialTty(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "ttyS");
+}
+
+/// Older dinit-services (up to 1-r27) start `tty1` from the `boot` service itself (`depends-ms: tty1`), not from boot.d: it is on whatever
+/// boot.d says, and switching it off would do nothing. Newer ones link it in boot.d like the others.
+pub fn markLegacyTty1(services: []Service, boot_text: []const u8) void {
+    if (std.mem.indexOf(u8, boot_text, "depends-ms: tty1") == null) return;
+    for (services) |*sv| if (std.mem.eql(u8, sv.name, "tty1")) {
+        sv.enabled = true;
+        sv.core = true;
+    };
+}
+
+/// The console number of an agetty `ttyN` or dkconsole `dkttyN` service; null for any other name.
+fn ttyOf(name: []const u8) ?struct { n: []const u8, dk: bool } {
+    const dk = std.mem.startsWith(u8, name, "dktty");
+    const rest = name[if (dk) 5 else if (std.mem.startsWith(u8, name, "tty")) @as(usize, 3) else return null..];
+    if (rest.len == 0) return null;
+    for (rest) |c| if (c < '0' or c > '9') return null;
+    return .{ .n = rest, .dk = dk };
+}
+
+test "a hidden service is not a missing dependency" {
+    const none = [_]Service{};
+    try std.testing.expectEqual(null, missingDependency("depends-on: elogind-prepare\nwaits-for: selinux-dev\n", &none));
+    try std.testing.expectEqualStrings("dbus", missingDependency("depends-on: elogind-prepare\ndepends-on: dbus\n", &none).?);
 }
 
 /// Sets `missing_dep` from each service's file (`texts`, in the same order), through any
@@ -428,6 +618,123 @@ pub const ntp_services = [_][]const u8{ "chronyd", "ntpd", "openntpd", "ntpsec" 
 pub fn ntpService(services: []const Service) ?Service {
     for (ntp_services) |n| if (findService(services, n)) |s| return s;
     return null;
+}
+
+/// What is lost when a recommended service is off; null for any other service.
+pub fn recommendedWhy(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "rootfscheck") or std.mem.eql(u8, name, "auxfscheck") or std.mem.eql(u8, name, "fsck"))
+        return "Filesystems are not checked at boot, so a damaged one is mounted as it is.";
+    if (std.mem.eql(u8, name, "syslogd")) return "Nothing writes the system log.";
+    if (std.mem.eql(u8, name, "dbus") or std.mem.eql(u8, name, "dbus-prepare"))
+        return "Programs that talk over the system message bus (desktops, NetworkManager, Bluetooth) may not work. dinit still starts it when something you ticked depends on it.";
+    if (std.mem.eql(u8, name, "seatd")) return "A desktop session may not get access to the screen and input devices. dinit still starts it when something you ticked depends on it.";
+    if (std.mem.eql(u8, name, "sshd-keys")) return "sshd's host keys are not generated, so ssh logins fail until they exist. dinit still starts it when sshd depends on it.";
+    if (std.mem.eql(u8, name, "hwclock")) return "The clock is not set from the hardware clock at boot, or saved to it at shutdown.";
+    return null;
+}
+
+/// Two ticked services that work against each other. A warning only: they can run together.
+pub const Conflict = struct { a: []const u8, b: []const u8, why: []const u8 };
+
+/// The conflicts among the services that are on (`on[i]` is for `services[i]`).
+pub fn serviceConflicts(arena: Allocator, services: []const Service, on: []const bool) Allocator.Error![]const Conflict {
+    var out: std.ArrayList(Conflict) = .empty;
+    var first_ntp: ?[]const u8 = null;
+    for (services, on) |sv, is_on| {
+        if (!is_on or !inList(&ntp_services, sv.name)) continue;
+        if (first_ntp) |f| {
+            try out.append(arena, .{ .a = f, .b = sv.name, .why = "Two NTP daemons both adjust the clock and fight each other. Keep one." });
+        } else first_ntp = sv.name;
+    }
+    if (first_ntp) |n| for (services, on) |sv, is_on| {
+        if (is_on and std.mem.eql(u8, sv.name, "hwclock"))
+            try out.append(arena, .{ .a = n, .b = sv.name, .why = "Both set the clock: hwclock loads the hardware clock at boot and the NTP daemon then corrects it. Harmless if the hardware clock is right." });
+    };
+    // Somebody has to be able to log in at the machine: a text console, or a graphical login.
+    {
+        var first_tty: ?[]const u8 = null;
+        var any_on = false;
+        for (services, on) |sv, is_on| {
+            if (ttyOf(sv.name) != null) {
+                if (first_tty == null) first_tty = sv.name;
+                if (is_on) any_on = true;
+            }
+            if (is_on and (std.mem.eql(u8, sv.name, "greetd") or std.mem.eql(u8, sv.name, "sddm"))) any_on = true;
+        }
+        if (first_tty) |f| if (!any_on)
+            try out.append(arena, .{ .a = f, .b = "every console", .why = "No text console (tty1 to tty12, dktty1 to dktty12) and no graphical login is switched on, so nobody could log in at this machine. Keep at least one." });
+    }
+    // The graphical login (greetd, sddm) runs on tty7: a text login there would fight it for the screen.
+    for (services, on) |sv, is_on| {
+        if (!is_on or !(std.mem.eql(u8, sv.name, "greetd") or std.mem.eql(u8, sv.name, "sddm"))) continue;
+        for (services, on) |other, other_on| {
+            if (other_on and (std.mem.eql(u8, other.name, "tty7") or std.mem.eql(u8, other.name, "dktty7")))
+                try out.append(arena, .{ .a = sv.name, .b = other.name, .why = "The graphical login runs on tty7, so a text login on tty7 would take the screen from it. Use tty8 to tty12 instead." });
+        }
+    }
+    // One console can only run one login program: agetty (ttyN) or dkconsole (dkttyN), not both.
+    for (services, on) |sv, is_on| {
+        const t = ttyOf(sv.name) orelse continue;
+        if (!is_on or t.dk) continue;
+        for (services, on) |other, other_on| {
+            const o = ttyOf(other.name) orelse continue;
+            if (other_on and o.dk and std.mem.eql(u8, o.n, t.n))
+                try out.append(arena, .{ .a = sv.name, .b = other.name, .why = "agetty and dkconsole both want the same console, so only one of them gets it. Keep one." });
+        }
+    }
+    return out.items;
+}
+
+test "every text console is a choice: both agetty and dkconsole on one console conflict, tty7 clashes with the graphical login, no console at all is a warning" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    try std.testing.expect(serialTty("ttyS0") and !serialTty("tty1") and !serialTty("tty12") and !serialTty("dktty7"));
+    // dkconsole on tty2 and agetty on tty1: fine. Both on tty1: a conflict.
+    const svcs = [_]Service{ .{ .name = "dktty1" }, .{ .name = "dktty2" }, .{ .name = "tty1" }, .{ .name = "tty2" }, .{ .name = "tty3" } };
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &svcs, &.{ false, true, true, false, true })).len);
+    const c = try serviceConflicts(arena, &svcs, &.{ true, false, true, true, true });
+    try std.testing.expectEqual(@as(usize, 1), c.len);
+    try std.testing.expectEqualStrings("tty1", c[0].a);
+    try std.testing.expectEqualStrings("dktty1", c[0].b);
+    // the graphical login is on tty7
+    const gui = [_]Service{ .{ .name = "greetd" }, .{ .name = "tty7" }, .{ .name = "tty8" } };
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &gui, &.{ true, false, true })).len);
+    const g = try serviceConflicts(arena, &gui, &.{ true, true, true });
+    try std.testing.expectEqual(@as(usize, 1), g.len);
+    try std.testing.expectEqualStrings("tty7", g[0].b);
+    // no text console on: a warning, unless a graphical login is
+    const none = try serviceConflicts(arena, &svcs, &.{ false, false, false, false, false });
+    try std.testing.expectEqual(@as(usize, 1), none.len);
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &gui, &.{ true, false, false })).len);
+}
+
+test "an older dinit-services starts tty1 from boot: it stays on and cannot be switched off" {
+    var svcs = [_]Service{ .{ .name = "tty1" }, .{ .name = "tty2" } };
+    markLegacyTty1(&svcs, "type = internal\ndepends-ms: tty1\nwaits-for.d: boot.d\n");
+    try std.testing.expect(svcs[0].enabled and svcs[0].core and !svcs[1].enabled and !svcs[1].core);
+    var newer = [_]Service{ .{ .name = "tty1" } };
+    markLegacyTty1(&newer, "type = internal\nwaits-for.d: boot.d\n");
+    try std.testing.expect(!newer[0].enabled and !newer[0].core);
+}
+
+test "conflicts: two NTP daemons, and an NTP daemon with hwclock" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const svcs = [_]Service{ .{ .name = "chronyd" }, .{ .name = "hwclock" }, .{ .name = "ntpd" }, .{ .name = "sshd" } };
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &svcs, &.{ false, true, false, true })).len);
+    const one = try serviceConflicts(arena, &svcs, &.{ true, true, false, true });
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expectEqualStrings("hwclock", one[0].b);
+    const all = try serviceConflicts(arena, &svcs, &.{ true, true, true, false });
+    try std.testing.expectEqual(@as(usize, 2), all.len);
+    try std.testing.expect(!(Service{ .name = "auxfscheck", .recommended = true }).core);
+    try std.testing.expect(!inList(&core_services, "auxfscheck") and inList(&recommended_services, "auxfscheck"));
+    for ([_][]const u8{ "dbus", "seatd", "dbus-prepare", "sshd-keys" }) |n| {
+        try std.testing.expect(!inList(&core_services, n) and inList(&recommended_services, n) and recommendedWhy(n) != null);
+    }
+    try std.testing.expect(inList(&core_services, "hostname"));
 }
 
 // ---------------------------------------------------------------- repository
@@ -767,6 +1074,10 @@ fn parsePartition(arena: Allocator, obj: json.ObjectMap) !Partition {
         // A holder on top of the partition (LUKS, LVM, RAID, device-mapper) uses it, mounted or not.
         .mounted = hasMount(obj.get("mountpoints")) or hasMount(obj.get("mountpoint")) or hasChildren(obj),
         .has_bootx64 = if (obj.get("has_bootx64")) |v| flag(v) else null,
+        .has_windows_loader = if (obj.get("has_windows_loader")) |v| flag(v) else null,
+        .ntfs_bytes = if (obj.get("ntfs_bytes")) |v| num(v) else null,
+        .ntfs_min = if (obj.get("ntfs_min")) |v| num(v) else null,
+        .ntfs_problem = if (str(obj.get("ntfs_problem"))) |s| std.meta.stringToEnum(NtfsProblem, s) else null,
     };
 }
 
@@ -808,11 +1119,91 @@ pub fn parseLsblk(arena: Allocator, text: []const u8) ![]Disk {
             .table = str(o.get("pttype")),
             .fstype = str(o.get("fstype")),
             .label = str(o.get("label")),
+            .uuid = str(o.get("uuid")),
             .mounted = hasMount(o.get("mountpoints")) or held,
             .partitions = parts.items,
         });
     }
     return disks.items;
+}
+
+/// The largest 1 MiB aligned stretch no partition covers, from `sfdisk --json DISK`.
+/// Null when there is none, or the output isn't a GPT table in sectors.
+pub fn largestFree(arena: Allocator, text: []const u8) Allocator.Error!?Free {
+    const root = json.parseFromSliceLeaky(json.Value, arena, text, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (root != .object) return null;
+    const table = root.object.get("partitiontable") orelse return null;
+    return freeIn(arena, table);
+}
+
+/// Takes the unused space, the sector size and where each partition starts from one disk's `sfdisk --json` table.
+fn readTable(arena: Allocator, disk: *Disk, table: json.Value) Allocator.Error!void {
+    disk.free = try freeIn(arena, table);
+    if (table != .object) return;
+    const t = table.object;
+    if (t.get("sectorsize")) |v| if (num(v) > 0) {
+        disk.sector_size = num(v);
+    };
+    const list = t.get("partitions") orelse return;
+    if (list != .array) return;
+    const parts = try arena.dupe(Partition, disk.partitions);
+    for (list.array.items) |item| {
+        if (item != .object) continue;
+        const node = str(item.object.get("node")) orelse continue;
+        for (parts) |*part| if (std.mem.eql(u8, part.path, node)) {
+            part.start = num(item.object.get("start"));
+        };
+    }
+    disk.partitions = parts;
+}
+
+fn freeIn(arena: Allocator, table: json.Value) Allocator.Error!?Free {
+    if (table != .object) return null;
+    const t = table.object;
+    if (!std.mem.eql(u8, str(t.get("label")) orelse "", "gpt")) return null;
+    if (!std.mem.eql(u8, str(t.get("unit")) orelse "", "sectors")) return null;
+    const sector = if (t.get("sectorsize")) |v| num(v) else 512;
+    if (sector == 0 or sector > MiB or MiB % sector != 0) return null;
+    const first = num(t.get("firstlba"));
+    const last = num(t.get("lastlba"));
+    if (first == 0 or last <= first) return null;
+
+    const Used = struct { start: u64, end: u64 };
+    var used: std.ArrayList(Used) = .empty;
+    if (t.get("partitions")) |list| {
+        if (list != .array) return null;
+        for (list.array.items) |item| {
+            if (item != .object) return null;
+            const start = num(item.object.get("start"));
+            const size = num(item.object.get("size"));
+            // A partition we can't place makes every "free" stretch a guess.
+            if (start == 0 or size == 0) return null;
+            try used.append(arena, .{ .start = start, .end = std.math.add(u64, start, size) catch return null });
+        }
+    }
+    std.mem.sort(Used, used.items, {}, struct {
+        fn lt(_: void, a: Used, b: Used) bool {
+            return a.start < b.start;
+        }
+    }.lt);
+    // The end of the usable area, as one more "partition".
+    try used.append(arena, .{ .start = last +| 1, .end = last +| 1 });
+
+    const unit = MiB / sector;
+    var best: ?Free = null;
+    var at = first;
+    for (used.items) |u| {
+        const start = std.mem.alignForward(u64, at, unit);
+        const end = std.mem.alignBackward(u64, u.start, unit);
+        if (end > start and (best == null or end - start > best.?.sectors)) {
+            best = .{ .start = start, .sectors = end - start, .sector_size = sector };
+        }
+        at = @max(at, u.end);
+    }
+    return best;
 }
 
 /// Builds a Probe from a recorded fixture: a JSON object with the machine
@@ -828,12 +1219,17 @@ pub fn fromFixture(arena: Allocator, text: []const u8) !Probe {
         .firmware = if (std.mem.eql(u8, fw_text, "uefi")) .uefi else .bios,
         .efivars_rw = if (o.get("efivars_rw")) |v| flag(v) else false,
         .is_live = if (o.get("is_live")) |v| flag(v) else true,
+        .secure_boot = if (o.get("secure_boot")) |v| flag(v) else null,
         .live_medium_source = str(o.get("live_medium_source")),
         .rootfs_size = if (o.get("rootfs_size")) |v| num(v) else null,
         .kernel = str(o.get("kernel")),
-        .disks = try parseLsblk(arena, lsblk_text),
+        .disks = try fixtureFree(arena, o.get("sfdisk"), try parseLsblk(arena, lsblk_text)),
         .services = try fixtureServices(arena, o.get("services")),
         .selinux = if (o.get("selinux")) |v| flag(v) else false,
+        .luks = if (o.get("luks")) |v| flag(v) else false,
+        .text_boot = if (o.get("text_boot")) |v| flag(v) else false,
+        .zfs = if (o.get("zfs")) |v| flag(v) else false,
+        .initramfs = if (o.get("initramfs")) |v| flag(v) else false,
         .live_user = str(o.get("live_user")) orelse "rescue",
         .accounts = try fixtureStrings(arena, o.get("accounts")),
         .net_ifaces = try fixtureIfaces(arena, o.get("net_ifaces")),
@@ -843,6 +1239,14 @@ pub fn fromFixture(arena: Allocator, text: []const u8) !Probe {
         .kernel_builtin = try fixtureStrings(arena, o.get("kernel_builtin")),
         .paths = try fixtureStrings(arena, o.get("paths")),
     };
+}
+
+/// `"sfdisk": {"sda": {...the partitiontable object...}}` in a fixture.
+fn fixtureFree(arena: Allocator, v: ?json.Value, disks: []Disk) Allocator.Error![]const Disk {
+    const val = v orelse return disks;
+    if (val != .object) return disks;
+    for (disks) |*d| if (val.object.get(d.name)) |t| try readTable(arena, d, t);
+    return disks;
 }
 
 fn fixtureStrings(arena: Allocator, v: ?json.Value) ![]const []const u8 {
@@ -873,14 +1277,17 @@ fn fixtureServices(arena: Allocator, v: ?json.Value) ![]const Service {
         if (it != .object) continue;
         const o = it.object;
         const name = str(o.get("name")) orelse continue;
+        if (inList(&hidden_services, name)) continue;
         try out.append(arena, .{
             .name = name,
             .label = str(o.get("label")) orelse "",
             .enabled = flag(o.get("enabled")),
             .in_usr = flag(o.get("in_usr")),
             .network = inList(&network_services, name),
-            .core = inList(&core_services, name) or std.mem.startsWith(u8, name, "tty"),
+            .core = inList(&core_services, name) or serialTty(name),
+            .recommended = inList(&recommended_services, name),
             .missing_dep = str(o.get("missing_dep")),
+            .preset = if (o.get("preset")) |x| flag(x) else null,
         });
     }
     return out.items;
@@ -888,10 +1295,94 @@ fn fixtureServices(arena: Allocator, v: ?json.Value) ![]const Service {
 
 // ---------------------------------------------------------------- live
 
+/// Whether `route` (the text of /proc/net/route) has a default route that is up.
+pub fn hasDefaultRoute(route: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, route, '\n');
+    _ = lines.next(); // header
+    while (lines.next()) |line| {
+        var f = std.mem.tokenizeAny(u8, line, " \t");
+        _ = f.next() orelse continue; // Iface
+        const dest = f.next() orelse continue;
+        _ = f.next() orelse continue; // Gateway
+        const flags = f.next() orelse continue;
+        const fl = std.fmt.parseInt(u32, flags, 16) catch continue;
+        if (std.mem.eql(u8, dest, "00000000") and fl & 1 != 0) return true;
+    }
+    return false;
+}
+
+/// The live system has an IPv4 default route, so its own repositories can be reached. (A route
+/// is not a connection, but a package fetch that fails only costs a warning.)
+pub fn liveOnline(arena: Allocator, io: Io) bool {
+    const text = readStreaming(arena, io, "/proc/net/route", 1 << 16) catch return false;
+    return hasDefaultRoute(text);
+}
+
+/// The URL of the package sets next to an online repository: the first http(s) line of /etc/apk/repositories,
+/// with its last path part (Packages.adb, APKINDEX.tar.gz) replaced by the sets file name. Null: no such line.
+pub fn setsUrl(arena: Allocator, repositories: []const u8) Allocator.Error!?[]const u8 {
+    var lines = std.mem.splitScalar(u8, repositories, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (!std.mem.startsWith(u8, line, "http://") and !std.mem.startsWith(u8, line, "https://")) continue;
+        const slash = std.mem.lastIndexOfScalar(u8, line, '/') orelse continue;
+        const last = line[slash + 1 ..];
+        const dir = if (std.mem.indexOfScalar(u8, last, '.') != null) line[0..slash] else line;
+        return try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, dir, "/"), repo_set_files[0] });
+    }
+    return null;
+}
+
+/// The package sets published with the live system's online repository (empty when there is none, the
+/// network does not answer in 15 seconds, or the file is not there). Fetched with curl, else wget.
+pub fn onlineSets(arena: Allocator, io: Io) []const PackageSet {
+    const repos = readStreaming(arena, io, "/etc/apk/repositories", 1 << 16) catch return &.{};
+    const url = (setsUrl(arena, repos) catch return &.{}) orelse return &.{};
+    const tries = [_][]const []const u8{
+        &.{ "curl", "-fsSL", "-m", "15", url },
+        &.{ "wget", "-q", "-T", "15", "-O", "-", url },
+    };
+    for (tries) |argv| {
+        const r = std.process.run(arena, io, .{ .argv = argv, .stdout_limit = .limited(1 << 16) }) catch continue;
+        if (!r.term.success()) continue;
+        return parseSets(arena, r.stdout) catch &.{};
+    }
+    return &.{};
+}
+
+test "the sets file is looked for next to the first online repository" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    try std.testing.expectEqualStrings("https://repo.fenriros.dev/x86_64/packages-sets.txt", (try setsUrl(a, "# c\n/mnt/x/Packages.adb\nhttps://repo.fenriros.dev/x86_64/Packages.adb\n")).?);
+    try std.testing.expectEqualStrings("http://h/r/packages-sets.txt", (try setsUrl(a, "http://h/r/\n")).?);
+    try std.testing.expect((try setsUrl(a, "/mnt/cdrom/apks/x86_64/Packages.adb\n#https://x/Packages.adb\n")) == null);
+}
+
+test "a default route that is up means online" {
+    const up = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+    try std.testing.expect(hasDefaultRoute(up));
+    const local = "Iface\tDestination\tGateway \tFlags\nlo\t0000A8C0\t00000000\t0001\n";
+    try std.testing.expect(!hasDefaultRoute(local));
+    const down = "Iface\tDestination\tGateway \tFlags\neth0\t00000000\t0100A8C0\t0002\n";
+    try std.testing.expect(!hasDefaultRoute(down));
+}
+
 const lsblk_columns = "NAME,PATH,TYPE,SIZE,MODEL,TRAN,RO,PTTYPE,FSTYPE,LABEL,UUID,PARTUUID,PARTTYPE,MOUNTPOINTS";
 
+/// Reads a whole file from the start to the end, never by position. `readFileAlloc` reads by
+/// position, and for some /proc files (mounts, swaps) that returns nothing and no error.
+pub fn readStreaming(arena: Allocator, io: Io, path: []const u8, limit: usize) ![]u8 {
+    var file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    return reader.interface.allocRemaining(arena, .limited(limit));
+}
+
 fn readSmall(arena: Allocator, io: Io, path: []const u8) ?[]u8 {
-    return Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch null;
+    return readStreaming(arena, io, path, 1 << 20) catch null;
 }
 
 /// Where the initrd mounts the system image, unchanged by the live session (docs/ISO-REQUIREMENTS.md).
@@ -910,6 +1401,44 @@ pub fn zoneUsable(arena: Allocator, io: Io, root: []const u8, zone: []const u8) 
     const path = std.fmt.allocPrint(arena, "{s}/{s}", .{ info, zone }) catch return false;
     const st = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return st.kind == .file;
+}
+
+/// The time zone names of the system at `root` (files under /usr/share/zoneinfo, as `Europe/Berlin`), sorted. Empty
+/// when it has no zoneinfo. The `posix` and `right` copies, and the table files (`zone.tab`, `tzdata.zi`), are not zones.
+pub fn zoneList(arena: Allocator, io: Io, root: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const base = try std.fmt.allocPrint(arena, "{s}/usr/share/zoneinfo", .{root});
+    try collectZones(arena, io, base, "", 0, &out);
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    return out.items;
+}
+
+fn collectZones(arena: Allocator, io: Io, base: []const u8, rel: []const u8, depth: u8, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (depth > 4) return;
+    const dir_path = if (rel.len == 0) base else try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, rel });
+    var d = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| {
+        if (e.name.len == 0 or e.name[0] == '.' or std.mem.indexOfScalar(u8, e.name, '.') != null) continue;
+        if (depth == 0 and (std.mem.eql(u8, e.name, "posix") or std.mem.eql(u8, e.name, "right") or std.mem.eql(u8, e.name, "posixrules") or std.mem.eql(u8, e.name, "localtime") or std.mem.eql(u8, e.name, "Factory"))) continue;
+        const name = if (rel.len == 0) try arena.dupe(u8, e.name) else try std.fmt.allocPrint(arena, "{s}/{s}", .{ rel, e.name });
+        switch (e.kind) {
+            .directory => try collectZones(arena, io, base, name, depth + 1, out),
+            .file => try out.append(arena, name),
+            .sym_link => {
+                // A link to a zone is a zone; one to a directory is not.
+                const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name });
+                const st = Io.Dir.cwd().statFile(io, full, .{}) catch continue;
+                if (st.kind == .file) try out.append(arena, name);
+            },
+            else => {},
+        }
+    }
 }
 
 fn readIn(arena: Allocator, io: Io, root: []const u8, path: []const u8) ?[]u8 {
@@ -969,6 +1498,7 @@ pub fn live(arena: Allocator, io: Io) !Probe {
     // it. Without the image mount, the running system is the closest thing.
     const image = imageRoot(io);
     const services = try readServices(arena, io, image);
+    const bad_service_defaults = try applyServiceDefaults(arena, io, image, services);
     const sfs = "/run/live/medium/live/rootfs.sfs";
     const is_live = exists(io, sfs);
     const kernel = if (is_live) findKernel(arena, io, sfs) else null;
@@ -976,15 +1506,23 @@ pub fn live(arena: Allocator, io: Io) !Probe {
     return .{
         .firmware = firmware,
         .efivars_rw = efivars_rw,
+        .secure_boot = if (readSmall(arena, io, secure_boot_var)) |t| windows.secureBootValue(t) else null,
         .is_live = is_live,
         .live_medium_source = medium,
         .rootfs_size = rootfs_size,
         .kernel = kernel,
-        .disks = try checkEsps(arena, io, firmware, try fillMissingIds(arena, io, try parseLsblk(arena, lsblk.stdout))),
+        .disks = try readNtfsSizes(arena, io, try findFree(arena, io, try checkEsps(arena, io, try fillMissingIds(arena, io, try parseLsblk(arena, lsblk.stdout))))),
         .live_user = liveUser(arena, io, image),
         .accounts = try readAccounts(arena, io, image),
         .services = services,
+        .bad_service_defaults = bad_service_defaults,
         .selinux = existsIn(arena, io, image, "/etc/selinux/config"),
+        .luks = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/30-luks") and hasProgram(arena, io, image, "dkinitramfs") and
+            (existsIn(arena, io, image, "/usr/sbin/cryptsetup") or existsIn(arena, io, image, "/usr/bin/cryptsetup")),
+        .initramfs = hasProgram(arena, io, image, "dkinitramfs"),
+        .text_boot = existsIn(arena, io, image, "/usr/lib/dinit.d/text-boot") or existsIn(arena, io, image, "/etc/dinit.d/text-boot"),
+        .zfs = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs") and hasProgram(arena, io, image, "dkinitramfs") and
+            existsIn(arena, io, image, "/usr/sbin/zpool") and hasZfsModule(arena, io, image, kernel),
         .net_ifaces = try readNetIfaces(arena, io),
         .net_stack = detectStack(arena, io, image, services),
         .live_connections = try readConnections(arena, io),
@@ -1010,14 +1548,98 @@ fn fillMissingIds(arena: Allocator, io: Io, disks: []const Disk) ![]const Disk {
     return out;
 }
 
+/// The filesystem size an NTFS boot sector records, or null if this isn't one.
+pub fn ntfsSize(sector: []const u8) ?u64 {
+    if (sector.len < 0x30 or !std.mem.eql(u8, sector[3..11], "NTFS    ")) return null;
+    const bytes_per_sector = std.mem.readInt(u16, sector[0x0b..0x0d], .little);
+    return std.math.mul(u64, std.mem.readInt(u64, sector[0x28..0x30], .little), bytes_per_sector) catch null;
+}
+
+/// The read-only checks on an NTFS partition: neither command writes to it. A tool that is not there leaves it
+/// unknown.
+fn checkNtfs(arena: Allocator, io: Io, part: *Partition) void {
+    const probe = std.process.run(arena, io, .{ .argv = &.{ "ntfs-3g.probe", "--readwrite", part.path } }) catch return;
+    if (probe.term != .exited) return;
+    part.ntfs_problem = switch (probe.term.exited) {
+        0 => null,
+        14 => .hibernated,
+        15 => .unclean,
+        else => .unreadable,
+    };
+    if (part.ntfs_problem != null) return;
+    const info = std.process.run(arena, io, .{ .argv = &.{ "ntfsresize", "--info", "--no-progress-bar", part.path } }) catch return;
+    if (info.term.success()) {
+        part.ntfs_min = ntfsMinimum(info.stdout);
+    } else if (std.mem.indexOf(u8, info.stdout, "scheduled for check") != null or std.mem.indexOf(u8, info.stderr, "scheduled for check") != null) {
+        part.ntfs_problem = .needs_check;
+    } else part.ntfs_problem = .unreadable;
+}
+
+/// The size in `You might resize at N bytes`, from `ntfsresize --info`.
+pub fn ntfsMinimum(text: []const u8) ?u64 {
+    const before = "You might resize at ";
+    const at = std.mem.indexOf(u8, text, before) orelse return null;
+    const rest = text[at + before.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
+    return std.fmt.parseInt(u64, rest[0..end], 10) catch null;
+}
+
+test "the smallest size ntfsresize reports" {
+    try std.testing.expectEqual(@as(?u64, 11264000), ntfsMinimum("x\nYou might resize at 11264000 bytes or 12 MB (freeing 2136 MB).\n"));
+    try std.testing.expect(ntfsMinimum("ERROR: Volume is scheduled for check.\n") == null);
+}
+
+/// Reads each partition's boot sector, whatever lsblk calls it: a cut-short NTFS may not be recognised.
+fn readNtfsSizes(arena: Allocator, io: Io, disks: []const Disk) ![]const Disk {
+    const out = try arena.dupe(Disk, disks);
+    for (out) |*disk| {
+        const parts = try arena.dupe(Partition, disk.partitions);
+        for (parts) |*part| {
+            var file = Io.Dir.cwd().openFile(io, part.path, .{}) catch continue;
+            defer file.close(io);
+            var sector: [512]u8 = undefined;
+            const n = file.readPositionalAll(io, &sector, 0) catch continue;
+            part.ntfs_bytes = ntfsSize(sector[0..n]);
+            if (part.ntfs_bytes != null and !part.mounted and !part.ntfsCutShort()) checkNtfs(arena, io, part);
+        }
+        disk.partitions = parts;
+    }
+    return out;
+}
+
+test "the size in an NTFS boot sector, and a partition too small for it" {
+    var sector: [512]u8 = @splat(0);
+    try std.testing.expect(ntfsSize(&sector) == null);
+    @memcpy(sector[3..11], "NTFS    ");
+    std.mem.writeInt(u16, sector[0x0b..0x0d], 512, .little);
+    std.mem.writeInt(u64, sector[0x28..0x30], 498302975, .little);
+    var part: Partition = .{ .name = "sda3", .path = "/dev/sda3", .number = 3, .size = 150 << 30, .ntfs_bytes = ntfsSize(&sector) };
+    try std.testing.expect(part.ntfsCutShort());
+    part.size = 498302976 * 512;
+    try std.testing.expect(!part.ntfsCutShort());
+}
+
+/// Asks `sfdisk` where each GPT disk has room.
+fn findFree(arena: Allocator, io: Io, disks: []const Disk) ![]const Disk {
+    const out = try arena.dupe(Disk, disks);
+    for (out) |*disk| {
+        if (!std.mem.eql(u8, disk.kind, "disk") or !std.mem.eql(u8, disk.table orelse "", "gpt")) continue;
+        const r = std.process.run(arena, io, .{ .argv = &.{ "sfdisk", "--json", disk.path } }) catch continue;
+        if (!r.term.success()) continue;
+        const root = json.parseFromSliceLeaky(json.Value, arena, r.stdout, .{}) catch continue;
+        if (root == .object) if (root.object.get("partitiontable")) |table| try readTable(arena, disk, table);
+    }
+    return out;
+}
+
 /// Where a FAT partition is mounted read-only to look at it.
 const esp_check_dir = "/run/dkrescue-install/espcheck";
 
-/// On UEFI, looks on each unmounted FAT partition for `EFI/BOOT/BOOTX64.EFI` (SPEC.md 5.6).
+/// Looks on each unmounted FAT partition for `EFI/BOOT/BOOTX64.EFI` (SPEC.md 5.6) and for
+/// Windows Boot Manager. On both firmware types: a BIOS boot can still erase a UEFI Windows.
 /// One that can't be mounted (no root, a damaged filesystem) stays unknown, and the plan then
 /// assumes the file is there.
-fn checkEsps(arena: Allocator, io: Io, firmware: Firmware, disks: []const Disk) ![]const Disk {
-    if (firmware != .uefi) return disks;
+fn checkEsps(arena: Allocator, io: Io, disks: []const Disk) ![]const Disk {
     const out = try arena.dupe(Disk, disks);
     for (out) |*disk| {
         const parts = try arena.dupe(Partition, disk.partitions);
@@ -1028,6 +1650,7 @@ fn checkEsps(arena: Allocator, io: Io, firmware: Firmware, disks: []const Disk) 
             const m = std.process.run(arena, io, .{ .argv = &.{ "mount", "-t", "vfat", "-o", "ro", part.path, esp_check_dir } }) catch continue;
             if (!m.term.success()) continue;
             part.has_bootx64 = hasFileCaseless(io, esp_check_dir, &.{ "EFI", "BOOT", "BOOTX64.EFI" });
+            part.has_windows_loader = hasFileCaseless(io, esp_check_dir, &.{ "EFI", "Microsoft", "Boot", "bootmgfw.efi" });
             const u = std.process.run(arena, io, .{ .argv = &.{ "umount", esp_check_dir } }) catch return out;
             // Mounting over a mount that stayed would show the wrong partition.
             if (!u.term.success()) return out;
@@ -1084,7 +1707,7 @@ fn applyBlkid(part: *Partition, text: []const u8) void {
 fn liveTools(arena: Allocator, io: Io) ![]const []const u8 {
     const dirs = [_][]const u8{ "/usr/sbin", "/usr/bin", "/sbin", "/bin" };
     var out: std.ArrayList([]const u8) = .empty;
-    for (fs_mod.candidate_tools ++ bl_mod.candidate_tools) |tool| {
+    for (fs_mod.candidate_tools ++ bl_mod.candidate_tools ++ @import("shrink.zig").candidate_tools) |tool| {
         for (dirs) |dir| {
             const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, tool });
             if (exists(io, path)) {
@@ -1106,6 +1729,46 @@ fn livePaths(arena: Allocator, io: Io) ![]const []const u8 {
 /// Which of `fs.kernel_symbols` are `=y` in `/boot/config-<version>` of the live system
 /// (the system image the new system is copied from has the same file). None if the
 /// config is not there: nothing is then claimed to be built in.
+/// In /usr/sbin (where the packages put the programs that run as root) or /usr/bin.
+fn hasProgram(arena: Allocator, io: Io, root: []const u8, comptime name: []const u8) bool {
+    return existsIn(arena, io, root, "/usr/sbin/" ++ name) or existsIn(arena, io, root, "/usr/bin/" ++ name);
+}
+
+test "a program in /usr/sbin or /usr/bin of the image is found" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.createDirPath(std.testing.io, "usr/sbin");
+    try std.testing.expect(!hasProgram(arena, std.testing.io, root, "dkinitramfs"));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "usr/sbin/dkinitramfs", .data = "" });
+    try std.testing.expect(hasProgram(arena, std.testing.io, root, "dkinitramfs"));
+}
+
+/// Whether a module directory of the kernel's series (`vmlinuz-7.3-...` has `7.3.x-...`) holds `extra/zfs.ko`.
+fn hasZfsModule(arena: Allocator, io: Io, root: []const u8, kernel: ?[]const u8) bool {
+    const k = kernel orelse return false;
+    if (!std.mem.startsWith(u8, k, "vmlinuz-")) return false;
+    const rest = k["vmlinuz-".len..];
+    const series = rest[0 .. std.mem.indexOfScalar(u8, rest, '-') orelse rest.len];
+    const path = std.fmt.allocPrint(arena, "{s}/usr/lib/modules", .{root}) catch return false;
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        if (!std.mem.startsWith(u8, e.name, series)) continue;
+        // Not "7.30" for the series "7.3".
+        if (e.name.len > series.len and std.ascii.isDigit(e.name[series.len])) continue;
+        for ([_][]const u8{ "zfs.ko", "zfs.ko.zst", "zfs.ko.xz", "zfs.ko.gz" }) |name| {
+            const module = std.fmt.allocPrint(arena, "/usr/lib/modules/{s}/extra/{s}", .{ e.name, name }) catch return false;
+            if (existsIn(arena, io, root, module)) return true;
+        }
+    }
+    return false;
+}
+
 fn kernelBuiltin(arena: Allocator, io: Io, root: []const u8, kernel: ?[]const u8) ![]const []const u8 {
     const k = kernel orelse return &.{};
     const prefix = "vmlinuz-";
@@ -1238,6 +1901,13 @@ test "a service whose dependency is not in the image is detected" {
     try std.testing.expect(missingDependency("depends-on = dbus\nwaits-for: cupsd\nafter: nothing\n", &svcs) == null);
 }
 
+test "files in /proc are read whole" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const mounts = readSmall(st.allocator(), std.testing.io, "/proc/self/mounts").?;
+    try std.testing.expect(std.mem.indexOf(u8, mounts, " /proc ") != null);
+}
+
 test "builtinSymbols finds =y, not =m or unset" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1316,6 +1986,42 @@ test "services and accounts are read from the image tree given" {
     try std.testing.expect(findService(sv, "dk-test-cups").?.enabled);
     try std.testing.expect(!findService(sv, "dk-test-sshd").?.enabled);
     try std.testing.expectEqualStrings("img", liveUser(arena, io, root));
+    // No services.d drop-ins: boot.d alone decides, as before.
+    try std.testing.expectEqual(@as(usize, 0), (try applyServiceDefaults(arena, io, root, sv)).len);
+    for (sv) |s| try std.testing.expect(s.preset == null and s.wanted() == s.enabled);
+}
+
+test "services.d drop-ins: the image's files win, and unusable requests are ignored" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "usr/lib/dkinstaller/services.d");
+    try tmp.dir.createDirPath(io, "etc/dkinstaller/services.d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "usr/lib/dkinstaller/services.d/50-dkconsole.toml", .data =
+        \\[services]
+        \\enable = ["dktty2", "dktty3", "dktty4", "not-in-the-image"]
+        \\disable = ["tty2", "tty3", "tty4", "udevd"]
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/dkinstaller/services.d/10-image.toml", .data = "[services]\ndisable = [\"dktty4\"]\nenable = [\"tty4\"]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/dkinstaller/services.d/90-broken.toml", .data = "[service]\n" });
+    var svcs = [_]Service{
+        .{ .name = "dktty2" },
+        .{ .name = "dktty3", .missing_dep = "gone" },
+        .{ .name = "dktty4" },
+        .{ .name = "tty2", .enabled = true },
+        .{ .name = "tty3", .enabled = true },
+        .{ .name = "tty4", .enabled = true },
+        .{ .name = "udevd", .enabled = true, .core = true },
+    };
+    const bad = try applyServiceDefaults(arena, io, root, &svcs);
+    const want = [_]bool{ true, false, false, false, true, true, true };
+    for (svcs, want) |sv, w| try std.testing.expectEqual(w, sv.wanted());
+    try std.testing.expectEqual(@as(usize, 1), bad.len);
+    try std.testing.expect(std.mem.indexOf(u8, bad[0], "90-broken.toml") != null);
 }
 
 test "a medium's key is trusted only when the system already has the same key" {
@@ -1349,4 +2055,48 @@ test "a zone must be a file in the image's zoneinfo, when it has one" {
     try std.testing.expect(zoneUsable(arena, io, root, "Europe/Berlin"));
     try std.testing.expect(!zoneUsable(arena, io, root, "Europe/Nowhere"));
     try std.testing.expect(!zoneUsable(arena, io, root, "Europe"));
+}
+
+test "the zone list: zones with their region, no tables, no posix or right copies" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try std.testing.expectEqual(@as(usize, 0), (try zoneList(arena, io, root)).len);
+    try tmp.dir.createDirPath(io, "usr/share/zoneinfo/Europe");
+    try tmp.dir.createDirPath(io, "usr/share/zoneinfo/America/Argentina");
+    try tmp.dir.createDirPath(io, "usr/share/zoneinfo/posix/Europe");
+    for ([_][]const u8{ "UTC", "Europe/Berlin", "America/Argentina/Salta", "America/New_York", "zone.tab", "tzdata.zi", "posix/Europe/Berlin" }) |f|
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "usr/share/zoneinfo/{s}", .{f}), .data = "x" });
+    const zones = try zoneList(arena, io, root);
+    try std.testing.expectEqual(@as(usize, 4), zones.len);
+    try std.testing.expectEqualStrings("America/Argentina/Salta", zones[0]);
+    try std.testing.expectEqualStrings("America/New_York", zones[1]);
+    try std.testing.expectEqualStrings("Europe/Berlin", zones[2]);
+    try std.testing.expectEqualStrings("UTC", zones[3]);
+}
+
+test "the largest free stretch of a GPT disk, aligned, whatever the table's order" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    // As `sfdisk --json` prints a Windows layout with room before the recovery partition.
+    const t =
+        \\{"partitiontable": {"label": "gpt", "unit": "sectors", "firstlba": 2048, "lastlba": 41943006, "sectorsize": 512,
+        \\ "partitions": [{"start": 33554432, "size": 1433600}, {"start": 2048, "size": 204800},
+        \\                {"start": 206848, "size": 32768}, {"start": 239616, "size": 12582913}]}}
+    ;
+    const f = (try largestFree(a, t)).?;
+    try std.testing.expectEqual(@as(u64, 12824576), f.start); // the next MiB after an odd end
+    try std.testing.expectEqual(@as(u64, 33554432 - 12824576), f.sectors);
+    // A full disk, an MBR disk and a partition without a place give nothing.
+    try std.testing.expect(try largestFree(a, "{\"partitiontable\": {\"label\": \"gpt\", \"unit\": \"sectors\", \"firstlba\": 2048, \"lastlba\": 4095, \"partitions\": [{\"start\": 2048, \"size\": 2048}]}}") == null);
+    try std.testing.expect(try largestFree(a, "{\"partitiontable\": {\"label\": \"dos\", \"unit\": \"sectors\"}}") == null);
+    try std.testing.expect(try largestFree(a, "{\"partitiontable\": {\"label\": \"gpt\", \"unit\": \"sectors\", \"firstlba\": 2048, \"lastlba\": 999999, \"partitions\": [{\"size\": 2048}]}}") == null);
+    // 4096-byte sectors: aligned to 256 of them.
+    const big = (try largestFree(a, "{\"partitiontable\": {\"label\": \"gpt\", \"unit\": \"sectors\", \"firstlba\": 6, \"lastlba\": 100000, \"sectorsize\": 4096}}")).?;
+    try std.testing.expectEqual(@as(u64, 256), big.start);
 }

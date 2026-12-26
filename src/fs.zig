@@ -47,7 +47,7 @@ pub fn info(fs: Fs) Info {
 
 /// The optional programs the probe looks for on the live disc (ext4's mkfs and
 /// mkfs.vfat are required programs, checked by 5.1).
-pub const candidate_tools = [_][]const u8{ "mkfs.ext2", "mkfs.ext3", "mkfs.btrfs", "mkfs.xfs", "zpool", "zfs" };
+pub const candidate_tools = [_][]const u8{ "mkfs.ext2", "mkfs.ext3", "mkfs.btrfs", "btrfs", "mkfs.xfs", "zpool", "zfs" };
 
 /// The kernel config symbols the probe looks for (`CONFIG_<name>=y`).
 pub const kernel_symbols = [_][]const u8{ "BTRFS_FS", "XFS_FS" };
@@ -71,6 +71,11 @@ fn has(list: []const []const u8, name: []const u8) bool {
 pub const BootCheck = struct {
     readable: bool,
     loader: []const u8,
+    /// A ZFS root can be booted here: dklilo, and an image with ZFS and its initramfs hook.
+    zfs: bool = false,
+    /// A filesystem that is a module can be used: the image has dkinitramfs (for `/`), or the running
+    /// system mounts it, and loads the module itself (the other mounts).
+    initramfs: bool = false,
 };
 
 /// SPEC.md 5.3.4: the tools first (so a missing tool is what the user is told,
@@ -88,33 +93,44 @@ pub fn availability(arena: Allocator, fs: Fs, tools: []const []const u8, kernel_
     if (n > 0) {
         return .{ .unusable = try std.fmt.allocPrint(arena, "the live disc is missing {s} (package {s})", .{ missing.items, i.package }) };
     }
-    if (fs == .zfs) return .{ .unusable = "ZFS needs an initramfs with the ZFS module, which installed systems do not have yet" };
+    if (fs == .zfs and !boot.zfs) return .{ .unusable = "ZFS needs dklilo, and an image with zfs, its kernel module and zfs-initramfs" };
     if (i.kernel_symbol) |sym| {
-        if (!has(kernel_builtin, sym)) {
-            return .{ .unusable = try std.fmt.allocPrint(arena, "{s} is a module in this kernel, so it needs an initramfs, which installed systems do not have yet (it is built in from linux r4)", .{i.name}) };
+        if (!has(kernel_builtin, sym) and !boot.initramfs) {
+            return .{ .unusable = try std.fmt.allocPrint(arena, "{s} is a module in this kernel, so it needs an initramfs, and this image has no dkinitramfs", .{i.name}) };
         }
     }
     if (!boot.readable) {
-        return .{ .unusable = try std.fmt.allocPrint(arena, "{s} cannot read {s}: choose GRUB or systemd-boot as the boot loader", .{ boot.loader, i.name }) };
+        return .{ .unusable = try std.fmt.allocPrint(arena, "{s} cannot read {s}: it needs a separate /boot partition", .{ boot.loader, i.name }) };
     }
     return .ok;
 }
 
+/// The filesystem of a root partition that can be kept, from what lsblk says it holds.
+pub fn keptRoot(fstype: ?[]const u8) ?Fs {
+    const fs = parse(fstype orelse return null) orelse return null;
+    return switch (fs) {
+        .ext4, .ext3, .ext2, .btrfs, .xfs => fs,
+        else => null,
+    };
+}
+
 /// The command that makes the filesystem on `dev`. `force`: overwrite what is
 /// there (an existing partition that held a filesystem). `grub_boot`: GRUB has
-/// to read `/boot` from it.
-pub fn mkfsArgv(arena: Allocator, fs: Fs, label: []const u8, uuid: []const u8, dev: []const u8, force: bool, grub_boot: bool) Allocator.Error![]const []const u8 {
+/// to read `/boot` from it. `label` null: no label (nothing refers to one).
+pub fn mkfsArgv(arena: Allocator, fs: Fs, label: ?[]const u8, uuid: []const u8, dev: []const u8, force: bool, grub_boot: bool) Allocator.Error![]const []const u8 {
     var a: std.ArrayList([]const u8) = .empty;
     switch (fs) {
         .ext4, .ext3, .ext2 => {
             try a.append(arena, try std.fmt.allocPrint(arena, "mkfs.{s}", .{info(fs).name}));
             if (force) try a.append(arena, "-F");
-            try a.appendSlice(arena, &.{ "-L", label, "-U", uuid, dev });
+            if (label) |l| try a.appendSlice(arena, &.{ "-L", l });
+            try a.appendSlice(arena, &.{ "-U", uuid, dev });
         },
         .btrfs => {
             try a.append(arena, "mkfs.btrfs");
             if (force) try a.append(arena, "-f");
-            try a.appendSlice(arena, &.{ "-L", label, "-U", uuid, dev });
+            if (label) |l| try a.appendSlice(arena, &.{ "-L", l });
+            try a.appendSlice(arena, &.{ "-U", uuid, dev });
         },
         .xfs => {
             try a.append(arena, "mkfs.xfs");
@@ -122,9 +138,10 @@ pub fn mkfsArgv(arena: Allocator, fs: Fs, label: []const u8, uuid: []const u8, d
             // GRUB 2.12 can't read XFS with these, which mkfs.xfs turns on by
             // default: grub-install fails with "unknown filesystem" after the erase.
             if (grub_boot) try a.appendSlice(arena, &.{ "-i", "nrext64=0,exchange=0", "-n", "parent=0" });
-            try a.appendSlice(arena, &.{ "-L", label, "-m", try std.fmt.allocPrint(arena, "uuid={s}", .{uuid}), dev });
+            if (label) |l| try a.appendSlice(arena, &.{ "-L", l });
+            try a.appendSlice(arena, &.{ "-m", try std.fmt.allocPrint(arena, "uuid={s}", .{uuid}), dev });
         },
-        // Not selectable (availability): the pool is made by a later release.
+        // Only as a root, whose pool the planner makes itself (plan.makeZfsPool).
         .zfs => try a.appendSlice(arena, &.{ "zpool", "create", dev }),
     }
     return a.items;
@@ -158,9 +175,11 @@ test "btrfs needs mkfs.btrfs and a kernel that has it built in" {
     const module = try availability(a, .btrfs, &.{"mkfs.btrfs"}, &.{}, ok_boot);
     try std.testing.expect(std.mem.indexOf(u8, module.unusable, "needs an initramfs") != null);
     try std.testing.expect((try availability(a, .btrfs, &.{"mkfs.btrfs"}, &.{"BTRFS_FS"}, ok_boot)) == .ok);
+    const with_initramfs: BootCheck = .{ .readable = true, .loader = "dklilo", .initramfs = true };
+    try std.testing.expect((try availability(a, .btrfs, &.{"mkfs.btrfs"}, &.{}, with_initramfs)) == .ok);
 }
 
-test "xfs and zfs are listed with the reason they cannot be chosen yet" {
+test "xfs and zfs are listed with the reason they cannot be chosen" {
     var st = arenaTest();
     defer st.deinit();
     const a = st.allocator();
@@ -169,7 +188,9 @@ test "xfs and zfs are listed with the reason they cannot be chosen yet" {
     const xm = try availability(a, .xfs, &.{}, &.{}, dklilo_boot);
     try std.testing.expectEqualStrings("the live disc is missing mkfs.xfs (package xfsprogs)", xm.unusable);
     const z = try availability(a, .zfs, &.{ "zpool", "zfs" }, &.{}, ok_boot);
-    try std.testing.expect(std.mem.indexOf(u8, z.unusable, "initramfs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, z.unusable, "zfs-initramfs") != null);
+    const unread = try availability(a, .zfs, &.{ "zpool", "zfs" }, &.{}, .{ .readable = false, .loader = "dklilo", .zfs = true });
+    try std.testing.expect(std.mem.indexOf(u8, unread.unusable, "separate /boot") != null);
     const zm = try availability(a, .zfs, &.{"zfs"}, &.{}, dklilo_boot);
     try std.testing.expectEqualStrings("the live disc is missing zpool (package zfs)", zm.unusable);
     const zb = try availability(a, .zfs, &.{}, &.{}, dklilo_boot);
@@ -188,9 +209,9 @@ test "mkfs command lines" {
     var st = arenaTest();
     defer st.deinit();
     const a = st.allocator();
-    const e = try mkfsArgv(a, .ext4, "dkrescue", "u-u-i-d", "/dev/sda3", false, false);
+    const e = try mkfsArgv(a, .ext4, null, "u-u-i-d", "/dev/sda3", false, false);
     try std.testing.expectEqualSlices(u8, "mkfs.ext4", e[0]);
-    try std.testing.expectEqual(@as(usize, 6), e.len);
+    try std.testing.expectEqual(@as(usize, 4), e.len);
     const e2 = try mkfsArgv(a, .ext2, "x", "u", "/dev/sda3", true, false);
     try std.testing.expectEqualStrings("mkfs.ext2", e2[0]);
     try std.testing.expectEqualStrings("-F", e2[1]);

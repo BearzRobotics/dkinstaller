@@ -4,3 +4,6 @@ __pycache__/
 .claude/settings.local.json
 zig-pkg/
 docs/bugs/
+
+# Disc images are never committed (the Windows ISO must not reach GitHub).
+*.[iI][sS][oO]

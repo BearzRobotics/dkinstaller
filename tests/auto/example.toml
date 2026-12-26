@@ -6,25 +6,57 @@
 # (first installable disk not on USB) or largest (biggest installable disk).
 disk = "largest"
 # Existing partitions instead: partitioning = "existing" and a [partitions] section.
+# Beside another system: partitioning = "free-space" adds one root partition in the unused space of a
+# GPT disk (UEFI only) and shares its EFI System Partition. [partitions] may then only name esp.
 partitioning = "auto"
 # auto (the default): install for the way the live system booted. bios: install for BIOS/legacy boot
 # even when the live system booted with UEFI. (There is no "uefi": a BIOS boot cannot make UEFI boot entries.)
 #firmware = "auto"
-# The root filesystem: ext4 (the default), ext3, ext2, btrfs or xfs (not with dklilo, which cannot read it).
-# zfs is refused (it needs an initramfs), as is a filesystem whose tools are not on the live disc, or that
-# the installed kernel cannot mount without one, with the reason (SPEC.md 5.3.4).
+# The root filesystem: ext4 (the default), ext3, ext2, btrfs, xfs or
+# zfs (dklilo, on an image with the ZFS packages). With dklilo, xfs and zfs get their own /boot: made by the installer
+# with "auto" and "free-space"; with "existing", give a [[partitions.mount]] at /boot. A filesystem whose tools are not on
+# the live disc, or that the installed system cannot boot from, is refused with the reason (SPEC.md 5.3.4).
 #root_fs = "ext4"
 # REQUIRED for an autoinstall. Must name the disk the plan erases: its path, its
 # kernel name, or a /dev/disk/by-id/... link to it. A selector is not enough.
 confirm_erase = "/dev/nvme0n1"
+# Needed, besides the above, to erase or format an NTFS, ReFS or BitLocker volume, a Windows recovery
+# or dynamic-disk partition, or the partition with Windows Boot Manager. Without it the install is
+# refused. Back up first, and save the BitLocker recovery key somewhere else.
+#erase_windows = false
+# Needed for a BIOS install on chosen partitions when Windows or NTFS data stays on the disk that gets
+# the boot loader: its startup code is replaced, and a BIOS Windows may then not start. Separate from
+# erase_windows.
+#replace_windows_boot_code = false
+# dklilo only: an extra boot menu entry that stops at a text login instead of the desktop (the image needs its
+# text-boot service).
+#text_login_entry = false
+# Encrypt the root (LUKS2): partitioning = "auto" with dklilo, not zfs, on an image with cryptsetup-initramfs
+# and age. The installer makes the passphrase and keeps it only encrypted to this key (ssh-ed25519 or ssh-rsa).
+#encrypt_public_key = "ssh-ed25519 AAAA... you@example"
+# Also write the encrypted passphrase to this path on the live system.
+#encrypt_key_output = "/run/disk-passphrase.age"
+# btrfs on the whole disk, or zfs anywhere, with dklilo is laid out for system snapshots. false: same layout,
+# but the new system is told not to take any. Default true.
+# system_snapshots = false
+
 # reboot (default), poweroff or shell, after everything is unmounted.
 when_done = "reboot"
 
-# With partitioning = "existing" only. Partitions may be on any disk; each is kept unless format = true
+# Mount points work with every partitioning (root_options only with "existing"; with "auto", only other
+# disks). Partitions may be on any disk (device may also be a drive without partitions, or an NTFS
+# partition, which is only kept); each is kept unless format = true
 # (/boot, /var, /opt and /root must be formatted). An autoinstall formats only on the confirmed disk.
 #[partitions]
+# With "free-space" only: first shrink this NTFS partition and give the new system this many GiB. Back up first.
+#shrink = "nvme0n1p3"
+#shrink_gib = 60
 #root = "nvme0n1p3"
 #esp = "nvme0n1p1"
+# true (the default) formats the root. false keeps its filesystem and files (ext2/3/4, btrfs or xfs;
+# not with systemd-boot): the system is copied over them, replacing files with the same names, and
+# root_fs is ignored. Refused if /home there has the live user's folder.
+#format_root = true
 #root_options = "defaults,noatime"
 #[[partitions.mount]]
 #device = "sda1"
@@ -46,8 +78,10 @@ timezone = "Europe/Berlin"
 keymap = "de"
 ntp = true
 firewall = true
-# permissive (default), enforcing or disabled; needs the SELinux policy in the image.
-selinux = "permissive"
+# permissive, enforcing or disabled; needs the SELinux policy in the image.
+# Left out: the image's /etc/selinux/config stays as it is. The screens default to enforcing.
+# Enforcing falls back to permissive if the new system cannot be labelled.
+selinux = "enforcing"
 
 [services]
 # Names of dinit services in the image (/etc/dinit.d, /usr/lib/dinit.d).
@@ -87,7 +121,7 @@ name = "eth2"
 kind = "disabled"
 
 # Extra packages from a repository medium (apks/<arch>/ on /mnt/cdrom or --repo).
-# Without such a medium the install is refused, so the section is commented out.
+# Without such a medium (and without online = true) the install is refused, so the section is commented out.
 #[packages]
 #install = ["curl", "htop"]
 #keep_repo = false

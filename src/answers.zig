@@ -4,18 +4,20 @@
 //! File format: TOML, one table per section. The complete, commented example is
 //! tests/auto/example.toml (also in docs/AUTOINSTALL.md). Sections:
 //!
-//!     [install]     disk, partitioning ("auto" or "existing"), firmware, root_fs, bootloader,
+//!     [install]     disk, partitioning ("auto", "free-space" or "existing"), firmware, root_fs, bootloader,
 //!                   confirm_erase, when_done
 //!     [partitions]  root, esp, bios_boot, format_esp, set_esp_type, set_bios_boot_type, root_options,
 //!                   and one [[partitions.mount]] (device, at, format, fs, options) per extra mount
-//!     [system]      hostname, domain, root_hash, user, user_hash, timezone, keymap,
+//!     [system]      hostname, domain, root_hash, user, user_hash, user_admin, timezone, keymap,
 //!                   ntp, firewall, selinux
+//!     [[users]]     name, hash, admin: one per further user
 //!     [services]    enable = ["name"], disable = ["name"]
 //!     [ssh]         enable, root_login, password_auth, authorized_key, generate_key,
 //!                   allow_lockout
 //!     [network]     mode, copy, dns = [..], search, wifi_ssid, wifi_psk, wifi_hidden,
 //!                   and one [[network.iface]] (name, kind, address, gateway) per interface
-//!     [packages]    install = ["name"], keep_repo, trust_medium_key
+//!     [packages]    install = ["name"], keep_repo, trust_medium_key,
+//!                   upgrade, online
 //!     [post]        commands = ["sh -c command", ...]
 //!
 //! Passwords are crypt(3) hashes, never plain text. Unknown sections and keys
@@ -31,8 +33,9 @@ const Allocator = std.mem.Allocator;
 
 pub const Mount = mounts_mod.Mount;
 
-/// How the disk is partitioned (manual `cfdisk` ends up as `existing`).
-pub const Partitioning = enum { auto, existing };
+/// How the disk is partitioned (manual `cfdisk` ends up as `existing`). `free-space` makes one
+/// new root partition where the disk has room and leaves every other partition alone.
+pub const Partitioning = enum { auto, @"free-space", existing };
 
 /// Which kind of boot the new system is installed for: the one the live system
 /// booted with, or BIOS whatever that was (a machine that can boot both ways).
@@ -167,6 +170,14 @@ pub const RootLogin = enum {
     yes,
 };
 
+/// A user besides the first one (`Answers.user`).
+pub const ExtraUser = struct {
+    name: []const u8,
+    pw: Password,
+    /// In the wheel group, so it can use sudo.
+    admin: bool = false,
+};
+
 /// The SSH screen's answers.
 pub const Ssh = struct {
     /// Null: leave the service as the image has it.
@@ -207,11 +218,17 @@ pub const Answers = struct {
     root: ?[]const u8 = null,
     esp: ?[]const u8 = null,
     bios_boot: ?[]const u8 = null,
+    /// Free space only: the NTFS partition to shrink first, and by how much.
+    shrink: ?[]const u8 = null,
+    shrink_gib: u64 = 0,
     /// Existing path only: the root's fstab options (null: the filesystem's usual ones), and
     /// further partitions, on any disk, that the new system mounts.
     root_options: ?[]const u8 = null,
     mounts: []const mounts_mod.Mount = &.{},
-    /// Format the (existing) ESP. Root is always formatted.
+    /// Existing path: format the root. Off: its filesystem and files stay, the system is
+    /// copied over them, and `root_fs` is whatever the partition holds.
+    format_root: bool = true,
+    /// Format the (existing) ESP.
     format_esp: bool = false,
     /// Rewrite the partition type of the chosen ESP / BIOS boot partition.
     set_esp_type: bool = false,
@@ -220,10 +237,31 @@ pub const Answers = struct {
     root_pw: Password,
     user: []const u8,
     user_pw: Password,
+    /// The first user is in the wheel group (can use sudo).
+    user_admin: bool = true,
+    /// Further users, each with its own password and admin choice. The first user alone owns the ssh key.
+    extra_users: []const ExtraUser = &.{},
     timezone: []const u8 = "UTC",
     keymap: ?[]const u8 = null,
+    /// Encrypt the root with this passphrase (LUKS2); null: no encryption. Typed on the screens, or generated for
+    /// `encrypt_public_key`: an answers file never holds it.
+    encrypt_passphrase: ?[]const u8 = null,
+    /// Answers file: encrypt, with a generated passphrase that only this SSH key's owner can read back.
+    encrypt_public_key: ?[]const u8 = null,
+    /// Also write the encrypted passphrase here (a path on the live system).
+    encrypt_key_output: ?[]const u8 = null,
+    /// The generated passphrase encrypted to `encrypt_public_key` (age, armored). Set by the program, not read.
+    encrypted_passphrase: ?[]const u8 = null,
+    /// dklilo: an extra boot menu entry that stops at a text login.
+    text_login_entry: bool = false,
+    /// Off: the new system is told not to take snapshots. The layout for them is made either way.
+    system_snapshots: bool = true,
     /// Autoinstall: the disk (path, kernel name or by-id link) the file allows to be erased.
     confirm_erase: ?[]const u8 = null,
+    /// Windows, BitLocker or NTFS volumes may be erased or formatted.
+    erase_windows: bool = false,
+    /// A BIOS boot loader may go on a disk that keeps Windows or NTFS data.
+    replace_windows_boot_code: bool = false,
     when_done: WhenDone = .reboot,
     /// Commands run with `sh -c` in the new system, after configuration (soft).
     post: []const []const u8 = &.{},
@@ -246,6 +284,11 @@ pub const Answers = struct {
     keep_repo: bool = false,
     /// Accept a repository signed with a key the system does not already trust.
     trust_medium_key: bool = false,
+    /// Upgrade everything already installed from the repository, before the packages are added.
+    upgrade: bool = false,
+    /// Take the packages (and the upgrade) from the live system's own repositories over the
+    /// network, not from a medium. Needs a working network on the live system.
+    online: bool = false,
 };
 
 /// Where and why parsing failed.
@@ -265,6 +308,52 @@ pub fn validHostname(name: []const u8) bool {
         for (l) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
     }
     return true;
+}
+
+/// Why `s` can't be the disk passphrase, or null. Printable ASCII only: it is typed again at boot, before anything
+/// that could compose other characters.
+pub fn passphraseError(s: []const u8) ?[]const u8 {
+    if (s.len < 8) return "Use at least 8 characters.";
+    if (s.len > 128) return "Use at most 128 characters.";
+    for (s) |c| if (c < 0x20 or c > 0x7e) return "Only plain letters, digits, punctuation and spaces.";
+    return null;
+}
+
+/// 32 characters that are hard to mistake for each other, so each random byte picks one without bias.
+const passphrase_alphabet = "abcdefghijkmnopqrstuvwxz23456789";
+
+/// Random bytes `generatePassphrase` needs.
+pub const passphrase_entropy = 30;
+
+/// 30 characters (150 bits) in groups of five.
+pub fn generatePassphrase(arena: Allocator, random: *const [passphrase_entropy]u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (random, 0..) |r, i| {
+        if (i > 0 and i % 5 == 0) try out.append(arena, '-');
+        try out.append(arena, passphrase_alphabet[r % passphrase_alphabet.len]);
+    }
+    return out.items;
+}
+
+test "a generated passphrase, and the keys an answers file may name" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    try std.testing.expectEqual(@as(usize, 32), passphrase_alphabet.len);
+    const random: [passphrase_entropy]u8 = @splat(33);
+    const pw = try generatePassphrase(arena, &random);
+    try std.testing.expectEqualStrings("bbbbb-bbbbb-bbbbb-bbbbb-bbbbb-bbbbb", pw);
+    try std.testing.expect(passphraseError(pw) == null);
+    const system = "[system]\nroot_hash = \"$6$saltsalt$rootrootrootroot\"\nuser = \"u\"\nuser_hash = \"$6$saltsalt$useruseruseruser\"\n";
+    const install = "[install]\ndisk = \"sda\"\npartitioning = \"auto\"\n";
+    const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample me";
+    var diag: Diag = .{};
+    const a = try parse(arena, install ++ "encrypt_public_key = \"" ++ key ++ "\"\n" ++ system, &diag);
+    try std.testing.expectEqualStrings(key, a.encrypt_public_key.?);
+    try std.testing.expect(a.encrypt_passphrase == null);
+    try std.testing.expect(std.meta.isError(parse(arena, install ++ "encrypt_public_key = \"ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHA\"\n" ++ system, &diag)));
+    try std.testing.expect(std.meta.isError(parse(arena, install ++ "encrypt_passphrase = \"correct horse\"\n" ++ system, &diag)));
+    try std.testing.expect(std.meta.isError(parse(arena, install ++ "encrypt_key_output = \"/x\"\n" ++ system, &diag)));
 }
 
 /// `useradd`'s default rule: `[a-z_][a-z0-9_-]*$?`, 32 characters at most.
@@ -335,7 +424,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     };
     const root = doc.root;
     var p: Parser = .{ .arena = arena, .diag = diag };
-    try p.only(root, &.{ "install", "partitions", "system", "services", "ssh", "network", "packages", "post" }, "");
+    try p.only(root, &.{ "install", "partitions", "system", "users", "services", "ssh", "network", "packages", "post" }, "");
 
     var a: Answers = .{
         .disk = "",
@@ -346,13 +435,28 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     };
 
     const install = try p.section(root, "install") orelse return fail(diag, "[install] is required");
-    try p.only(install, &.{ "disk", "partitioning", "firmware", "root_fs", "bootloader", "confirm_erase", "when_done" }, "install");
+    try p.only(install, &.{ "disk", "partitioning", "firmware", "root_fs", "bootloader", "confirm_erase", "erase_windows", "replace_windows_boot_code", "when_done", "text_login_entry", "system_snapshots", "encrypt_public_key", "encrypt_key_output" }, "install");
     a.disk = try p.str(install, "install", "disk") orelse return fail(diag, "[install] disk is required");
-    a.partitioning = try p.enumv(Partitioning, install, "install", "partitioning", "auto or existing") orelse
+    a.partitioning = try p.enumv(Partitioning, install, "install", "partitioning", "auto, free-space or existing") orelse
         return fail(diag, "[install] partitioning is required");
     if (try p.str(install, "install", "confirm_erase")) |v| {
         if (v.len == 0 or v[0] != '/' and !validIfaceName(v)) return fail(diag, "confirm_erase must be a device path or a kernel name");
         a.confirm_erase = v;
+    }
+    if (try p.boolean(install, "install", "erase_windows")) |v| a.erase_windows = v;
+    if (try p.boolean(install, "install", "replace_windows_boot_code")) |v| a.replace_windows_boot_code = v;
+    if (try p.boolean(install, "install", "text_login_entry")) |v| a.text_login_entry = v;
+    if (try p.boolean(install, "install", "system_snapshots")) |v| a.system_snapshots = v;
+    if (try p.str(install, "install", "encrypt_public_key")) |v| {
+        // What `age` encrypts to; it refuses ecdsa and hardware (sk-) keys.
+        if (!validPubKey(v) or !(std.mem.startsWith(u8, v, "ssh-ed25519 ") or std.mem.startsWith(u8, v, "ssh-rsa ")))
+            return fail(diag, "[install] encrypt_public_key must be an ssh-ed25519 or ssh-rsa public key line");
+        a.encrypt_public_key = v;
+    }
+    if (try p.str(install, "install", "encrypt_key_output")) |v| {
+        if (a.encrypt_public_key == null) return fail(diag, "[install] encrypt_key_output goes with encrypt_public_key");
+        if (v.len < 2 or v[0] != '/') return fail(diag, "[install] encrypt_key_output must be an absolute path");
+        a.encrypt_key_output = v;
     }
     if (try p.enumv(WhenDone, install, "install", "when_done", "reboot, poweroff or shell")) |v| a.when_done = v;
     if (try p.enumv(FirmwareChoice, install, "install", "firmware", "auto or bios")) |v| a.firmware = v;
@@ -360,20 +464,29 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     if (try p.enumv(bl_mod.Bootloader, install, "install", "bootloader", "dklilo, grub or systemd-boot")) |v| a.bootloader = v;
 
     if (try p.section(root, "partitions")) |t| {
-        try p.only(t, &.{ "root", "esp", "bios_boot", "format_esp", "set_esp_type", "set_bios_boot_type", "root_options", "mount" }, "partitions");
+        try p.only(t, &.{ "root", "esp", "bios_boot", "format_root", "format_esp", "set_esp_type", "set_bios_boot_type", "root_options", "shrink", "shrink_gib", "mount" }, "partitions");
         a.root_options = try p.str(t, "partitions", "root_options");
         if (a.root_options) |o| if (mounts_mod.optionsError(o) != null) return fail(diag, "invalid root_options (comma-separated, no spaces)");
         a.mounts = try parseMounts(arena, &p, t);
         a.root = try p.str(t, "partitions", "root");
         a.esp = try p.str(t, "partitions", "esp");
         a.bios_boot = try p.str(t, "partitions", "bios_boot");
+        a.shrink = try p.str(t, "partitions", "shrink");
+        if (t.get("shrink_gib")) |v| switch (v) {
+            .integer => |n| {
+                if (n < 1) return fail(diag, "[partitions] shrink_gib must be 1 or more");
+                a.shrink_gib = @intCast(n);
+            },
+            else => return fail(diag, "[partitions] shrink_gib must be a number of GiB"),
+        };
+        if (try p.boolean(t, "partitions", "format_root")) |v| a.format_root = v;
         if (try p.boolean(t, "partitions", "format_esp")) |v| a.format_esp = v;
         if (try p.boolean(t, "partitions", "set_esp_type")) |v| a.set_esp_type = v;
         if (try p.boolean(t, "partitions", "set_bios_boot_type")) |v| a.set_bios_boot_type = v;
     }
 
     const sys = try p.section(root, "system") orelse return fail(diag, "[system] is required");
-    try p.only(sys, &.{ "hostname", "domain", "root_hash", "user", "user_hash", "timezone", "keymap", "ntp", "firewall", "selinux" }, "system");
+    try p.only(sys, &.{ "hostname", "domain", "root_hash", "user", "user_hash", "user_admin", "timezone", "keymap", "ntp", "firewall", "selinux" }, "system");
     if (try p.str(sys, "system", "hostname")) |v| {
         if (!validHostname(v)) return fail(diag, "invalid hostname");
         a.hostname = v;
@@ -390,6 +503,31 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     const user_hash = try p.str(sys, "system", "user_hash") orelse return fail(diag, "[system] user_hash is required");
     if (!validHash(user_hash)) return fail(diag, "user_hash is not a crypt hash (passwords are never plain text)");
     a.user_pw = .{ .hash = user_hash };
+    if (try p.boolean(sys, "system", "user_admin")) |v| a.user_admin = v;
+    if (root.get("users")) |v| {
+        const shape = "users must be an array of tables: [[users]]";
+        const arr = switch (v) {
+            .array => |x| x,
+            else => return fail(diag, shape),
+        };
+        var list: std.ArrayList(ExtraUser) = .empty;
+        for (arr.items.items) |item| {
+            const it = switch (item) {
+                .table => |x| x,
+                else => return fail(diag, shape),
+            };
+            try p.only(it, &.{ "name", "hash", "admin" }, "users");
+            const name = try p.str(it, "users", "name") orelse return fail(diag, "[[users]] needs a name");
+            if (!validUsername(name)) return fail(diag, "invalid user name in [[users]]");
+            if (std.mem.eql(u8, name, a.user) or std.mem.eql(u8, name, "root")) return fail(diag, "[[users]] repeats a user name (or is root)");
+            for (list.items) |o| if (std.mem.eql(u8, o.name, name)) return fail(diag, "[[users]] repeats a user name");
+            const hash = try p.str(it, "users", "hash") orelse return fail(diag, "[[users]] needs a hash");
+            if (!validHash(hash)) return fail(diag, "[[users]] hash is not a crypt hash (passwords are never plain text)");
+            const admin = try p.boolean(it, "users", "admin") orelse false;
+            try list.append(arena, .{ .name = name, .pw = .{ .hash = hash }, .admin = admin });
+        }
+        a.extra_users = list.items;
+    }
     if (try p.str(sys, "system", "timezone")) |v| {
         if (!validTimezone(v)) return fail(diag, "invalid timezone");
         a.timezone = v;
@@ -479,10 +617,12 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     }
 
     if (try p.section(root, "packages")) |t| {
-        try p.only(t, &.{ "install", "keep_repo", "trust_medium_key" }, "packages");
+        try p.only(t, &.{ "install", "keep_repo", "trust_medium_key", "upgrade", "online" }, "packages");
         a.packages = try p.strings(t, "packages", "install", validPackageName, "invalid package name");
         if (try p.boolean(t, "packages", "keep_repo")) |v| a.keep_repo = v;
         if (try p.boolean(t, "packages", "trust_medium_key")) |v| a.trust_medium_key = v;
+        if (try p.boolean(t, "packages", "upgrade")) |v| a.upgrade = v;
+        if (try p.boolean(t, "packages", "online")) |v| a.online = v;
     }
 
     if (try p.section(root, "post")) |t| {
@@ -490,7 +630,11 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
         a.post = try p.strings(t, "post", "commands", nonEmpty, "empty command");
     }
 
-    if (a.partitioning == .auto and (a.mounts.len > 0 or a.root_options != null)) return fail(diag, "root_options and [[partitions.mount]] are only for partitioning = \"existing\"");
+    if (a.partitioning != .existing and a.root_options != null) return fail(diag, "root_options is only for partitioning = \"existing\"");
+    if (a.partitioning == .@"free-space" and (a.root != null or !a.format_root or a.format_esp))
+        return fail(diag, "with partitioning = \"free-space\" only [partitions] esp and shrink can be set: the root is new, and the EFI System Partition is never formatted");
+    if ((a.shrink == null) != (a.shrink_gib == 0)) return fail(diag, "[partitions] shrink and shrink_gib go together");
+    if (a.shrink != null and a.partitioning != .@"free-space") return fail(diag, "[partitions] shrink is only for partitioning = \"free-space\"");
     if (a.partitioning == .existing and a.root == null) return fail(diag, "[partitions] root is required for existing partitioning");
     return a;
 }
@@ -535,6 +679,25 @@ fn nonEmpty(s: []const u8) bool {
 
 /// Reads typed values out of the parsed document, with errors that name the
 /// section and key.
+/// One `services.d` drop-in of the image: a `[services]` section as in an answers file.
+pub const ServiceDefaults = struct { enable: []const []const u8 = &.{}, disable: []const []const u8 = &.{} };
+
+pub fn parseServiceDefaults(arena: Allocator, text: []const u8, diag: *Diag) !ServiceDefaults {
+    var tdiag: toml.Diagnostic = .{};
+    const doc = toml.Document.parse(arena, text, .{}, &tdiag) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fail(diag, try std.fmt.allocPrint(arena, "line {d}: {s}", .{ tdiag.line, tdiag.message })),
+    };
+    var p: Parser = .{ .arena = arena, .diag = diag };
+    try p.only(doc.root, &.{"services"}, "");
+    const t = try p.section(doc.root, "services") orelse return .{};
+    try p.only(t, &.{ "enable", "disable" }, "services");
+    return .{
+        .enable = try p.strings(t, "services", "enable", validServiceName, "invalid service name"),
+        .disable = try p.strings(t, "services", "disable", validServiceName, "invalid service name"),
+    };
+}
+
 const Parser = struct {
     arena: Allocator,
     diag: *Diag,
@@ -650,6 +813,42 @@ test "validators" {
     try std.testing.expect(!validTimezone("../etc/passwd"));
 }
 
+test "parse: user_admin and [[users]]" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: Diag = .{};
+    const head =
+        \\[install]
+        \\disk = "sda"
+        \\partitioning = "auto"
+        \\[system]
+        \\root_hash = "$6$salt$roothash"
+        \\user = "dakota"
+        \\user_hash = "$6$salt$userhash"
+        \\
+    ;
+    var a = try parse(arena, head, &diag);
+    try std.testing.expect(a.user_admin);
+    try std.testing.expectEqual(@as(usize, 0), a.extra_users.len);
+    a = try parse(arena, head ++
+        \\user_admin = false
+        \\[[users]]
+        \\name = "bob"
+        \\hash = "$6$salt$bobhash"
+        \\[[users]]
+        \\name = "carol"
+        \\hash = "$6$salt$carolhash"
+        \\admin = true
+    , &diag);
+    try std.testing.expect(!a.user_admin);
+    try std.testing.expectEqual(@as(usize, 2), a.extra_users.len);
+    try std.testing.expect(!a.extra_users[0].admin);
+    try std.testing.expect(a.extra_users[1].admin);
+    try std.testing.expectError(error.BadAnswers, parse(arena, head ++ "[[users]]\nname = \"dakota\"\nhash = \"$6$salt$h\"\n", &diag));
+    try std.testing.expectError(error.BadAnswers, parse(arena, head ++ "[[users]]\nname = \"bob\"\n", &diag));
+}
+
 test "parse a full answers file" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -712,7 +911,10 @@ test "parse the packages section" {
     const a = try parse(arena_state.allocator(), base, &diag);
     try std.testing.expectEqual(@as(usize, 3), a.packages.len);
     try std.testing.expectEqualStrings("htop", a.packages[1]);
-    try std.testing.expect(a.keep_repo);
+    try std.testing.expect(a.keep_repo and !a.upgrade and !a.online);
+    const online = try std.mem.concat(arena_state.allocator(), u8, &.{ base, "\nupgrade = true\nonline = true\n" });
+    const o = try parse(arena_state.allocator(), online, &diag);
+    try std.testing.expect(o.upgrade and o.online);
     // Well-formed TOML with a name apk would read as an option.
     const bad = try std.mem.replaceOwned(u8, arena_state.allocator(), base, "\"htop\"", "\"--root=/\"");
     try std.testing.expectError(error.BadAnswers, parse(arena_state.allocator(), bad, &diag));

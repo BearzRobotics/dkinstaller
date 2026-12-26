@@ -11,11 +11,13 @@ const Io = std.Io;
 const term = @import("term.zig");
 const probe_mod = @import("../probe.zig");
 const answers_mod = @import("../answers.zig");
+const shrink_mod = @import("../shrink.zig");
 const plan_mod = @import("../plan.zig");
 const files = @import("../files.zig");
 const fs_mod = @import("../fs.zig");
 const mounts_mod = @import("../mounts.zig");
 const bl_mod = @import("../bootloader.zig");
+const windows = @import("../windows.zig");
 const execute = @import("../execute.zig");
 
 const Key = term.Key;
@@ -57,6 +59,11 @@ pub const Ui = struct {
         self.script_i += 1;
         if (k == .ctrl_c) return error.Quit;
         return k;
+    }
+
+    /// Drops keys typed while nothing was reading them.
+    fn discardTyped(self: *Ui) void {
+        if (self.terminal) |t| t.discardInput();
     }
 
     fn present(self: *Ui) !void {
@@ -154,18 +161,34 @@ pub const Item = struct {
     sub: ?[]const u8 = null,
     sub_attr: Attr = dim,
     enabled: bool = true,
+    /// Drawn in red: something is wrong with this choice.
+    bad: bool = false,
 };
 
 /// A list to choose from. Returns the index, or null for Esc.
 pub fn menu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize) !?usize {
+    return menuEx(ui, title, intro, items, start, false, null);
+}
+
+/// `menu` for tick lists: Space picks the highlighted item as well as Enter. The caller shows the list again after
+/// each tick; `top` (the first row in view) is kept between calls, so a long list stays where it was and the
+/// highlighted row doesn't jump.
+pub fn tickMenu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize, top: *usize) !?usize {
+    return menuEx(ui, title, intro, items, start, true, top);
+}
+
+fn menuEx(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize, space_picks: bool, keep_top: ?*usize) !?usize {
     var cur: usize = start;
     if (cur >= items.len or !items[cur].enabled) {
         cur = 0;
         while (cur < items.len and !items[cur].enabled) cur += 1;
     }
-    var top: usize = 0;
+    var top: usize = if (keep_top) |t| t.* else 0;
+    defer if (keep_top) |t| {
+        t.* = top;
+    };
     while (true) {
-        const r = ui.frame(title, "Up/Down: move   Enter: choose   Esc: back");
+        const r = ui.frame(title, if (space_picks) "Up/Down: move   Space: tick   Enter: choose   Esc: back" else "Up/Down: move   Enter: choose   Esc: back");
         var y = r.y;
         const intro_lines = try wrap(ui.arena, intro, @intCast(r.w));
         for (intro_lines) |l| {
@@ -174,35 +197,39 @@ pub fn menu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, 
         }
         if (intro_lines.len > 0) y += 1;
         const avail: usize = @intCast(@max(1, r.y + r.h - y));
-        // Keep the selection in view; rows may take two lines.
+        // Second lines are wrapped, so an item may take several rows.
+        const subs = try ui.arena.alloc([]const []const u8, items.len);
+        for (items, subs) |it, *s| s.* = if (it.sub) |t| try wrap(ui.arena, t, @intCast(@max(1, r.w - 4))) else &.{};
+        // Keep the selection in view.
         if (cur < top) top = cur;
-        while (true) {
+        while (top < cur and cur < items.len) {
             var used: usize = 0;
-            for (items[top..], top..) |it, i| {
-                used += if (it.sub != null) 2 else 1;
-                if (i == cur) break;
-            }
+            for (subs[top .. cur + 1]) |s| used += 1 + s.len;
             if (used <= avail) break;
             top += 1;
         }
         var i = top;
         while (i < items.len) : (i += 1) {
             const it = items[i];
-            const rows: i32 = if (it.sub != null) 2 else 1;
+            const rows: i32 = @intCast(1 + subs[i].len);
             if (y + rows > r.y + r.h) break;
             const is_cur = i == cur;
-            var a = if (it.enabled) normal else dim;
-            if (is_cur) a = selected;
+            var a = if (it.bad) danger else if (it.enabled) normal else dim;
+            if (is_cur) {
+                a = if (it.bad) danger else selected;
+                a.reverse = true;
+            }
             ui.screen.fill(r.x, y, r.w, 1, a);
             const n = ui.screen.text(r.x + 1, y, it.label, a, @intCast(r.w - 2));
             if (it.detail.len > 0) {
                 _ = ui.screen.text(r.x + 3 + @as(i32, @intCast(n)), y, it.detail, a, @intCast(@max(0, r.w - 4 - @as(i32, @intCast(n)))));
             }
-            if (it.sub) |sub| {
+            for (subs[i], 1..) |part, n_sub| {
                 var sa = it.sub_attr;
                 if (is_cur) sa.reverse = true;
-                ui.screen.fill(r.x, y + 1, r.w, 1, if (is_cur) selected else normal);
-                _ = ui.screen.text(r.x + 3, y + 1, sub, sa, @intCast(r.w - 4));
+                const sy = y + @as(i32, @intCast(n_sub));
+                ui.screen.fill(r.x, sy, r.w, 1, if (is_cur) selected else normal);
+                _ = ui.screen.text(r.x + 3, sy, part, sa, @intCast(r.w - 4));
             }
             y += rows;
         }
@@ -232,6 +259,7 @@ pub fn menu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, 
             // `cur` is past the end when nothing can be chosen (no usable disk).
             .enter => if (cur < items.len and items[cur].enabled) return cur,
             .esc => return null,
+            .char => |c| if (space_picks and c == ' ' and cur < items.len and items[cur].enabled) return cur,
             else => {},
         }
     }
@@ -246,6 +274,8 @@ pub const InputOpts = struct {
     /// Enter is only accepted when the text equals this.
     expect: ?[]const u8 = null,
     mismatch: []const u8 = "That doesn't match.",
+    /// Reference text under the field, not wrapped; Up and Down scroll it.
+    below: []const []const u8 = &.{},
 };
 
 /// A one-line text field. Returns the text, or null for Esc.
@@ -254,8 +284,9 @@ pub fn input(ui: *Ui, title: []const u8, intro: []const u8, initial: []const u8,
     try buf.appendSlice(ui.arena, initial);
     var pos: usize = buf.items.len;
     var err_msg: ?[]const u8 = null;
+    var top: usize = 0;
     while (true) {
-        const r = ui.frame(title, "Enter: accept   Esc: back");
+        const r = ui.frame(title, if (opts.below.len > 0) "Enter: accept   Up/Down: scroll list   Esc: back" else "Enter: accept   Esc: back");
         var y = r.y;
         for (try wrap(ui.arena, intro, @intCast(r.w))) |l| {
             _ = ui.screen.text(r.x, y, l, normal, @intCast(r.w));
@@ -275,8 +306,17 @@ pub fn input(ui: *Ui, title: []const u8, intro: []const u8, initial: []const u8,
         _ = ui.screen.text(r.x + 1, y, shown[term.byteAtColumn(shown, off)..], selected, view_w);
         ui.screen.cursor = .{ .x = @intCast(r.x + 1 + @as(i32, @intCast(col - off))), .y = @intCast(y) };
         if (err_msg) |m| _ = ui.screen.text(r.x, y + 2, m, danger, @intCast(r.w));
+        const first = y + 4;
+        const room: usize = @intCast(@max(0, r.y + r.h - first));
+        const last_top = opts.below.len -| room;
+        top = @min(top, last_top);
+        for (opts.below[top..@min(opts.below.len, top + room)], 0..) |l, i| {
+            _ = ui.screen.text(r.x, first + @as(i32, @intCast(i)), l, normal, @intCast(r.w));
+        }
 
         switch (try ui.key()) {
+            .up => top -|= 1,
+            .down => top = @min(top + 1, last_top),
             .char => |c| {
                 if (c < 0x20 or c > 0x10ffff) continue;
                 var tmp: [4]u8 = undefined;
@@ -350,11 +390,17 @@ pub fn message(ui: *Ui, title: []const u8, lines: []const []const u8, attr: Attr
 pub const Line = struct { text: []const u8, attr: Attr = normal };
 
 /// A scrollable view. Enter returns true, Esc false.
-pub fn viewer(ui: *Ui, title: []const u8, lines: []const Line, hint: []const u8) !bool {
+pub fn viewer(ui: *Ui, title: []const u8, all: []const Line, hint: []const u8) !bool {
     var top: usize = 0;
     while (true) {
         const r = ui.frame(title, hint);
         const rows: usize = @intCast(r.h);
+        // Long lines are wrapped, never cut: warnings and commands must be readable in full.
+        var wrapped: std.ArrayList(Line) = .empty;
+        for (all) |l| {
+            for (try wrap(ui.arena, l.text, @intCast(@max(1, r.w - 1)))) |part| try wrapped.append(ui.arena, .{ .text = part, .attr = l.attr });
+        }
+        const lines = wrapped.items;
         const max_top = if (lines.len > rows) lines.len - rows else 0;
         if (top > max_top) top = max_top;
         for (lines[top..], 0..) |l, i| {
@@ -401,6 +447,157 @@ pub const Done = struct {
     plan: plan_mod.Plan,
 };
 
+/// One line of a `form`.
+pub const Field = struct {
+    label: []const u8,
+    /// A tick box (`checked`) instead of a text field.
+    check: bool = false,
+    /// Shown as `*`, and kept off the screen.
+    secret: bool = false,
+    /// What the field holds (set again, in the arena, when the form is left).
+    text: []const u8 = "",
+    checked: bool = false,
+    validate: ?*const fn ([]const u8) ?[]const u8 = null,
+    /// Must equal the text of the field with this index.
+    same_as: ?usize = null,
+    mismatch: []const u8 = "That doesn't match.",
+};
+
+/// Several fields on one screen. Tab, Down and Enter go to the next field, Up and Shift-Tab to the previous,
+/// Space ticks a box. Enter on the last text field (nothing but boxes after it) accepts the form: every field is
+/// checked, and the first wrong one is shown. Returns false for Esc; what was typed stays in `fields`.
+pub fn form(ui: *Ui, title: []const u8, intro: []const u8, fields: []Field, extra_error: ?[]const u8) !bool {
+    const bufs = try ui.arena.alloc(std.ArrayList(u8), fields.len);
+    for (bufs, fields) |*b, f| {
+        b.* = .empty;
+        try b.appendSlice(ui.arena, f.text);
+    }
+    var pos = try ui.arena.alloc(usize, fields.len);
+    for (pos, bufs) |*q, b| q.* = b.items.len;
+    var cur: usize = 0;
+    var err_msg: ?[]const u8 = extra_error;
+    var label_w: usize = 0;
+    for (fields) |f| label_w = @max(label_w, term.columns(f.label));
+    while (true) {
+        const f = &fields[cur];
+        const r = ui.frame(title, "Tab/Enter: next field   Up: previous   Space: tick   Esc: back");
+        var y = r.y;
+        for (try wrap(ui.arena, intro, @intCast(r.w))) |l| {
+            _ = ui.screen.text(r.x, y, l, normal, @intCast(r.w));
+            y += 1;
+        }
+        y += 1;
+        const box_x = r.x + @as(i32, @intCast(label_w)) + 2;
+        const box_w: i32 = @max(4, r.w - @as(i32, @intCast(label_w)) - 2);
+        for (fields, 0..) |fd, i| {
+            const here = i == cur;
+            _ = ui.screen.text(r.x, y, fd.label, if (here) bold else normal, label_w);
+            if (fd.check) {
+                _ = ui.screen.text(box_x, y, if (fd.checked) "[x]" else "[ ]", if (here) selected else normal, 3);
+            } else {
+                ui.screen.fill(box_x, y, box_w, 1, if (here) selected else dim);
+                const shown = if (fd.secret) blk: {
+                    const stars = try ui.arena.alloc(u8, bufs[i].items.len);
+                    @memset(stars, '*');
+                    break :blk stars;
+                } else bufs[i].items;
+                const view_w: usize = @intCast(box_w - 2);
+                const col = term.columns(shown[0..pos[i]]);
+                const off = if (col >= view_w) col - view_w + 1 else 0;
+                _ = ui.screen.text(box_x + 1, y, shown[term.byteAtColumn(shown, off)..], if (here) selected else dim, view_w);
+                if (here) ui.screen.cursor = .{ .x = @intCast(box_x + 1 + @as(i32, @intCast(col - off))), .y = @intCast(y) };
+            }
+            y += 2;
+        }
+        if (err_msg) |m| _ = ui.screen.text(r.x, y, m, danger, @intCast(r.w));
+        if (f.check) ui.screen.cursor = null;
+
+        const b = &bufs[cur];
+        switch (try ui.key()) {
+            .char => |c| {
+                if (f.check) {
+                    if (c == ' ') f.checked = !f.checked;
+                    continue;
+                }
+                if (c < 0x20 or c > 0x10ffff) continue;
+                var tmp: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(c, &tmp) catch continue;
+                try b.insertSlice(ui.arena, pos[cur], tmp[0..n]);
+                pos[cur] += n;
+                err_msg = null;
+            },
+            .backspace => if (!f.check and pos[cur] > 0) {
+                var q = pos[cur] - 1;
+                while (q > 0 and (b.items[q] & 0xC0) == 0x80) q -= 1;
+                b.replaceRange(ui.arena, q, pos[cur] - q, &.{}) catch {};
+                pos[cur] = q;
+                err_msg = null;
+            },
+            .delete => if (!f.check and pos[cur] < b.items.len) {
+                var e = pos[cur] + 1;
+                while (e < b.items.len and (b.items[e] & 0xC0) == 0x80) e += 1;
+                b.replaceRange(ui.arena, pos[cur], e - pos[cur], &.{}) catch {};
+            },
+            .left => if (!f.check and pos[cur] > 0) {
+                pos[cur] -= 1;
+                while (pos[cur] > 0 and (b.items[pos[cur]] & 0xC0) == 0x80) pos[cur] -= 1;
+            },
+            .right => if (!f.check and pos[cur] < b.items.len) {
+                pos[cur] += 1;
+                while (pos[cur] < b.items.len and (b.items[pos[cur]] & 0xC0) == 0x80) pos[cur] += 1;
+            },
+            .home => if (!f.check) {
+                pos[cur] = 0;
+            },
+            .end => if (!f.check) {
+                pos[cur] = b.items.len;
+            },
+            .up, .backtab => if (cur > 0) {
+                cur -= 1;
+            },
+            .down, .tab => if (cur + 1 < fields.len) {
+                cur += 1;
+            },
+            .enter => {
+                var more_text = false;
+                for (fields[cur + 1 ..]) |o| if (!o.check) {
+                    more_text = true;
+                };
+                if (more_text) {
+                    cur += 1;
+                    continue;
+                }
+                // Accept: everything is checked, the first wrong field is shown.
+                for (fields, bufs) |*fd, bf| fd.text = bf.items;
+                var bad: ?usize = null;
+                for (fields, 0..) |fd, i| {
+                    if (fd.check) continue;
+                    if (fd.validate) |v| if (v(fd.text)) |m| {
+                        err_msg = m;
+                        bad = i;
+                        break;
+                    };
+                    if (fd.same_as) |o| if (!std.mem.eql(u8, fd.text, fields[o].text)) {
+                        err_msg = fd.mismatch;
+                        bad = i;
+                        break;
+                    };
+                }
+                if (bad) |i| {
+                    cur = i;
+                    continue;
+                }
+                return true;
+            },
+            .esc => {
+                for (fields, bufs) |*fd, bf| fd.text = bf.items;
+                return false;
+            },
+            else => {},
+        }
+    }
+}
+
 const Scr = enum {
     checks,
     firmware,
@@ -410,6 +607,7 @@ const Scr = enum {
     root_fs,
     cfdisk,
     root,
+    root_format,
     esp,
     esp_type,
     esp_format,
@@ -418,13 +616,15 @@ const Scr = enum {
     hostname,
     root_pw,
     user,
-    user_pw,
     timezone,
     keymap,
+    encrypt,
     network,
     services,
     ssh,
     other,
+    boot_entry,
+    snapshots,
     repo_pick,
     packages,
     summary,
@@ -444,25 +644,41 @@ const Draft = struct {
     root: ?Partition = null,
     esp: ?Partition = null,
     bios_boot: ?Partition = null,
+    format_root: bool = true,
     format_esp: bool = false,
     set_esp_type: bool = false,
     set_bios_boot_type: bool = false,
+    /// Free space only: the NTFS partition to shrink first, and by how much.
+    shrink: ?[]const u8 = null,
+    shrink_gib: u64 = 0,
     /// Manual partitioning only: further mount points, and the root's fstab options.
     mounts: []const answers_mod.Mount = &.{},
+    system_snapshots: bool = true,
     root_options: ?[]const u8 = null,
     hostname: []const u8 = "dkrescue",
     root_pw: []const u8 = "",
     user: []const u8 = "",
     user_pw: []const u8 = "",
+    /// The first user can use sudo (is in the wheel group) unless unticked.
+    user_admin: bool = true,
+    extra_users: []const answers_mod.ExtraUser = &.{},
     timezone: []const u8 = "UTC",
     keymap: []const u8 = "us",
+    /// Encrypt the root with this (null: don't).
+    passphrase: ?[]const u8 = null,
+    text_login_entry: bool = false,
     packages: []const []const u8 = &.{},
     keep_repo: bool = false,
     trust_medium_key: bool = false,
+    /// Packages and the upgrade come from the live system's repositories, over the network.
+    online: bool = false,
+    /// Upgrade what the image installed before adding packages.
+    upgrade: bool = false,
     /// Per probe service: switched on at boot (starts as the image has it).
     svc_on: []bool = &.{},
     ssh: ?answers_mod.Ssh = null,
-    selinux: ?answers_mod.SelinuxMode = null,
+    /// The installer's default is enforcing, as AlmaLinux has it; null leaves the image's config alone.
+    selinux: ?answers_mod.SelinuxMode = .enforcing,
     domain: ?[]const u8 = null,
     network: ?answers_mod.Network = null,
 
@@ -471,9 +687,12 @@ const Draft = struct {
         self.root = null;
         self.esp = null;
         self.bios_boot = null;
+        self.format_root = true;
         self.format_esp = false;
         self.set_esp_type = false;
         self.set_bios_boot_type = false;
+        self.shrink = null;
+        self.shrink_gib = 0;
         self.mounts = &.{};
         self.root_options = null;
     }
@@ -546,16 +765,29 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                 if (try screenPartitioning(ui, p, env, &d)) go = .bootloader;
             },
             .bootloader => {
-                if (try screenBootloader(ui, p, &d)) go = .root_fs;
+                // Existing partitions: the filesystem is only asked about once root is chosen.
+                if (try screenBootloader(ui, p, &d)) go = if (d.manual) .cfdisk else if (d.partitioning == .existing) .root else .root_fs;
             },
             .root_fs => {
-                if (try screenRootFs(ui, p, &d)) go = if (d.manual) .cfdisk else if (d.partitioning == .auto) .hostname else .root;
+                if (try screenRootFs(ui, p, &d)) {
+                    if (d.partitioning == .existing) {
+                        go = .esp;
+                    } else if (hasOtherDrives(p, &d)) {
+                        go = .mounts;
+                    } else {
+                        d.mounts = &.{};
+                        go = .hostname;
+                    }
+                }
             },
             .cfdisk => {
                 if (try screenCfdisk(ui, &p, &d)) go = .root;
             },
             .root => {
-                if (try screenRoot(ui, &d)) go = .esp;
+                if (try screenRoot(ui, &d)) go = if (fs_mod.keptRoot(d.root.?.fstype) != null) .root_format else .root_fs;
+            },
+            .root_format => {
+                if (try screenRootFormat(ui, p, &d)) go = if (d.format_root) .root_fs else .esp;
             },
             .esp => {
                 if (try screenEsp(ui, p, &d)) go = afterEsp(p, &d, .esp);
@@ -573,39 +805,36 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                 if (try screenMounts(ui, p, &d)) go = .hostname;
             },
             .hostname => {
-                if (try input(ui, "Hostname", "Name for this computer.", d.hostname, .{ .validate = hostnameError })) |v| {
+                while (try input(ui, "Hostname", "Name for this computer.", d.hostname, .{ .validate = hostnameError })) |v| {
                     d.hostname = v;
-                    // The domain is optional: empty means none. Esc comes back here.
+                    // The domain is optional: empty means none. Esc comes back to the hostname.
                     if (try input(ui, "Domain", "Domain name of this network, for example example.org. Leave empty for none. /etc/hosts gets host.domain.", d.domain orelse "", .{ .validate = domainError })) |dom| {
                         d.domain = if (dom.len == 0) null else dom;
                         go = .root_pw;
+                        break;
                     }
                 }
             },
             .root_pw => {
-                if (try screenPassword(ui, "Root password", &d.root_pw)) go = .user;
+                if (try screenRootPassword(ui, &d)) go = .user;
             },
             .user => {
-                if (try input(ui, "User", "Name of the user to create. The user is put in the wheel, video and render groups and can use sudo.", d.user, .{ .validate = userError })) |v| {
-                    if (plan_mod.userTaken(p, v)) {
-                        _ = try message(ui, "User", &.{ui.fmt("The system already has an account or group named {s}. Choose another name.", .{v})}, warn, "Enter: back");
-                    } else {
-                        d.user = v;
-                        go = .user_pw;
-                    }
-                }
-            },
-            .user_pw => {
-                const t = ui.fmt("Password for {s}", .{d.user});
-                if (try screenPassword(ui, t, &d.user_pw)) go = .timezone;
+                if (try screenUsers(ui, p, &d)) go = .timezone;
             },
             .timezone => {
-                if (try input(ui, "Timezone", "A zone name from /usr/share/zoneinfo, for example UTC or Europe/Berlin.", d.timezone, .{ .validate = timezoneError })) |v| {
+                const zones = if (ui.io) |io| try probe_mod.zoneList(ui.arena, io, probe_mod.imageRoot(io)) else &[_][]const u8{};
+                if (zones.len > 0) {
+                    if (try zonePicker(ui, zones, d.timezone)) |v| {
+                        d.timezone = v;
+                        go = .keymap;
+                    }
+                } else while (try input(ui, "Timezone", "A zone name from /usr/share/zoneinfo, for example UTC or Europe/Berlin.", d.timezone, .{ .validate = timezoneError })) |v| {
                     if (zoneMissing(ui, v)) {
                         _ = try message(ui, "Timezone", &.{ui.fmt("There is no zone {s} in /usr/share/zoneinfo.", .{v})}, warn, "Enter: back");
                     } else {
                         d.timezone = v;
                         go = .keymap;
+                        break;
                     }
                 }
             },
@@ -613,6 +842,21 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                 if (try input(ui, "Console keymap", "Keymap for the text console, for example us or de.", d.keymap, .{ .validate = keymapError })) |v| {
                     d.keymap = v;
                     go = next(ui, p, &d, .keymap);
+                }
+            },
+            .encrypt => {
+                if (try screenEncrypt(ui, &d)) go = next(ui, p, &d, .encrypt);
+            },
+            .boot_entry => {
+                if (try yesNo(ui, "Text login boot entry", "Add a boot menu entry that stops at a text login instead of the desktop? The normal entry stays the default.", "add the entry", "no extra entry", d.text_login_entry)) |v| {
+                    d.text_login_entry = v;
+                    go = next(ui, p, &d, .boot_entry);
+                }
+            },
+            .snapshots => {
+                if (try yesNo(ui, "System snapshots", "The disk is laid out so that the system can be rolled back to an earlier state, leaving home folders and logs as they are. Take system snapshots?", "yes", "no (can be turned on later)", d.system_snapshots)) |v| {
+                    d.system_snapshots = v;
+                    go = next(ui, p, &d, .snapshots);
                 }
             },
             .network => {
@@ -625,13 +869,13 @@ pub fn run(ui: *Ui, p_in: Probe, env: Env) !?Done {
                 if (try screenSsh(ui, &p, &d)) go = next(ui, p, &d, .ssh);
             },
             .other => {
-                if (try screenOther(ui, &d)) go = next(ui, p, &d, .other);
+                if (try screenOther(ui, p, &d)) go = next(ui, p, &d, .other);
             },
             .repo_pick => {
-                if (try screenRepoPick(ui, &p, env, &d)) go = if (p.repo != null) .packages else .summary;
+                if (try screenRepoPick(ui, &p, env, &d)) go = if (p.repo != null or d.online) .packages else .summary;
             },
             .packages => {
-                if (try screenPackages(ui, p.repo.?, &d)) go = .summary;
+                if (try screenPackages(ui, p.repo, &d)) go = .summary;
             },
             .summary => {
                 if (try screenSummary(ui, p, env, &d)) |done| return done;
@@ -648,34 +892,77 @@ fn next(ui: *Ui, p: Probe, d: *Draft, from: Scr) Scr {
     var cur = from;
     while (true) {
         cur = switch (cur) {
-            .keymap => .network,
+            .keymap => .encrypt,
+            .encrypt => .network,
             .network => .services,
             .services => .ssh,
             .ssh => .other,
-            .other => .repo_pick,
+            .other => .boot_entry,
+            .boot_entry => .snapshots,
+            .snapshots => .repo_pick,
             else => .summary,
         };
         switch (cur) {
+            .encrypt => if (mayEncrypt(p, d)) return cur,
             .network => if (p.net_stack != .none) return cur,
             .services => if (p.services.len > 0) return cur,
             .ssh => if (sshdTicked(p, d)) return cur else {
                 d.ssh = null; // sshd may have been unticked after the SSH screens
             },
             .other => if (p.selinux) return cur,
+            .boot_entry => if (mayAddTextEntry(p, d)) return cur,
+            .snapshots => if (plan_mod.snapshotLayout(p, d.partitioning, d.bootloader, d.root_fs)) return cur,
             .repo_pick => {
-                if (p.repo != null) return .packages;
+                const online = liveOnline(ui);
+                if (p.repo != null and !online) return .packages;
                 const cands = probe_mod.repoCandidates(ui.arena, p, if (d.disk) |dk| dk.name else "") catch return .summary;
-                if (cands.len > 0) return cur;
+                if (cands.len > 0 or online or p.repo != null) return cur;
             },
             else => return cur,
         }
     }
 }
 
+/// Encryption: the whole disk, dklilo, and an image that can unlock it.
+fn mayEncrypt(p: Probe, d: *const Draft) bool {
+    return p.luks and d.partitioning == .auto and d.bootloader == .dklilo and d.root_fs != .zfs;
+}
+
+/// The text login entry is worth asking about when there is a login screen to skip.
+fn mayAddTextEntry(p: Probe, d: *const Draft) bool {
+    return p.text_boot and d.bootloader == .dklilo and (probe_mod.findService(p.services, "greetd") != null or probe_mod.findService(p.services, "sddm") != null);
+}
+
+/// Asks whether to encrypt, loads the chosen keymap on this console (the passphrase has to be typed the way the
+/// boot prompt will read it), then asks for the passphrase twice.
+fn screenEncrypt(ui: *Ui, d: *Draft) !bool {
+    while (true) {
+        const want = try yesNo(ui, "Encryption", "Encrypt the root partition? A passphrase is then needed at every boot, and without it the data is gone. /boot (kernels) is not encrypted.", "encrypt the root", "no encryption", d.passphrase != null) orelse return false;
+        if (!want) {
+            d.passphrase = null;
+            return true;
+        }
+        if (ui.io) |io| {
+            const ok = if (std.process.run(ui.arena, io, .{ .argv = &.{ "loadkeys", "-q", d.keymap } })) |r| r.term.success() else |_| false;
+            if (!ok) {
+                const why = ui.fmt("The keymap {s} could not be loaded here, so the passphrase would be typed in another layout than the boot prompt may use. Go on anyway?", .{d.keymap});
+                if (!(try yesNo(ui, "Keymap not loaded", why, "go on", "go back", false) orelse false)) continue;
+            }
+        }
+        var f = [_]Field{
+            .{ .label = "Passphrase", .secret = true, .text = d.passphrase orelse "", .validate = answers_mod.passphraseError },
+            .{ .label = "Confirm", .secret = true, .text = d.passphrase orelse "", .same_as = 0, .mismatch = "The two passphrases don't match." },
+        };
+        if (!try form(ui, "Disk passphrase", ui.fmt("At least 8 characters. It is typed with the {s} keymap, now and at boot.", .{d.keymap}), &f, null)) continue;
+        d.passphrase = f[0].text;
+        return true;
+    }
+}
+
 /// Whether sshd starts at boot as the services list now stands.
 fn sshdTicked(p: Probe, d: *const Draft) bool {
     for (p.services, 0..) |sv, i| {
-        if (std.mem.eql(u8, sv.name, "sshd")) return if (d.svc_on.len == p.services.len) d.svc_on[i] else sv.enabled;
+        if (std.mem.eql(u8, sv.name, "sshd")) return if (d.svc_on.len == p.services.len) d.svc_on[i] else sv.wanted();
     }
     return false;
 }
@@ -720,6 +1007,19 @@ fn screenChecks(ui: *Ui, p: Probe, env: Env) !CheckResult {
     });
     if (p.firmware == .uefi and !p.efivars_rw) {
         try lines.append(ui.arena, .{ .text = "[!!] EFI variables are not writable: only a removable-media install is possible", .attr = warn });
+    }
+    if (p.secure_boot orelse false) {
+        try lines.append(ui.arena, .{ .text = "[!!] Secure Boot is on. The installed system is not signed:", .attr = warn });
+        try lines.append(ui.arena, .{ .text = "     it will not start until Secure Boot is turned off.", .attr = warn });
+    }
+    for (p.disks) |disk| {
+        if (p.holdsLiveMedium(disk)) continue;
+        const found = try windows.onDisk(ui.arena, disk);
+        if (found.len > 0) try lines.append(ui.arena, .{ .text = ui.fmt("[!!] {s}: Windows or NTFS data found", .{disk.path}), .attr = warn });
+        for (disk.partitions) |q| {
+            if (q.ntfsCutShort()) try lines.append(ui.arena, .{ .text = ui.fmt("[!!] {s}: NTFS is larger than the partition", .{q.path}), .attr = danger });
+            if (q.ntfs_problem) |problem| try lines.append(ui.arena, .{ .text = ui.fmt("[!!] {s}: {s}.", .{ q.path, problem.text() }), .attr = warn });
+        }
     }
     if (env.missing.len == 0) {
         try L.add(&lines, ui, true, "All required programs are present", .{});
@@ -772,6 +1072,8 @@ fn screenDisk(ui: *Ui, p: Probe, d: *Draft) !bool {
                 try items.append(ui.arena, .{ .label = head, .sub = ui.fmt("not available: {s}", .{w.text()}), .enabled = false });
             } else if (probe_mod.ineligible(p, disk, true)) |w| {
                 try items.append(ui.arena, .{ .label = head, .sub = ui.fmt("not available: {s}", .{w.text()}), .enabled = false });
+            } else if ((try windows.onDisk(ui.arena, disk)).len > 0) {
+                try items.append(ui.arena, .{ .label = head, .sub = ui.fmt("WINDOWS or NTFS data: {s}", .{describeContents(ui.arena, disk) orelse ""}), .sub_attr = danger });
             } else if (describeContents(ui.arena, disk)) |c| {
                 try items.append(ui.arena, .{ .label = head, .sub = ui.fmt("contains data: {s}", .{c}), .sub_attr = warn });
             } else {
@@ -790,10 +1092,62 @@ fn screenDisk(ui: *Ui, p: Probe, d: *Draft) !bool {
     return true;
 }
 
+const ShrinkChoices = union(enum) { ok: []const Partition, refused: []const u8 };
+
+/// The NTFS partitions of `disk` that can give up room for a system, or why none can.
+fn shrinkable(ui: *Ui, p: Probe, disk: Disk) !ShrinkChoices {
+    var list: std.ArrayList(Partition) = .empty;
+    var reason: []const u8 = "There is no Windows partition on this disk.";
+    for (disk.partitions) |q| {
+        // The recovery partition and other small NTFS volumes are left alone.
+        if (q.ntfs_bytes == null or q.size < 16 * shrink_mod.GiB) continue;
+        if (try shrink_mod.why(ui.arena, p, q)) |text| {
+            reason = text;
+            continue;
+        }
+        const max = shrink_mod.maxGiB(q);
+        if (max == 0) {
+            reason = ui.fmt("{s} is too full to be shrunk.", .{q.path});
+            continue;
+        }
+        // The same conditions as for unused space, on the disk as it would be.
+        switch (try shrink_mod.shrink(ui.arena, p, disk, q.name, max)) {
+            .refused => |why| reason = why,
+            .ok => |s| switch (try plan_mod.freeSpace(ui.arena, p, s.disk, null)) {
+                .ok => try list.append(ui.arena, q),
+                .refused => |why| reason = why,
+            },
+        }
+    }
+    return if (list.items.len > 0) .{ .ok = list.items } else .{ .refused = reason };
+}
+
+/// Which Windows partition, and how many GiB it gives up. Null for Esc.
+fn screenShrink(ui: *Ui, choices: []const Partition) !?struct { part: []const u8, gib: u64 } {
+    var part = choices[0];
+    if (choices.len > 1) {
+        const list = try partitionItems(ui, choices, null);
+        const pick = try menu(ui, "Shrink Windows", "Which partition gives up the room?", list.items, 0) orelse return null;
+        part = choices[list.idx[pick]];
+    }
+    const max = shrink_mod.maxGiB(part);
+    const intro = ui.fmt("{s} is {s}. How many GiB should the new system get? At most {d}. Windows keeps the rest. BACK UP your files first: nothing is changed until you confirm the summary.", .{ part.path, fmtSize(ui.arena, part.size), max });
+    var text: []const u8 = ui.fmt("{d}", .{max / 2});
+    while (true) {
+        text = try input(ui, "Shrink Windows", intro, text, .{ .validate = nonEmpty }) orelse return null;
+        const gib = std.fmt.parseInt(u64, text, 10) catch 0;
+        if (gib >= 1 and gib <= max) return .{ .part = part.name, .gib = gib };
+        _ = try message(ui, "Shrink Windows", &.{ui.fmt("Give a whole number from 1 to {d}.", .{max})}, warn, "Enter or Esc: back");
+    }
+}
+
 fn screenPartitioning(ui: *Ui, p: Probe, env: Env, d: *Draft) !bool {
-    _ = p;
     const disk = d.disk.?;
     const has_table = disk.table != null;
+    var target = p;
+    if (d.force_bios) target.firmware = .bios;
+    const room = try plan_mod.freeSpace(ui.arena, target, disk, null);
+    const windows_room = try shrinkable(ui, target, disk);
     const items = [_]Item{
         .{ .label = "Erase the disk and partition it automatically", .sub = "GPT: BIOS boot 1 MiB, ESP 512 MiB, root (the rest; ext4 unless you choose another next). Everything on the disk is lost." },
         .{
@@ -807,10 +1161,47 @@ fn screenPartitioning(ui: *Ui, p: Probe, env: Env, d: *Draft) !bool {
             .sub = if (has_table) "For a disk partitioned with fdisk, gdisk, parted or similar. Nothing is created or resized." else "The disk has no partition table.",
             .enabled = has_table,
         },
+        switch (room) {
+            .ok => |s| .{
+                .label = "Install into the unused space (beside Windows)",
+                .sub = ui.fmt("Makes one new partition in {s} of unused space and shares {s}. No other partition is formatted, resized or deleted.", .{ fmtSize(ui.arena, s.free.bytes()), s.esp.path }),
+            },
+            .refused => |why| .{
+                .label = "Install into the unused space (beside Windows)",
+                .sub = why,
+                .sub_attr = warn,
+                .enabled = false,
+            },
+        },
+        .{
+            .label = "Shrink Windows to make room",
+            .sub = switch (windows_room) {
+                .ok => "Makes the Windows partition smaller, keeping its files, and installs into the space that frees.",
+                .refused => |why| why,
+            },
+            .sub_attr = if (windows_room == .ok) dim else warn,
+            .enabled = windows_room == .ok,
+        },
     };
-    const pick = try menu(ui, ui.fmt("Partitioning /dev/{s}", .{disk.name}), "", &items, if (d.manual) 1 else if (d.partitioning == .existing and has_table) 2 else 0) orelse return false;
+    const start: usize = if (d.manual) 1 else switch (d.partitioning) {
+        .auto => 0,
+        .existing => if (has_table) 2 else 0,
+        .@"free-space" => if (d.shrink != null) 4 else 3,
+    };
+    const pick = try menu(ui, ui.fmt("Partitioning /dev/{s}", .{disk.name}), "", &items, start) orelse return false;
+    const chosen: answers_mod.Partitioning = switch (pick) {
+        0 => .auto,
+        3, 4 => .@"free-space",
+        else => .existing,
+    };
+    if (pick == 4) {
+        const wanted = try screenShrink(ui, windows_room.ok) orelse return false;
+        d.resetPartitions();
+        d.shrink = wanted.part;
+        d.shrink_gib = wanted.gib;
+    } else if (chosen != d.partitioning or d.shrink != null) d.resetPartitions();
     d.manual = pick == 1;
-    d.partitioning = if (pick == 0) .auto else .existing;
+    d.partitioning = chosen;
     return true;
 }
 
@@ -819,6 +1210,12 @@ fn screenPartitioning(ui: *Ui, p: Probe, env: Env, d: *Draft) !bool {
 /// (5.3.3) see the new partitions.
 fn screenCfdisk(ui: *Ui, p: *Probe, d: *Draft) !bool {
     const disk = d.disk.?;
+    const found = try windows.onDisk(ui.arena, disk);
+    if (found.len > 0) {
+        var warning: std.ArrayList(u8) = .empty;
+        try warning.print(ui.arena, "Found: {s}. cfdisk is not protected: deleting or resizing these destroys them, without the question asked before formatting. Its Resize does NOT shrink Windows: it cuts the end off, files and all. To make room, use Windows Disk Management (Shrink Volume), then install into the unused space. Back up first. In Windows, turn off Fast Startup and use Shut down (not Sleep or Hibernate) before changing this disk.", .{try std.mem.join(ui.arena, ", ", found)});
+        if (!try viewer(ui, "Windows is on this disk", &.{.{ .text = warning.items, .attr = danger }}, "Enter: continue   Esc: back")) return false;
+    }
     const prompt = ui.fmt("cfdisk changes /dev/{s} as soon as you choose Write in it; nothing asks again after that. Anything on the disk that you delete or resize is lost. To start cfdisk, type the disk's name ({s}) and press Enter.", .{ disk.name, disk.name });
     if (try input(ui, "Partition by hand", prompt, "", .{ .expect = disk.name, .mismatch = "That is not the disk's name." }) == null) return false;
     const t = ui.terminal orelse return error.NeedsTerminal;
@@ -836,13 +1233,19 @@ fn screenCfdisk(ui: *Ui, p: *Probe, d: *Draft) !bool {
         _ = try message(ui, "Partition by hand", &.{"The disk could not be read again after cfdisk. Quit and start the installer again."}, danger, "Enter or Esc: back");
         return false;
     };
+    const repo = p.repo;
     p.* = fresh;
+    p.repo = repo;
     const nd = fresh.findDisk(disk.name) orelse return false;
     d.disk = nd;
     d.resetPartitions();
     if (failed) {
         _ = try message(ui, "Partition by hand", &.{"cfdisk did not exit cleanly. The disk was read again; check the partitions on the next screens."}, warn, "Enter: continue");
     }
+    for (nd.partitions) |q| if (q.ntfsCutShort()) {
+        _ = try message(ui, "Windows was cut short", &.{try plan_mod.ntfsCutShortText(ui.arena, q)}, danger, "Enter or Esc: back, then run cfdisk again");
+        return false;
+    };
     if (nd.table == null or nd.partitions.len == 0) {
         _ = try message(ui, "Partition by hand", &.{"The disk has no partitions. Go back and run cfdisk again, or choose automatic partitioning."}, danger, "Enter or Esc: back");
         return false;
@@ -881,7 +1284,7 @@ fn screenBootloader(ui: *Ui, p: Probe, d: *Draft) !bool {
             .ok => try items.append(ui.arena, .{
                 .label = i.title,
                 .sub = switch (b) {
-                    .dklilo => "Reads ext2/3/4, btrfs and FAT; not XFS. BIOS and UEFI.",
+                    .dklilo => "Reads ext2/3/4, btrfs and FAT (XFS and ZFS get a separate /boot). BIOS and UEFI.",
                     .grub => "Reads ext2/3/4, btrfs and XFS. BIOS and UEFI.",
                     .@"systemd-boot" => "Boots kernels from the EFI System Partition, so any root the kernel can mount works.",
                 },
@@ -896,8 +1299,8 @@ fn screenBootloader(ui: *Ui, p: Probe, d: *Draft) !bool {
     }
     const pick = try menu(ui, "Boot loader", "Which boot loader should start the new system? Greyed ones say what is missing.", items.items, @backingInt(d.bootloader)) orelse return false;
     d.bootloader = bl_mod.all[pick];
-    // A root chosen under another loader may not be readable by this one: back to ext4, the one every loader reads.
-    if (!bl_mod.canReadRoot(d.bootloader, d.root_fs)) setRootFs(d, .ext4);
+    // Only dklilo boots a ZFS root: back to ext4, which every loader reads.
+    if (d.root_fs == .zfs and d.bootloader != .dklilo) setRootFs(d, .ext4);
     return true;
 }
 
@@ -907,16 +1310,36 @@ fn setRootFs(d: *Draft, root_fs: fs_mod.Fs) void {
     d.root_fs = root_fs;
 }
 
+/// Whether dklilo can't read this root, so /boot has to be its own partition.
+fn needsBoot(d: *const Draft, root_fs: fs_mod.Fs) bool {
+    return d.bootloader == .dklilo and !bl_mod.canReadRoot(d.bootloader, root_fs);
+}
+
+/// What `fs.availability` is told for `/`. A separate /boot is made by the installer, or (existing partitions)
+/// chosen on the Mount points screen, which does not go on without it.
+fn rootCheck(p: Probe, d: *const Draft, root_fs: fs_mod.Fs) fs_mod.BootCheck {
+    return .{
+        .readable = bl_mod.canReadRoot(d.bootloader, root_fs) or needsBoot(d, root_fs),
+        .loader = bl_mod.info(d.bootloader).name,
+        .zfs = p.zfs and d.bootloader == .dklilo,
+        .initramfs = p.initramfs,
+    };
+}
+
 fn screenRootFs(ui: *Ui, p: Probe, d: *Draft) !bool {
     var items: std.ArrayList(Item) = .empty;
     for (fs_mod.all) |f| {
         const i = fs_mod.info(f);
-        const bc: fs_mod.BootCheck = .{ .readable = bl_mod.canReadRoot(d.bootloader, f), .loader = bl_mod.info(d.bootloader).name };
-        const av = try fs_mod.availability(ui.arena, f, p.tools, p.kernel_builtin, bc);
+        const av = try fs_mod.availability(ui.arena, f, p.tools, p.kernel_builtin, rootCheck(p, d, f));
         switch (av) {
             .ok => try items.append(ui.arena, .{
                 .label = i.title,
-                .sub = ui.fmt("Needs {s} (package {s}), found.", .{ i.tools[0], i.package }),
+                .sub = if (!needsBoot(d, f))
+                    ui.fmt("Needs {s} (package {s}), found.", .{ i.tools[0], i.package })
+                else if (d.partitioning == .existing)
+                    "Needs a separate /boot partition: add it on the Mount points screen."
+                else
+                    "Gets a separate 2 GiB /boot partition.",
             }),
             .unusable => |why| try items.append(ui.arena, .{
                 .label = i.title,
@@ -926,8 +1349,13 @@ fn screenRootFs(ui: *Ui, p: Probe, d: *Draft) !bool {
             }),
         }
     }
-    const pick = try menu(ui, "Root filesystem", "What should / be formatted as? Greyed ones say what is missing.", items.items, @backingInt(d.root_fs)) orelse return false;
+    const intro = if (d.partitioning == .existing)
+        ui.fmt("{s} will be FORMATTED and everything on it is lost. As what? Greyed ones say what is missing.", .{d.root.?.path})
+    else
+        "What should / be formatted as? Greyed ones say what is missing.";
+    const pick = try menu(ui, "Root filesystem", intro, items.items, @backingInt(d.root_fs)) orelse return false;
     setRootFs(d, fs_mod.all[pick]);
+    d.format_root = true;
     return true;
 }
 
@@ -938,8 +1366,38 @@ fn screenRoot(ui: *Ui, d: *Draft) !bool {
         _ = try message(ui, "Root partition", &.{"The disk has no partitions."}, danger, "Esc: back");
         return false;
     }
-    const pick = try menu(ui, "Root partition", ui.fmt("Which partition becomes /? It is always formatted as {s} and everything on it is lost.", .{fs_mod.info(d.root_fs).name}), list.items, 0) orelse return false;
+    const pick = try menu(ui, "Root partition", "Which partition becomes /? Next you choose to keep or format it.", list.items, 0) orelse return false;
     d.root = disk.partitions[list.idx[pick]];
+    d.format_root = true;
+    return true;
+}
+
+/// For a root that already holds a filesystem: keeping it comes first, when it can be used.
+fn screenRootFormat(ui: *Ui, p: Probe, d: *Draft) !bool {
+    const root = d.root.?;
+    const found = fs_mod.keptRoot(root.fstype).?;
+    const why: ?[]const u8 = if (d.bootloader == .@"systemd-boot")
+        "Not with systemd-boot: it moves everything in /boot away. Go back to change the boot loader."
+    else switch (try fs_mod.availability(ui.arena, found, fs_mod.info(found).tools, p.kernel_builtin, rootCheck(p, d, found))) {
+        .ok => null,
+        .unusable => |w| w,
+    };
+    const items = [_]Item{
+        .{
+            .label = "Keep it as it is (not formatted)",
+            .sub = why orelse if (needsBoot(d, found))
+                "The system is copied over what is there. Needs a separate /boot partition (Mount points screen)."
+            else
+                "The system is copied over what is there: files with the same names are replaced.",
+            .sub_attr = warn,
+            .enabled = why == null,
+        },
+        .{ .label = "Format it", .sub = "Everything on it is lost. You choose the filesystem next.", .sub_attr = warn },
+    };
+    const start: usize = if (why == null) 0 else 1;
+    const pick = try menu(ui, "Keep or format the root?", ui.fmt("{s}: {s}", .{ root.path, fs_mod.info(found).name }), &items, start) orelse return false;
+    d.format_root = pick == 1;
+    if (!d.format_root) setRootFs(d, found);
     return true;
 }
 
@@ -963,6 +1421,10 @@ fn screenEsp(ui: *Ui, p: Probe, d: *Draft) !bool {
     if (p.firmware == .bios) {
         try items.append(ui.arena, .{ .label = "No EFI System Partition", .sub = "The disk will boot on BIOS machines only." });
         try idx.append(ui.arena, null);
+    }
+    if (items.items.len == 0) {
+        _ = try message(ui, "EFI System Partition", &.{"A UEFI install needs an EFI System Partition besides the root, and the disk has no other partition. Go back to cfdisk or to automatic partitioning."}, danger, "Enter or Esc: back");
+        return false;
     }
     const intro = if (p.firmware == .uefi) "Which partition is the EFI System Partition? It must be FAT." else "Which partition is the EFI System Partition? (Optional on BIOS machines.)";
     const pick = try menu(ui, "EFI System Partition", intro, items.items, start) orelse return false;
@@ -1025,8 +1487,36 @@ fn screenBiosBoot(ui: *Ui, d: *Draft) !bool {
 /// A partition that could be given a mount point, and the disk it is on.
 const Candidate = struct { disk: Disk, part: Partition };
 
+/// Whether the partition can be given a mount point in this layout (not counting those that have one).
+fn mountable(p: Probe, d: *const Draft, disk: Disk, q: Partition) bool {
+    if (!std.mem.eql(u8, disk.kind, "disk") or p.holdsLiveMedium(disk) or disk.read_only) return false;
+    if (q.mounted or isBiosBootType(q.parttype) or inUse(d, q)) return false;
+    if (d.partitioning != .existing) {
+        const target_disk = if (d.disk) |t| std.mem.eql(u8, t.path, disk.path) else false;
+        // The whole disk is erased; with free space, its EFI System Partition is the one being shared.
+        if (target_disk and (d.partitioning == .auto or isEspType(q.parttype))) return false;
+    }
+    return true;
+}
+
+fn hasOtherDrives(p: Probe, d: *const Draft) bool {
+    for (p.disks) |disk| {
+        if (disk.whole()) |q| if (mountable(p, d, disk, q)) return true;
+        for (disk.partitions) |q| if (mountable(p, d, disk, q)) return true;
+    }
+    return false;
+}
+
+/// The filesystem now on a partition or bare drive ("" for none).
+fn fstypeOf(p: Probe, device: []const u8) []const u8 {
+    for (p.disks) |disk| if (disk.findVolume(device)) |q| return q.fstype orelse "";
+    return "";
+}
+
 /// Whether the partition is already the root, the ESP or the BIOS boot partition.
 fn inUse(d: *const Draft, q: Partition) bool {
+    // Only chosen with existing partitions; anything left from going back does not count.
+    if (d.partitioning != .existing) return false;
     for ([_]?Partition{ d.root, d.esp, d.bios_boot }) |o| if (o) |used| if (std.mem.eql(u8, used.path, q.path)) return true;
     return false;
 }
@@ -1042,39 +1532,49 @@ fn screenMounts(ui: *Ui, p: Probe, d: *Draft) !bool {
     // Going back and choosing another root or ESP can take a partition that had a mount point.
     var kept: std.ArrayList(answers_mod.Mount) = .empty;
     for (d.mounts) |m| {
-        var taken = false;
-        for ([_]?Partition{ d.root, d.esp, d.bios_boot }) |o| if (o) |used| if (std.mem.eql(u8, used.path, m.device)) {
-            taken = true;
+        var usable = false;
+        for (p.disks) |disk| if (disk.findVolume(m.device)) |q| if (mountable(p, d, disk, q)) {
+            usable = true;
         };
-        if (!taken) try kept.append(ui.arena, m);
+        if (usable) try kept.append(ui.arena, m);
     }
     d.mounts = kept.items;
+    const existing = d.partitioning == .existing;
+    // The rows before the mount points themselves.
+    const fixed: usize = if (existing) 3 else 2;
 
     var cur: usize = 0;
     while (true) {
         var items: std.ArrayList(Item) = .empty;
         try items.append(ui.arena, .{ .label = "Continue", .sub = if (d.mounts.len == 0) "No other mount points." else "Done with mount points." });
-        try items.append(ui.arena, .{ .label = "Add a mount point", .sub = "For example /home, /var or /boot, on any disk." });
-        try items.append(ui.arena, .{ .label = "Mount options for /", .detail = d.root_options orelse fs_mod.info(d.root_fs).fstab_options });
+        try items.append(ui.arena, .{ .label = "Add a mount point", .sub = if (existing) "For example /home, /var or /boot, on any disk." else "Use a partition on another drive, for example at /home or /data." });
+        if (existing and d.root_fs != .zfs) try items.append(ui.arena, .{ .label = "Mount options for /", .detail = d.root_options orelse fs_mod.info(d.root_fs).fstab_options });
         for (d.mounts) |m| try items.append(ui.arena, .{
             .label = ui.fmt("{s}  on {s}", .{ m.at, m.device }),
             .sub = ui.fmt("{s}; options: {s}", .{
                 if (m.format) ui.fmt("FORMAT as {s}", .{fs_mod.info(m.fs).name}) else "keep what is on it",
-                m.options orelse "the usual ones",
+                m.options orelse mounts_mod.defaultOptions(m.at, if (m.format) "" else fstypeOf(p, m.device)),
             }),
             .sub_attr = if (m.format) warn else dim,
         });
-        const pick = try menu(ui, "Mount points", "Partitions to put in fstab besides /. Choose one in the list to change or remove it. Partition other disks before starting the installer.", items.items, cur) orelse return false;
+        const pick = try menu(ui, if (existing) "Mount points" else "Other drives", "Partitions and drives to put in fstab besides /. Choose one in the list to change or remove it. A drive without partitions can be used whole.", items.items, cur) orelse return false;
         cur = pick;
         switch (pick) {
-            0 => return true,
+            0 => {
+                const has_boot = for (d.mounts) |m| {
+                    if (std.mem.eql(u8, m.at, "/boot")) break true;
+                } else false;
+                if (!existing or has_boot or !needsBoot(d, d.root_fs)) return true;
+                _ = try message(ui, "A /boot partition is needed", &.{ui.fmt("dklilo cannot read {s}. Add a mount point at /boot, or go back and choose another filesystem or boot loader.", .{fs_mod.info(d.root_fs).name})}, warn, "Enter or Esc: back");
+            },
             1 => try addMount(ui, p, d),
-            2 => {
+            else => if (pick >= fixed) {
+                try editMount(ui, p, d, pick - fixed);
+            } else {
                 if (try input(ui, "Mount options for /", "A comma-separated list, as in fstab. Leave empty for the usual options. They are tried before anything is copied.", d.root_options orelse "", .{ .validate = optionsOrEmptyError })) |v| {
                     d.root_options = if (v.len == 0) null else v;
                 }
             },
-            else => try editMount(ui, d, pick - 3),
         }
     }
 }
@@ -1083,17 +1583,23 @@ fn optionsOrEmptyError(s: []const u8) ?[]const u8 {
     return if (s.len == 0) null else mounts_mod.optionsError(s);
 }
 
-const options_intro = "A comma-separated list, as in fstab. Leave empty for the usual options. Add nofail for a data disk the system should start without: otherwise a mount that fails stops the boot.";
+const options_intro = "A comma-separated list, as in fstab; the usual ones are filled in. noatime: reading a file writes nothing. nofail: the system starts even if this drive is missing. ro: read-only.";
 
-fn editMount(ui: *Ui, d: *Draft, index: usize) !void {
+/// What was typed, or null when it is the default anyway (so there is nothing to try out).
+fn chosenOptions(v: []const u8, at: []const u8, fstype: []const u8) ?[]const u8 {
+    return if (v.len == 0 or std.mem.eql(u8, v, mounts_mod.defaultOptions(at, fstype))) null else v;
+}
+
+fn editMount(ui: *Ui, p: Probe, d: *Draft, index: usize) !void {
     const m = d.mounts[index];
+    const fstype = if (m.format) "" else fstypeOf(p, m.device);
     const items = [_]Item{ .{ .label = "Change its mount options" }, .{ .label = "Remove this mount point", .sub = "To change anything else, remove it and add it again." } };
     const pick = try menu(ui, ui.fmt("{s} on {s}", .{ m.at, m.device }), "", &items, 0) orelse return;
     var list: std.ArrayList(answers_mod.Mount) = .empty;
     try list.appendSlice(ui.arena, d.mounts);
     if (pick == 0) {
-        const v = try input(ui, ui.fmt("Mount options for {s}", .{m.at}), options_intro, m.options orelse "", .{ .validate = optionsOrEmptyError }) orelse return;
-        list.items[index].options = if (v.len == 0) null else v;
+        const v = try input(ui, ui.fmt("Mount options for {s}", .{m.at}), options_intro, m.options orelse mounts_mod.defaultOptions(m.at, fstype), .{ .validate = optionsOrEmptyError }) orelse return;
+        list.items[index].options = chosenOptions(v, m.at, fstype);
     } else _ = list.orderedRemove(index);
     d.mounts = list.items;
 }
@@ -1103,14 +1609,15 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     var found: std.ArrayList(Candidate) = .empty;
     var items: std.ArrayList(Item) = .empty;
     for (p.disks) |disk| {
-        if (!std.mem.eql(u8, disk.kind, "disk") or p.holdsLiveMedium(disk) or disk.read_only) continue;
-        for (disk.partitions) |q| {
-            if (q.mounted or isBiosBootType(q.parttype) or inUse(d, q) or findMount(d, q) != null) continue;
+        const bare = disk.whole();
+        const volumes: []const Partition = if (bare) |w| try ui.arena.dupe(Partition, &.{w}) else disk.partitions;
+        for (volumes) |q| {
+            if (!mountable(p, d, disk, q) or findMount(d, q) != null) continue;
             try found.append(ui.arena, .{ .disk = disk, .part = q });
             try items.append(ui.arena, .{
                 .label = ui.fmt("{s}  {s}", .{ q.path, fmtSize(ui.arena, q.size) }),
                 .detail = ui.fmt("{s}{s}{s}{s}", .{
-                    q.fstype orelse "no filesystem",
+                    q.fstype orelse if (bare != null) "blank drive" else "no filesystem",
                     if (q.label != null) " \"" else "",
                     q.label orelse "",
                     if (q.label != null) "\"" else "",
@@ -1134,6 +1641,10 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
             why = ui.fmt("Another partition is already mounted at {s}.", .{at});
         };
         if (p.live_user.len > 0 and mounts_mod.within(at, ui.fmt("/home/{s}", .{p.live_user}))) why = "That is in the live disc's user's home directory, which is removed. Mount /home instead.";
+        if (d.root_fs == .zfs) for ([_][]const u8{ "/home", "/var/log", "/var/cache" }) |ds| {
+            if (!std.mem.eql(u8, at, ds) and mounts_mod.within(at, ds)) why = ui.fmt("With ZFS, {s} is a dataset that would cover it. Use {s} or another place.", .{ ds, ds });
+        };
+        if (std.mem.eql(u8, at, "/boot") and d.partitioning != .existing) why = "/boot can be chosen only with existing partitions.";
         if (std.mem.eql(u8, at, "/boot")) {
             if (d.bootloader == .@"systemd-boot") why = "With systemd-boot, /boot is the EFI System Partition.";
             if (!std.mem.eql(u8, c.disk.path, d.disk.?.path)) why = "/boot must be on the disk being installed to, where the boot loader looks.";
@@ -1143,6 +1654,7 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     }
 
     const boot = std.mem.eql(u8, at, "/boot");
+    const ntfs = mounts_mod.isNtfs(c.part.fstype orelse "");
     const fat = std.mem.eql(u8, c.part.fstype orelse "", "vfat");
     const keep_why: ?[]const u8 = if (!mounts_mod.mayKeep(at))
         "The install puts the new system's files here, so it must be formatted."
@@ -1150,12 +1662,16 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
         "It has no filesystem the installer can mount."
     else if (fat and std.mem.eql(u8, at, "/home"))
         "/home can't be on FAT, which has no file owners."
+    else if (ntfs and mounts_mod.systemMount(at))
+        "NTFS has no Linux file owners, so the system's own directories can't be on it."
     else
         null;
-    const protected = isEspType(c.part.parttype);
+    // A free-space install changes nothing that is already on the disk.
+    const shared_disk = d.partitioning == .@"free-space" and std.mem.eql(u8, c.disk.path, d.disk.?.path);
+    const protected = isEspType(c.part.parttype) or shared_disk;
     const choices = [_]Item{
         .{ .label = "Keep what is on it", .sub = keep_why orelse "Nothing on it is erased.", .enabled = keep_why == null },
-        .{ .label = "Format it", .sub = if (protected) "An EFI System Partition is not formatted here." else "Everything on it is lost.", .sub_attr = warn, .enabled = !protected },
+        .{ .label = "Format it", .sub = if (shared_disk) "A free-space install changes nothing on this disk." else if (protected) "An EFI System Partition is not formatted here." else if (c.part.number == 0) "It gets one partition. Everything on the drive is lost." else "Everything on it is lost.", .sub_attr = warn, .enabled = !protected },
     };
     const how = try menu(ui, ui.fmt("{s} on {s}", .{ at, c.part.path }), "", &choices, if (keep_why == null) 0 else 1) orelse return;
 
@@ -1163,7 +1679,8 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     if (mount.format) {
         var fss: std.ArrayList(Item) = .empty;
         for (fs_mod.all) |f| {
-            const bc: fs_mod.BootCheck = .{ .readable = !boot or bl_mod.canReadRoot(d.bootloader, f), .loader = bl_mod.info(d.bootloader).name };
+            // The running system mounts these, and loads a module itself.
+            const bc: fs_mod.BootCheck = .{ .readable = !boot or bl_mod.canReadRoot(d.bootloader, f), .loader = bl_mod.info(d.bootloader).name, .initramfs = true };
             switch (try fs_mod.availability(ui.arena, f, p.tools, p.kernel_builtin, bc)) {
                 .ok => try fss.append(ui.arena, .{ .label = fs_mod.info(f).title }),
                 .unusable => |why| try fss.append(ui.arena, .{ .label = fs_mod.info(f).title, .sub = why, .sub_attr = warn, .enabled = false }),
@@ -1172,8 +1689,8 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
         const f = try menu(ui, "Filesystem", ui.fmt("What should {s} be formatted as?", .{c.part.path}), fss.items, 0) orelse return;
         mount.fs = fs_mod.all[f];
     }
-    const o = try input(ui, ui.fmt("Mount options for {s}", .{at}), options_intro, "", .{ .validate = optionsOrEmptyError }) orelse return;
-    mount.options = if (o.len == 0) null else o;
+    const o = try input(ui, ui.fmt("Mount options for {s}", .{at}), options_intro, mounts_mod.defaultOptions(at, if (mount.format) "" else c.part.fstype orelse ""), .{ .validate = optionsOrEmptyError }) orelse return;
+    mount.options = chosenOptions(o, at, if (mount.format) "" else c.part.fstype orelse "");
 
     var list: std.ArrayList(answers_mod.Mount) = .empty;
     try list.appendSlice(ui.arena, d.mounts);
@@ -1182,13 +1699,94 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     d.mounts = list.items;
 }
 
-fn screenPassword(ui: *Ui, title: []const u8, out: *[]const u8) !bool {
+/// Root's password: two fields on one screen.
+fn screenRootPassword(ui: *Ui, d: *Draft) !bool {
+    var f = [_]Field{
+        .{ .label = "Password", .secret = true, .text = d.root_pw, .validate = nonEmpty },
+        .{ .label = "Confirm", .secret = true, .text = d.root_pw, .same_as = 0, .mismatch = "The two passwords don't match." },
+    };
+    if (!try form(ui, "Root password", "Password of the root account. It can't be empty.", &f, null)) return false;
+    d.root_pw = f[0].text;
+    return true;
+}
+
+/// One user as the form edits it.
+const UserEntry = struct { name: []const u8, pw: []const u8, admin: bool };
+
+/// The name, password and administrator box of one user, on one screen. Null for Esc. `others` are the names of
+/// the other users being made.
+fn userForm(ui: *Ui, p: Probe, title: []const u8, start: UserEntry, others: []const []const u8) !?UserEntry {
+    var f = [_]Field{
+        .{ .label = "Name", .text = start.name, .validate = userError },
+        .{ .label = "Password", .secret = true, .text = start.pw, .validate = nonEmpty },
+        .{ .label = "Confirm", .secret = true, .text = start.pw, .same_as = 1, .mismatch = "The two passwords don't match." },
+        .{ .label = "Administrator (can use sudo)", .check = true, .checked = start.admin },
+    };
+    const intro = "An administrator is in the wheel group and can use sudo. Every user is also in the video, render and other device groups.";
     while (true) {
-        const first = try input(ui, title, "Type the password. It can't be empty.", "", .{ .secret = true, .validate = nonEmpty }) orelse return false;
-        const again = try input(ui, title, "Type it again to confirm.", "", .{ .secret = true, .expect = first, .mismatch = "The two passwords don't match." }) orelse continue;
-        out.* = first;
-        _ = again;
-        return true;
+        if (!try form(ui, title, intro, &f, null)) return null;
+        const name = f[0].text;
+        var other = false;
+        for (others) |o| if (std.mem.eql(u8, o, name)) {
+            other = true;
+        };
+        if (other) {
+            _ = try message(ui, title, &.{ui.fmt("There is already a user {s} here. Choose another name.", .{name})}, warn, "Enter: back");
+        } else if (plan_mod.userTaken(p, name)) {
+            _ = try message(ui, title, &.{ui.fmt("The system already has an account or group named {s}. Choose another name.", .{name})}, warn, "Enter: back");
+        } else return .{ .name = name, .pw = f[1].text, .admin = f[3].checked };
+    }
+}
+
+/// The names of all users but number `skip` (0 is the first user, then the others in order).
+fn otherUserNames(ui: *Ui, d: *const Draft, skip: usize) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (skip != 0 and d.user.len > 0) try out.append(ui.arena, d.user);
+    for (d.extra_users, 1..) |u, i| if (i != skip) try out.append(ui.arena, u.name);
+    return out.items;
+}
+
+/// The first user, and a list to add more users to, change or remove them. True to go on.
+fn screenUsers(ui: *Ui, p: Probe, d: *Draft) !bool {
+    if (d.user.len == 0) {
+        const e = try userForm(ui, p, "First user", .{ .name = "", .pw = "", .admin = true }, &.{}) orelse return false;
+        d.user = e.name;
+        d.user_pw = e.pw;
+        d.user_admin = e.admin;
+    }
+    while (true) {
+        var items: std.ArrayList(Item) = .empty;
+        try items.append(ui.arena, .{ .label = d.user, .detail = if (d.user_admin) "administrator" else "standard user" });
+        for (d.extra_users) |u| try items.append(ui.arena, .{ .label = u.name, .detail = if (u.admin) "administrator" else "standard user" });
+        try items.append(ui.arena, .{ .label = "Add another user", .detail = "" });
+        try items.append(ui.arena, .{ .label = "Continue", .detail = "" });
+        const pick = try menu(ui, "Users", "Enter on a user changes it. Continue when the list is right.", items.items, items.items.len - 1) orelse return false;
+        const n = d.extra_users.len;
+        if (pick == 0) {
+            const e = try userForm(ui, p, "First user", .{ .name = d.user, .pw = d.user_pw, .admin = d.user_admin }, try otherUserNames(ui, d, 0)) orelse continue;
+            d.user = e.name;
+            d.user_pw = e.pw;
+            d.user_admin = e.admin;
+        } else if (pick <= n) {
+            const u = d.extra_users[pick - 1];
+            const act = [_]Item{ .{ .label = "Change" }, .{ .label = "Remove" }, .{ .label = "Back" } };
+            const what = try menu(ui, u.name, "", &act, 0) orelse continue;
+            var list: std.ArrayList(answers_mod.ExtraUser) = .empty;
+            try list.appendSlice(ui.arena, d.extra_users);
+            if (what == 1) {
+                _ = list.orderedRemove(pick - 1);
+            } else if (what == 0) {
+                const e = try userForm(ui, p, u.name, .{ .name = u.name, .pw = u.pw.plain, .admin = u.admin }, try otherUserNames(ui, d, pick)) orelse continue;
+                list.items[pick - 1] = .{ .name = e.name, .pw = .{ .plain = e.pw }, .admin = e.admin };
+            } else continue;
+            d.extra_users = list.items;
+        } else if (pick == n + 1) {
+            const e = try userForm(ui, p, "Another user", .{ .name = "", .pw = "", .admin = false }, try otherUserNames(ui, d, n + 1)) orelse continue;
+            var list: std.ArrayList(answers_mod.ExtraUser) = .empty;
+            try list.appendSlice(ui.arena, d.extra_users);
+            try list.append(ui.arena, .{ .name = e.name, .pw = .{ .plain = e.pw }, .admin = e.admin });
+            d.extra_users = list.items;
+        } else return true;
     }
 }
 
@@ -1198,24 +1796,48 @@ fn screenPassword(ui: *Ui, title: []const u8, out: *[]const u8) !bool {
 fn screenRepoPick(ui: *Ui, p: *Probe, env: Env, d: *Draft) !bool {
     _ = env;
     const cands = try probe_mod.repoCandidates(ui.arena, p.*, if (d.disk) |dk| dk.name else "");
+    const online = liveOnline(ui);
     while (true) {
         var items: std.ArrayList(Item) = .empty;
         try items.append(ui.arena, .{ .label = "No extra packages", .detail = "install the system as it is" });
+        // A repository already found (--repo, or a mounted disc) comes first.
+        const have: usize = if (p.repo != null) 1 else 0;
+        if (p.repo) |r| try items.append(ui.arena, .{ .label = ui.fmt("Use {s}", .{r.root}), .detail = "the repository already mounted" });
         for (cands) |c| {
             try items.append(ui.arena, .{
                 .label = c.path,
                 .detail = ui.fmt("{s}  {s}  {s}", .{ c.fstype, c.label orelse "", fmtSize(ui.arena, c.size) }),
             });
         }
-        const pick = try menu(ui, "Package repository", "Extra packages can be installed from a repository disc or USB stick (apks/<arch>/ with a signed index). Choose the device that holds it; it is mounted read-only at " ++ probe_mod.repo_mount_point ++ ". The target disk is never offered.", items.items, 0) orelse return false;
+        try items.append(ui.arena, .{
+            .label = "Online repositories",
+            .detail = if (online) "the live system's own repositories, over the network" else "needs a network connection on the live system (set it up on the network screen)",
+            .enabled = online,
+        });
+        const pick = try menu(ui, "Package source", "Extra packages, and an upgrade of the installed system, come from a repository: a disc or USB stick (apks/<arch>/ with a signed index, mounted read-only at " ++ probe_mod.repo_mount_point ++ "), or the live system's own repositories when it is online. The target disk is never offered.", items.items, 0) orelse return false;
         if (pick == 0) {
             dropRepo(ui, p, d);
+            d.online = false;
+            d.upgrade = false;
+            d.packages = &.{};
+            return true;
+        }
+        if (have == 1 and pick == 1) {
+            d.online = false;
+            return true;
+        }
+        if (pick == items.items.len - 1) {
+            dropRepo(ui, p, d);
+            d.online = true;
+            d.keep_repo = false;
+            d.trust_medium_key = false;
             return true;
         }
         dropRepo(ui, p, d);
-        const c = cands[pick - 1];
+        d.online = false;
+        const c = cands[pick - 1 - have];
         if (mountRepo(ui, p, c.path)) |why| {
-            _ = try message(ui, "Package repository", &.{ui.fmt("{s}: {s}", .{ c.path, why })}, warn, "Enter: back");
+            _ = try message(ui, "Package source", &.{ui.fmt("{s}: {s}", .{ c.path, why })}, warn, "Enter: back");
             continue;
         }
         return true;
@@ -1232,6 +1854,13 @@ fn dropRepo(ui: *Ui, p: *Probe, d: *Draft) void {
     d.packages = &.{};
     d.keep_repo = false;
     d.trust_medium_key = false;
+    d.upgrade = false;
+}
+
+/// The live system has a network route, so its own repositories can be tried.
+fn liveOnline(ui: *Ui) bool {
+    const io = ui.io orelse return false;
+    return probe_mod.liveOnline(ui.arena, io);
 }
 
 /// Where a disc or stick with a key file is mounted; not the repository's mount point, which
@@ -1269,25 +1898,18 @@ fn packageError(s: []const u8) ?[]const u8 {
     return null;
 }
 
-/// "Additional packages from <repo>": the sets from the medium to tick, or a
-/// free-text list when it has none. Empty means none.
-fn screenPackages(ui: *Ui, repo: probe_mod.Repo, d: *Draft) !bool {
-    const title = ui.fmt("Additional packages from {s}", .{repo.root});
-    if (repo.sets.len == 0) {
-        while (true) {
-            const typed = try input(ui, title, "This repository has no package sets. Type the names of the packages to install, separated by spaces, or leave empty for none.", try std.mem.join(ui.arena, " ", d.packages), .{ .validate = packageError }) orelse return false;
-            var list: std.ArrayList([]const u8) = .empty;
-            var it = std.mem.tokenizeAny(u8, typed, " \t,");
-            while (it.next()) |t| try list.append(ui.arena, t);
-            d.packages = list.items;
-            if (list.items.len == 0) return true;
-            if (!try screenTrustKey(ui, repo, d)) continue;
-            if (try screenKeepRepo(ui, d)) return true;
-        }
-    }
-    const ticked = try ui.arena.alloc(bool, repo.sets.len);
+/// "Packages and upgrade": the sets from the medium to tick, other packages by name, and whether to
+/// upgrade the installed system. `repo` is null for the online source. Nothing ticked: nothing done.
+fn screenPackages(ui: *Ui, repo: ?probe_mod.Repo, d: *Draft) !bool {
+    // Online (or no medium): the sets published next to the live system's repository, packages-sets.txt; else the medium's own.
+    const sets: []const probe_mod.PackageSet = if (d.online or repo == null)
+        (if (ui.io) |io| probe_mod.onlineSets(ui.arena, io) else &.{})
+    else
+        repo.?.sets;
+    const title = if (d.online or repo == null) "Packages and upgrade (online)" else ui.fmt("Packages and upgrade from {s}", .{repo.?.root});
+    const ticked = try ui.arena.alloc(bool, sets.len);
     // A set stays ticked when this screen is come back to.
-    for (repo.sets, ticked) |set, *t| {
+    for (sets, ticked) |set, *t| {
         t.* = set.packages.len > 0;
         for (set.packages) |want| {
             const chosen = for (d.packages) |have| {
@@ -1296,28 +1918,65 @@ fn screenPackages(ui: *Ui, repo: probe_mod.Repo, d: *Draft) !bool {
             if (!chosen) t.* = false;
         }
     }
+    // What was typed: the chosen packages that no ticked set accounts for.
+    var extra: std.ArrayList([]const u8) = .empty;
+    for (d.packages) |have| {
+        const in_set = for (sets, ticked) |set, t| {
+            if (!t) continue;
+            const hit = for (set.packages) |w| {
+                if (std.mem.eql(u8, w, have)) break true;
+            } else false;
+            if (hit) break true;
+        } else false;
+        if (!in_set) try extra.append(ui.arena, have);
+    }
+    var upgrade = d.upgrade;
     var cur: usize = 0;
+    var top: usize = 0;
     while (true) {
         var items: std.ArrayList(Item) = .empty;
-        for (repo.sets, 0..) |set, i| {
+        for (sets, 0..) |set, i| {
             try items.append(ui.arena, .{
                 .label = ui.fmt("[{c}] {s}", .{ @as(u8, if (ticked[i]) 'x' else ' '), set.name }),
                 .detail = set.description,
             });
         }
-        try items.append(ui.arena, .{ .label = "Done", .detail = "install the ticked sets (none ticked: no extra packages)" });
-        const pick = try menu(ui, title, "Enter ticks or unticks a set. Choose Done when finished.", items.items, cur) orelse return false;
+        const typed = try std.mem.join(ui.arena, " ", extra.items);
+        try items.append(ui.arena, .{ .label = "Other packages by name...", .detail = if (typed.len > 0) typed else "type package names" });
+        try items.append(ui.arena, .{
+            .label = ui.fmt("[{c}] Upgrade the installed system", .{@as(u8, if (upgrade) 'x' else ' ')}),
+            .detail = "bring everything the image installed up to this repository's versions, before adding packages",
+        });
+        try items.append(ui.arena, .{ .label = "Done", .detail = "nothing ticked: no extra packages and no upgrade" });
+        const pick = try tickMenu(ui, title, "Space ticks or unticks (Enter works too). Choose Done when finished.", items.items, cur, &top) orelse return false;
         cur = pick;
-        if (pick < repo.sets.len) {
+        if (pick < sets.len) {
             ticked[pick] = !ticked[pick];
             continue;
         }
+        if (pick == sets.len) {
+            const v = try input(ui, "Other packages", "Package names, separated by spaces. Leave empty for none.", typed, .{ .validate = packageError }) orelse continue;
+            extra.clearRetainingCapacity();
+            var it = std.mem.tokenizeAny(u8, v, " \t,");
+            while (it.next()) |t| try extra.append(ui.arena, t);
+            continue;
+        }
+        if (pick == sets.len + 1) {
+            upgrade = !upgrade;
+            continue;
+        }
         var list: std.ArrayList([]const u8) = .empty;
-        for (repo.sets, 0..) |set, i| if (ticked[i]) try list.appendSlice(ui.arena, set.packages);
+        for (sets, 0..) |set, i| if (ticked[i]) try list.appendSlice(ui.arena, set.packages);
+        try list.appendSlice(ui.arena, extra.items);
         d.packages = list.items;
-        if (list.items.len == 0) return true;
-        if (!try screenTrustKey(ui, repo, d)) continue;
-        if (try screenKeepRepo(ui, d)) return true;
+        d.upgrade = upgrade;
+        if (list.items.len == 0 and !upgrade) return true;
+        if (repo) |r| if (!d.online) {
+            if (!try screenTrustKey(ui, r, d)) continue;
+            if (try screenKeepRepo(ui, d)) return true;
+            continue;
+        };
+        return true;
     }
 }
 
@@ -1342,6 +2001,96 @@ fn screenKeepRepo(ui: *Ui, d: *Draft) !bool {
     return true;
 }
 
+/// Whether every word of `filter` (case ignored) is somewhere in `zone`: "new york" finds America/New_York.
+fn zoneMatches(zone: []const u8, filter: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, filter, " _");
+    while (words.next()) |w| if (std.ascii.findIgnoreCase(zone, w) == null) return false;
+    return true;
+}
+
+/// Pick a time zone from `zones`: a list with a scroll bar, narrowed as the person types. Enter picks the
+/// highlighted zone; null for Esc.
+fn zonePicker(ui: *Ui, zones: []const []const u8, initial: []const u8) !?[]const u8 {
+    var filter: std.ArrayList(u8) = .empty;
+    var matches: std.ArrayList([]const u8) = .empty;
+    var cur: usize = 0;
+    var top: usize = 0;
+    var refilter = true;
+    while (true) {
+        if (refilter) {
+            matches.clearRetainingCapacity();
+            for (zones) |z| if (zoneMatches(z, filter.items)) try matches.append(ui.arena, z);
+            // With no filter, start on the zone that is set now.
+            cur = 0;
+            if (filter.items.len == 0) for (matches.items, 0..) |z, i| if (std.mem.eql(u8, z, initial)) {
+                cur = i;
+            };
+            top = 0;
+            refilter = false;
+        }
+        const r = ui.frame("Timezone", "Type to search   Up/Down, PgUp/PgDn: move   Enter: choose   Esc: back");
+        var y = r.y;
+        _ = ui.screen.text(r.x, y, "Type part of a name, for example berlin or new york. Enter picks the highlighted zone.", normal, @intCast(r.w));
+        y += 2;
+        ui.screen.fill(r.x, y, r.w, 1, selected);
+        const label = ui.fmt("Search: {s}", .{filter.items});
+        const n = ui.screen.text(r.x + 1, y, label, selected, @intCast(@max(1, r.w - 2)));
+        ui.screen.cursor = .{ .x = @intCast(r.x + 1 + @as(i32, @intCast(n))), .y = @intCast(y) };
+        y += 1;
+        _ = ui.screen.text(r.x + 1, y, ui.fmt("{d} of {d} zones", .{ matches.items.len, zones.len }), dim, @intCast(@max(1, r.w - 2)));
+        y += 2;
+        const rows: usize = @intCast(@max(1, r.y + r.h - y));
+        if (cur < top) top = cur;
+        if (cur >= top + rows) top = cur + 1 - rows;
+        const bar_x = r.x + r.w - 1;
+        var i: usize = 0;
+        while (i < rows and top + i < matches.items.len) : (i += 1) {
+            const is_cur = top + i == cur;
+            const a = if (is_cur) selected else normal;
+            const ry = y + @as(i32, @intCast(i));
+            ui.screen.fill(r.x, ry, r.w - 1, 1, a);
+            _ = ui.screen.text(r.x + 1, ry, matches.items[top + i], a, @intCast(@max(1, r.w - 3)));
+        }
+        if (matches.items.len == 0) _ = ui.screen.text(r.x + 1, y, "No zone matches.", warn, @intCast(@max(1, r.w - 2)));
+        // The scroll bar: a track the height of the list, with a thumb sized and placed by what is in view.
+        if (matches.items.len > rows) {
+            const total = matches.items.len;
+            const thumb = @max(1, rows * rows / total);
+            const pos = if (total == rows) 0 else top * (rows - thumb) / (total - rows);
+            var k: usize = 0;
+            while (k < rows) : (k += 1) {
+                const on = k >= pos and k < pos + thumb;
+                _ = ui.screen.text(bar_x, y + @as(i32, @intCast(k)), if (on) "#" else "|", if (on) normal else dim, 1);
+            }
+        }
+
+        switch (try ui.key()) {
+            .char => |c| {
+                if (c < 0x20 or c > 0x7e) continue;
+                try filter.append(ui.arena, @intCast(c));
+                refilter = true;
+            },
+            .backspace => if (filter.items.len > 0) {
+                _ = filter.pop();
+                refilter = true;
+            },
+            .up => if (cur > 0) {
+                cur -= 1;
+            },
+            .down => if (cur + 1 < matches.items.len) {
+                cur += 1;
+            },
+            .page_up => cur -|= rows,
+            .page_down => cur = @min(cur + rows, matches.items.len -| 1),
+            .home => cur = 0,
+            .end => cur = matches.items.len -| 1,
+            .enter => if (matches.items.len > 0) return matches.items[cur],
+            .esc => return null,
+            else => {},
+        }
+    }
+}
+
 /// True when the image has zoneinfo and no such zone in it (one without zoneinfo accepts any
 /// valid name).
 fn zoneMissing(ui: *Ui, zone: []const u8) bool {
@@ -1360,9 +2109,49 @@ fn optIpError(s: []const u8) ?[]const u8 {
     return if (answers_mod.validIp(s)) null else "Not an IP address.";
 }
 
+/// Public resolvers shown under the DNS field. Only ones that answer plain DNS; checked against each provider's own
+/// pages in December 2026.
+const public_dns = [_][]const u8{
+    "Public DNS servers (IPv4)",
+    "Google                    8.8.8.8          8.8.4.4",
+    "Cloudflare                1.1.1.1          1.0.0.1",
+    "Cloudflare, no malware    1.1.1.2          1.0.0.2",
+    "Quad9, no malware         9.9.9.9          149.112.112.112",
+    "OpenDNS                   208.67.222.222   208.67.220.220",
+    "AdGuard, no ads           94.140.14.14     94.140.15.15",
+    "AdGuard, unfiltered       94.140.14.140    94.140.14.141",
+    "DNS.SB, no logging        185.222.222.222  45.11.45.11",
+    "CleanBrowsing, security   185.228.168.9    185.228.169.9",
+    "Control D, unfiltered     76.76.2.0        76.76.10.0",
+    "",
+    "The same ones over IPv6",
+    "Google                    2001:4860:4860::8888  2001:4860:4860::8844",
+    "Cloudflare                2606:4700:4700::1111  2606:4700:4700::1001",
+    "Cloudflare, no malware    2606:4700:4700::1112  2606:4700:4700::1002",
+    "Quad9, no malware         2620:fe::fe           2620:fe::9",
+    "OpenDNS                   2620:119:35::35       2620:119:53::53",
+    "AdGuard, no ads           2a10:50c0::ad1:ff     2a10:50c0::ad2:ff",
+    "AdGuard, unfiltered       2a10:50c0::1:ff       2a10:50c0::2:ff",
+    "DNS.SB, no logging        2a09::                2a11::",
+    "CleanBrowsing, security   2a0d:2a00:1::2        2a0d:2a00:2::2",
+    "Control D, unfiltered     2606:1a40::           2606:1a40:1::",
+};
+
+test "every listed public DNS address is one the field accepts" {
+    var rows: usize = 0;
+    for (public_dns) |line| {
+        try std.testing.expect(line.len <= 74);
+        if (line.len < 27 or line[25] != ' ') continue;
+        var it = std.mem.tokenizeScalar(u8, line[26..], ' ');
+        while (it.next()) |address| try std.testing.expectEqual(@as(?[]const u8, null), dnsError(address));
+        rows += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 20), rows);
+}
+
 fn dnsError(s: []const u8) ?[]const u8 {
     var it = std.mem.tokenizeAny(u8, s, " \t,");
-    while (it.next()) |t| if (!answers_mod.validIp(t)) return "Not a list of IP addresses (separated by spaces).";
+    while (it.next()) |t| if (!answers_mod.validIp(t)) return "Not a list of IP addresses (separated by spaces or commas).";
     return null;
 }
 
@@ -1526,7 +2315,7 @@ fn screenNetwork(ui: *Ui, p: *Probe, d: *Draft) !bool {
                 }
                 if (pick == dns_idx) {
                     const joined = try std.mem.join(ui.arena, " ", net.dns);
-                    const v = try input(ui, "DNS servers", "DNS servers for the interfaces you set up, IPv4 or IPv6, separated by spaces. Leave empty to take them from DHCP.", joined, .{ .validate = dnsError }) orelse continue;
+                    const v = try input(ui, "DNS servers", "DNS servers for the interfaces you set up, IPv4 or IPv6, all on this line, separated by a space or comma (e.g. 8.8.8.8 8.8.4.4). Leave empty to take them from DHCP.", joined, .{ .validate = dnsError, .below = &public_dns }) orelse continue;
                     const sd = try input(ui, "Search domain", "DNS search domain. Leave empty for none.", net.search orelse "", .{ .validate = domainError }) orelse continue;
                     var list: std.ArrayList([]const u8) = .empty;
                     var it = std.mem.tokenizeAny(u8, v, " \t,");
@@ -1550,6 +2339,13 @@ fn screenNetwork(ui: *Ui, p: *Probe, d: *Draft) !bool {
             },
         }
     }
+}
+
+/// The services as the image wants them, for when the list was never opened.
+fn serviceStates(ui: *Ui, p: Probe) ![]bool {
+    const on = try ui.arena.alloc(bool, p.services.len);
+    for (p.services, on) |sv, *o| o.* = sv.wanted();
+    return on;
 }
 
 /// What an interface is set to, for the hub.
@@ -1617,7 +2413,7 @@ fn wiredScreen(ui: *Ui, ifaces: *std.ArrayList(answers_mod.Iface), name: []const
 fn wifiScreen(ui: *Ui, p: *Probe, net: *answers_mod.Network) !void {
     var items: std.ArrayList(Item) = .empty;
     try items.append(ui.arena, .{ .label = "No WiFi", .detail = "remove the WiFi setting" });
-    try items.append(ui.arena, .{ .label = "Type the network name", .detail = "a hidden network, or one not listed" });
+    try items.append(ui.arena, .{ .label = "Add a hidden network", .detail = "type the name of a network that does not broadcast it" });
     const found = try scanWifi(ui, p.*);
     for (found) |n| try items.append(ui.arena, .{ .label = n });
     const pick = try menu(ui, "WiFi", "Connect to a wireless network. Networks in range are listed when the live system can scan.", items.items, if (net.wifi == null) 0 else 1) orelse return;
@@ -1628,10 +2424,9 @@ fn wifiScreen(ui: *Ui, p: *Probe, net: *answers_mod.Network) !void {
     var hidden = false;
     const ssid = if (pick == 1) blk: {
         hidden = true;
-        break :blk try input(ui, "WiFi name", "The network name (SSID).", if (net.wifi) |w| w.ssid else "", .{ .validate = ssidError }) orelse return;
+        break :blk try input(ui, "Hidden network", "The network name (SSID), exactly as it is set on the router.", if (net.wifi) |w| w.ssid else "", .{ .validate = ssidError }) orelse return;
     } else found[pick - 2];
     const psk = try input(ui, ui.fmt("Passphrase for {s}", .{ssid}), "The WPA passphrase (8-63 characters). It is never shown or logged.", "", .{ .secret = true, .validate = pskError }) orelse return;
-    if (pick != 1) hidden = (try yesNo(ui, "Hidden network", "Is this network hidden (does it not announce its name)?", "hidden", "visible", false)) orelse return;
     const wf: answers_mod.Wifi = .{ .ssid = ssid, .psk = psk, .hidden = hidden };
     if (try yesNo(ui, "Test the connection", "Try to connect now, on the live system?", "test it", "skip the test", false) orelse false) {
         _ = try message(ui, "WiFi test", &.{testWifi(ui, wf)}, normal, "Enter: continue");
@@ -1644,17 +2439,42 @@ fn netService(name: []const u8) bool {
     return false;
 }
 
+/// The services that will be on: a manual network switches the network services off.
+fn shownStates(ui: *Ui, p: Probe, d: *const Draft) ![]bool {
+    const manual = if (d.network) |n| n.mode == .manual else false;
+    const on = try ui.arena.dupe(bool, d.svc_on);
+    for (p.services, on) |sv, *o| if (manual and netService(sv.name)) {
+        o.* = false;
+    };
+    return on;
+}
+
+/// The `selinux` service, when the image has both it and an SELinux config: its tick and the SELinux mode are one
+/// setting (off = disabled).
+fn selinuxService(p: Probe) ?usize {
+    if (!p.selinux) return null;
+    for (p.services, 0..) |sv, i| if (std.mem.eql(u8, sv.name, "selinux")) return i;
+    return null;
+}
+
 fn serviceItems(ui: *Ui, p: Probe, d: *Draft) ![]const Item {
     var items: std.ArrayList(Item) = .empty;
     const mode: ?answers_mod.NetMode = if (d.network) |n| n.mode else null;
+    const on = try shownStates(ui, p, d);
+    const conflicts = try probe_mod.serviceConflicts(ui.arena, p.services, on);
     for (p.services, 0..) |sv, i| {
         const net_svc = netService(sv.name);
-        const note: []const u8 = if (net_svc and mode == .@"manual-shell") "   (set by hand)" else if (net_svc and mode == .manual) "   (off: manual network)" else if (sv.network) "   (network server)" else if (sv.missing_dep != null) "   (missing dependency)" else if (sv.core) "   (needed)" else "";
-        const shown = if (net_svc and mode == .manual) false else d.svc_on[i];
+        const note: []const u8 = if (net_svc and mode == .@"manual-shell") "   (set by hand)" else if (net_svc and mode == .manual) "   (off: manual network)" else if (sv.network) "   (network server)" else if (sv.missing_dep != null) "   (missing dependency)" else if (sv.core) "   (needed)" else if (sv.recommended) "   (recommended)" else if (selinuxService(p) == i) "   (off = SELinux disabled)" else "";
+        const zfs_needed = d.root_fs == .zfs and std.mem.eql(u8, sv.name, "zfs");
+        const clash: []const u8 = for (conflicts) |c| {
+            if (std.mem.eql(u8, c.a, sv.name)) break ui.fmt("   (conflicts with {s})", .{c.b});
+            if (std.mem.eql(u8, c.b, sv.name)) break ui.fmt("   (conflicts with {s})", .{c.a});
+        } else "";
         try items.append(ui.arena, .{
-            .label = ui.fmt("[{c}] {s}{s}", .{ @as(u8, if (shown) 'x' else ' '), sv.name, note }),
+            .label = ui.fmt("[{c}] {s}{s}{s}", .{ @as(u8, if (on[i]) 'x' else ' '), sv.name, if (zfs_needed) "   (needed: ZFS root)" else note, clash }),
             .detail = sv.label,
-            .enabled = !sv.core and (sv.enabled or sv.missing_dep == null) and !(net_svc and (mode == .manual or mode == .@"manual-shell")),
+            .bad = clash.len > 0,
+            .enabled = !zfs_needed and !sv.core and (sv.enabled or sv.missing_dep == null) and !(net_svc and (mode == .manual or mode == .@"manual-shell")),
         });
     }
     try items.append(ui.arena, .{ .label = "Done", .detail = "keep these choices" });
@@ -1665,15 +2485,36 @@ fn serviceItems(ui: *Ui, p: Probe, d: *Draft) ![]const Item {
 fn screenServices(ui: *Ui, p: Probe, d: *Draft) !bool {
     if (d.svc_on.len != p.services.len) {
         d.svc_on = try ui.arena.alloc(bool, p.services.len);
-        for (p.services, 0..) |sv, i| d.svc_on[i] = sv.enabled;
+        // Interface names stay the same from one boot to the next only if udev-persist-net runs, so it starts ticked.
+        for (p.services, 0..) |sv, i| d.svc_on[i] = sv.preset orelse (sv.enabled or (std.mem.eql(u8, sv.name, "udev-persist-net") and !sv.core and sv.missing_dep == null));
+        if (selinuxService(p)) |i| d.svc_on[i] = d.selinux != .disabled;
     }
+    // A ZFS root needs its service, whatever was chosen before the filesystem was.
+    if (d.root_fs == .zfs) for (p.services, 0..) |sv, i| if (std.mem.eql(u8, sv.name, "zfs")) {
+        d.svc_on[i] = true;
+    };
     var cur: usize = 0;
+    var top: usize = 0;
     while (true) {
         const items = try serviceItems(ui, p, d);
-        const pick = try menu(ui, "Services", "Services started at boot. Enter ticks or unticks one. Servers that listen on the network are marked; they stay as the image has them unless you change them.", items, cur) orelse return false;
+        const pick = try tickMenu(ui, "Services", "Services started at boot. Space ticks or unticks one (Enter works too). Servers that listen on the network are marked; they stay as the image has them unless you change them. RED means services that conflict with each other are both ticked.", items, cur, &top) orelse return false;
         cur = pick;
-        if (pick == p.services.len) return true;
+        if (pick == p.services.len) {
+            const conflicts = try probe_mod.serviceConflicts(ui.arena, p.services, try shownStates(ui, p, d));
+            if (conflicts.len == 0) return true;
+            var text: std.ArrayList(u8) = .empty;
+            for (conflicts) |c| try text.appendSlice(ui.arena, ui.fmt("{s} and {s}: {s} ", .{ c.a, c.b, c.why }));
+            if (try yesNo(ui, "Services that work against each other", text.items, "keep both, as chosen", "go back to the list", false) orelse false) return true;
+            continue;
+        }
+        if (d.svc_on[pick]) if (probe_mod.recommendedWhy(p.services[pick].name)) |why| {
+            const intro = ui.fmt("{s} {s}", .{ p.services[pick].name, why });
+            if (!(try yesNo(ui, "Switch it off?", intro, "switch it off", "keep it on", false) orelse false)) continue;
+        };
         d.svc_on[pick] = !d.svc_on[pick];
+        if (selinuxService(p) == pick) {
+            if (!d.svc_on[pick]) d.selinux = .disabled else if (d.selinux == .disabled) d.selinux = .enforcing;
+        }
     }
 }
 
@@ -1821,6 +2662,8 @@ fn screenSsh(ui: *Ui, p: *Probe, d: *Draft) !bool {
                     },
                     else => s.generate_key = true,
                 }
+                // Asked for a key and got none (Esc, nothing typed, refused): stay here.
+                if ((pick == 1 or pick == 2) and s.authorized_key == null) continue;
                 step = 5;
             },
             else => {
@@ -1846,17 +2689,20 @@ fn screenSsh(ui: *Ui, p: *Probe, d: *Draft) !bool {
     }
 }
 
-/// SELinux mode, starting at "as the image has it". NTP and the firewall are
+/// SELinux mode, starting at enforcing. NTP and the firewall are
 /// chosen in the services list.
-fn screenOther(ui: *Ui, d: *Draft) !bool {
+fn screenOther(ui: *Ui, p: Probe, d: *Draft) !bool {
     const items = [_]Item{
-        .{ .label = "As the image has it", .detail = "permissive: denials are logged, not enforced" },
+        .{ .label = "As the image has it", .detail = "leave /etc/selinux/config as the image ships it" },
         .{ .label = "permissive", .detail = "log denials only" },
-        .{ .label = "enforcing", .detail = "enforce the policy" },
+        .{ .label = "enforcing", .detail = "enforce the policy (the default)" },
         .{ .label = "disabled", .detail = "no SELinux" },
     };
     const pick = try menu(ui, "SELinux mode", "Written to /etc/selinux/config in the new system.", &items, if (d.selinux) |m| @as(usize, @backingInt(m)) + 1 else 0) orelse return false;
     d.selinux = if (pick == 0) null else @fromBackingInt(@intCast(pick - 1));
+    if (selinuxService(p)) |i| if (d.svc_on.len == p.services.len) {
+        d.svc_on[i] = d.selinux != .disabled;
+    };
     return true;
 }
 
@@ -1864,7 +2710,7 @@ fn ssh_on_summary(a: answers_mod.Answers, p: Probe) bool {
     if (a.ssh) |sh| if (sh.enable) |e| return e;
     for (a.services_enable) |n| if (std.mem.eql(u8, n, "sshd")) return true;
     for (a.services_disable) |n| if (std.mem.eql(u8, n, "sshd")) return false;
-    if (probe_mod.findService(p.services, "sshd")) |sv| return sv.enabled;
+    if (probe_mod.findService(p.services, "sshd")) |sv| return sv.wanted();
     return false;
 }
 
@@ -1875,8 +2721,9 @@ fn buildAnswers(ui: *Ui, d: *const Draft, p: Probe) !answers_mod.Answers {
     if (d.svc_on.len == p.services.len) for (p.services, 0..) |sv, i| {
         if (netService(sv.name) and (nm == .manual or nm == .@"manual-shell")) continue;
         if (d.svc_on[i] and !sv.enabled) try en.append(ui.arena, sv.name);
-        if (!d.svc_on[i] and sv.enabled) try dis.append(ui.arena, sv.name);
+        if (!d.svc_on[i] and (sv.enabled or sv.wanted())) try dis.append(ui.arena, sv.name);
     };
+    const chosen = d.partitioning == .existing;
     return .{
         .domain = d.domain,
         .network = d.network,
@@ -1884,37 +2731,57 @@ fn buildAnswers(ui: *Ui, d: *const Draft, p: Probe) !answers_mod.Answers {
         .services_disable = dis.items,
         .ssh = d.ssh,
         .selinux = d.selinux,
+        .encrypt_passphrase = if (mayEncrypt(p, d)) d.passphrase else null,
+        .text_login_entry = mayAddTextEntry(p, d) and d.text_login_entry,
         .disk = d.disk.?.name,
         .partitioning = d.partitioning,
         .root_fs = d.root_fs,
         .bootloader = d.bootloader,
-        .root = if (d.root) |r| r.name else null,
-        .esp = if (d.esp) |e| e.name else null,
-        .bios_boot = if (d.bios_boot) |b| b.name else null,
-        .format_esp = d.format_esp,
-        .set_esp_type = d.set_esp_type,
-        .set_bios_boot_type = d.set_bios_boot_type,
+        .root = if (!chosen) null else if (d.root) |r| r.name else null,
+        .esp = if (!chosen) null else if (d.esp) |e| e.name else null,
+        .bios_boot = if (!chosen) null else if (d.bios_boot) |b| b.name else null,
+        .format_root = !chosen or d.format_root,
+        .format_esp = chosen and d.format_esp,
+        .set_esp_type = chosen and d.set_esp_type,
+        .set_bios_boot_type = chosen and d.set_bios_boot_type,
         .firmware = if (d.force_bios) .bios else .auto,
+        .shrink = if (d.partitioning == .@"free-space") d.shrink else null,
+        .shrink_gib = if (d.partitioning == .@"free-space" and d.shrink != null) d.shrink_gib else 0,
         .root_options = if (d.partitioning == .existing) d.root_options else null,
-        .mounts = if (d.partitioning == .existing) d.mounts else &.{},
+        .mounts = d.mounts,
+        .system_snapshots = d.system_snapshots,
         .hostname = d.hostname,
         .root_pw = .{ .plain = d.root_pw },
         .user = d.user,
         .user_pw = .{ .plain = d.user_pw },
+        .user_admin = d.user_admin,
+        .extra_users = d.extra_users,
         .timezone = d.timezone,
         .keymap = d.keymap,
         .packages = d.packages,
         .keep_repo = d.keep_repo,
         .trust_medium_key = d.trust_medium_key,
+        .upgrade = d.upgrade,
+        .online = d.online,
     };
+}
+
+/// The probe with the firmware that is installed for.
+fn planFirmware(p: Probe, d: *const Draft) Probe {
+    var q = p;
+    if (d.force_bios) q.firmware = .bios;
+    return q;
 }
 
 /// Builds the summary, asks for the typed confirmation. Null means back.
 fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
-    const a = try buildAnswers(ui, d, p);
+    var a = try buildAnswers(ui, d, p);
     const disk = d.disk.?;
+    // Lets the plan be made and shown; it is only returned after confirmWindows.
+    a.erase_windows = (try windows.atRisk(ui.arena, p, a)).len > 0;
+    a.replace_windows_boot_code = (try windows.bootCodeAtRisk(ui.arena, p, a)).len > 0;
     const result = try plan_mod.build(ui.arena, p, a, env.ids);
-    const plan = switch (result) {
+    var plan = switch (result) {
         .plan => |pl| pl,
         .refused => |why| {
             _ = try message(ui, "This can't be installed", &.{why}, danger, "Enter or Esc: back");
@@ -1929,25 +2796,72 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
         if (describeContents(ui.arena, disk)) |c| {
             try lines.append(ui.arena, .{ .text = ui.fmt("  found: {s}", .{c}), .attr = danger });
         } else try lines.append(ui.arena, .{ .text = "  (nothing found on it)", .attr = dim });
-        try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP (FAT32), rest root ({s})", .{fs_mod.info(d.root_fs).name}) });
+        if (a.encrypt_passphrase != null) {
+            try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP, 2 GiB /boot, rest encrypted root ({s})", .{fs_mod.info(d.root_fs).name}) });
+            try lines.append(ui.arena, .{ .text = "The root is ENCRYPTED. Lose the passphrase and the data is gone.", .attr = warn });
+        } else if (d.root_fs == .zfs) {
+            try lines.append(ui.arena, .{ .text = "Layout: 1 MiB BIOS boot, 512 MiB ESP, 2 GiB /boot, rest ZFS pool rpool (/home its own dataset)" });
+        } else if (plan_mod.makesBoot(a.partitioning, a.bootloader, a.root_fs) or plan_mod.snapshotLayout(p, a.partitioning, a.bootloader, a.root_fs)) {
+            try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP, 2 GiB /boot, rest root ({s})", .{fs_mod.info(d.root_fs).name}) });
+        } else try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP (FAT32), rest root ({s})", .{fs_mod.info(d.root_fs).name}) });
+    } else if (d.partitioning == .@"free-space") {
+        var after = disk;
+        if (a.shrink) |name| {
+            const w = (try shrink_mod.shrink(ui.arena, planFirmware(p, d), disk, name, a.shrink_gib)).ok;
+            after = w.disk;
+            for ([_][]const u8{
+                ui.fmt("Windows partition {s} will be SHRUNK from {s} to {s}.", .{ w.part.path, fmtSize(ui.arena, w.part.size), fmtSize(ui.arena, w.bytes) }),
+                "BACK UP your files first. Do not turn the computer off while it runs.",
+                "Windows checks the drive the next time it starts, and may restart: let it.",
+            }) |t| try lines.append(ui.arena, .{ .text = t, .attr = danger });
+        }
+        const s = (try plan_mod.freeSpace(ui.arena, planFirmware(p, d), after, null)).ok;
+        for ([_][]const u8{
+            if (plan_mod.makesBoot(a.partitioning, a.bootloader, a.root_fs))
+                ui.fmt("NEW /boot (2 GiB) and root ({s}) partitions take {s} of unused space.", .{ fs_mod.info(d.root_fs).name, fmtSize(ui.arena, s.free.bytes()) })
+            else
+                ui.fmt("A NEW root partition ({s}) takes {s} of unused space.", .{ fs_mod.info(d.root_fs).name, fmtSize(ui.arena, s.free.bytes()) }),
+            ui.fmt("ESP {s} is shared: boot files are added to it, it is not formatted.", .{s.esp.path}),
+            "No other partition is formatted, resized or deleted.",
+        }) |t| try lines.append(ui.arena, .{ .text = t, .attr = bold });
+        try lines.append(ui.arena, .{ .text = "The partition table is changed. Back up anything you can't lose first.", .attr = warn });
     } else {
-        try lines.append(ui.arena, .{ .text = ui.fmt("Root {s} will be FORMATTED ({s}); everything on it is lost.", .{ d.root.?.path, fs_mod.info(d.root_fs).name }), .attr = danger });
+        if (d.format_root) {
+            try lines.append(ui.arena, .{ .text = ui.fmt("Root {s} will be FORMATTED ({s}); everything on it is lost.", .{ d.root.?.path, fs_mod.info(d.root_fs).name }), .attr = danger });
+        } else {
+            for ([_][]const u8{
+                ui.fmt("Root {s} is NOT BEING FORMATTED. Its filesystem and files stay, and the system is copied over them:", .{d.root.?.path}),
+                "  files with the same names are replaced, including settings in /etc.",
+                "  Leftover programs and libraries can break the new system.",
+                "  Old home folders may not belong to the new user's number.",
+                "  Free space is not checked; the copy fails if it runs out.",
+            }) |t| try lines.append(ui.arena, .{ .text = t, .attr = danger });
+            if (d.bootloader == .grub and d.root_fs == .xfs) try lines.append(ui.arena, .{ .text = "  GRUB can't read some XFS features, and this is not checked.", .attr = danger });
+        }
         if (d.esp) |e| {
             try lines.append(ui.arena, if (d.format_esp)
                 .{ .text = ui.fmt("ESP {s} will be FORMATTED (FAT32).", .{e.path}), .attr = danger }
             else
-                .{ .text = ui.fmt("ESP {s} is kept as it is.", .{e.path}) });
+                .{ .text = ui.fmt("ESP {s} is NOT BEING FORMATTED; it is kept as it is.", .{e.path}) });
         }
         if (d.set_esp_type) try lines.append(ui.arena, .{ .text = "The ESP's partition type will be changed.", .attr = warn });
         if (d.set_bios_boot_type) try lines.append(ui.arena, .{ .text = ui.fmt("{s} will become the BIOS boot partition; its contents are OVERWRITTEN.", .{d.bios_boot.?.path}), .attr = danger });
         if (a.root_options) |o| try lines.append(ui.arena, .{ .text = ui.fmt("Mount options for /: {s}", .{o}) });
-        for (a.mounts) |m| try lines.append(ui.arena, if (m.format)
-            .{ .text = ui.fmt("{s} will be FORMATTED ({s}) and mounted at {s}.", .{ m.device, fs_mod.info(m.fs).name, m.at }), .attr = danger }
-        else
-            .{ .text = ui.fmt("{s} is kept and mounted at {s}.", .{ m.device, m.at }) });
     }
+    for (a.mounts) |m| try lines.append(ui.arena, if (m.format)
+        .{ .text = ui.fmt("{s} will be FORMATTED ({s}) and mounted at {s}.", .{ m.device, fs_mod.info(m.fs).name, m.at }), .attr = danger }
+    else
+        .{ .text = ui.fmt("{s} is NOT BEING FORMATTED; it is kept as it is and mounted at {s}.", .{ m.device, m.at }) });
+    if (plan_mod.snapshotLayout(p, a.partitioning, a.bootloader, a.root_fs))
+        try lines.append(ui.arena, .{ .text = ui.fmt("Layout for snapshots: /home, /var/log and /var/cache are kept apart; /boot is its own partition. Snapshots: {s}.", .{if (a.system_snapshots) "on" else "off"}) });
+    if (a.mounts.len > 0 and a.encrypt_passphrase != null) try lines.append(ui.arena, .{ .text = "The other drives are NOT encrypted; only / is.", .attr = warn });
     try lines.append(ui.arena, .{ .text = ui.fmt("Boot loader: {s}   Root filesystem: {s}", .{ bl_mod.info(d.bootloader).name, fs_mod.info(d.root_fs).name }) });
     try lines.append(ui.arena, .{ .text = ui.fmt("Hostname: {s}   User: {s}   Timezone: {s}   Keymap: {s}", .{ d.hostname, d.user, d.timezone, d.keymap }) });
+    if (d.extra_users.len > 0) {
+        var names: std.ArrayList(u8) = .empty;
+        for (d.extra_users) |u| try names.print(ui.arena, "{s}{s}", .{ if (names.items.len > 0) ", " else "", u.name });
+        try lines.append(ui.arena, .{ .text = ui.fmt("Other users: {s}", .{names.items}) });
+    }
     try lines.append(ui.arena, .{ .text = "Passwords: root set, user set" });
     if (a.network) |n| {
         switch (n.mode) {
@@ -1967,6 +2881,11 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
             },
         }
     }
+    if (p.services.len > 0) {
+        const on = try ui.arena.dupe(bool, if (d.svc_on.len == p.services.len) d.svc_on else try serviceStates(ui, p));
+        for (try probe_mod.serviceConflicts(ui.arena, p.services, on)) |c|
+            try lines.append(ui.arena, .{ .text = ui.fmt("Services {s} and {s}: {s}", .{ c.a, c.b, c.why }), .attr = warn });
+    }
     for (a.services_enable) |n| try lines.append(ui.arena, .{ .text = ui.fmt("Service enabled at boot: {s}", .{n}) });
     for (a.services_disable) |n| try lines.append(ui.arena, .{ .text = ui.fmt("Service disabled at boot: {s}", .{n}) });
     if (a.ssh) |sh| try lines.append(ui.arena, .{ .text = ui.fmt("SSH: sshd {s}, root login {s}, passwords {s}, key: {s}", .{
@@ -1978,13 +2897,31 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
     if (a.ntp) |v| try lines.append(ui.arena, .{ .text = ui.fmt("NTP: {s}", .{if (v) "on" else "off"}) });
     if (a.firewall) |v| try lines.append(ui.arena, .{ .text = ui.fmt("Firewall: {s}", .{if (v) "on" else "off"}) });
     if (a.selinux) |m| try lines.append(ui.arena, .{ .text = ui.fmt("SELinux mode: {s}", .{@tagName(m)}) });
+    const pkg_from: []const u8 = if (d.online) "the online repositories" else if (p.repo) |r| r.root else "?";
+    if (d.upgrade) try lines.append(ui.arena, .{ .text = ui.fmt("Upgrade the installed system from {s}", .{pkg_from}) });
     if (d.packages.len > 0) {
-        try lines.append(ui.arena, .{ .text = ui.fmt("Extra packages: {d} from {s}{s}", .{ d.packages.len, if (p.repo) |r| r.root else "?", if (d.keep_repo) " (repository kept, commented out)" else "" }) });
+        try lines.append(ui.arena, .{ .text = ui.fmt("Extra packages: {d} from {s}{s}", .{ d.packages.len, pkg_from, if (d.keep_repo and !d.online) " (repository kept, commented out)" else "" }) });
     }
     try lines.append(ui.arena, if (d.force_bios)
         .{ .text = "Firmware: BIOS (your choice; the live system booted with UEFI)", .attr = warn }
     else
         .{ .text = ui.fmt("Firmware: {s}", .{if (p.firmware == .uefi) "UEFI" else "BIOS"}) });
+    // The summary as shown, saved on the new system before the log is copied there.
+    {
+        var sw: Io.Writer.Allocating = .init(ui.arena);
+        for (lines.items) |l| try sw.writer.print("{s}\n", .{l.text});
+        const steps = try ui.arena.alloc(plan_mod.Step, plan.steps.len + 1);
+        var n: usize = 0;
+        for (plan.steps) |st| {
+            if (std.mem.eql(u8, st.desc, plan_mod.copy_log_desc)) {
+                steps[n] = .{ .desc = "Save the summary on the new system", .action = .{ .write_file = .{ .path = plan_mod.target_summary, .contents = sw.written(), .mode = 0o600 } }, .soft = true };
+                n += 1;
+            }
+            steps[n] = st;
+            n += 1;
+        }
+        plan.steps = steps[0..n];
+    }
     try lines.append(ui.arena, .{ .text = "" });
     try lines.append(ui.arena, .{ .text = "Commands that will run:", .attr = bold });
 
@@ -1997,6 +2934,9 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
     }
 
     if (!try viewer(ui, "Summary", lines.items, "Up/Down, PgUp/PgDn: scroll   Enter: continue   Esc: back")) return null;
+    if (!try adviseWindows(ui, plan, "Up/Down: scroll   Enter: continue   Esc: back")) return null;
+    if (!try confirmWindows(ui, plan)) return null;
+    if (!try confirmBootCode(ui, plan)) return null;
 
     const prompt = try confirmPrompt(ui, disk, plan);
     const typed = try input(ui, "Confirm", prompt, "", .{ .expect = disk.name, .mismatch = "That is not the disk's name." });
@@ -2051,6 +2991,7 @@ const Progress = struct {
     fn onSoftFail(ctx: ?*anyopaque, f: execute.Failure) bool {
         const self: *Progress = @ptrCast(@alignCast(ctx.?));
         const ui = self.ui;
+        ui.discardTyped();
         while (true) {
             const r = ui.frame("A step had a problem", "Enter: continue the installation   Q: stop here");
             var y = r.y;
@@ -2214,14 +3155,15 @@ pub fn install(ui: *Ui, io: Io, plan: plan_mod.Plan, info: []const u8, stack: pr
     runner.header(info);
 
     const outcome = try runner.run(plan.steps);
+    ui.discardTyped();
     switch (outcome) {
         .ok => {
             while (true) {
                 const r = ui.frame("Installation complete", "R: reboot   L: live system   S: shell in the installed system");
-                _ = ui.screen.text(r.x, r.y, "DKRescue is installed.", good, @intCast(r.w));
-                _ = ui.screen.text(r.x, r.y + 2, ui.fmt("The log is at {s} on the new system.", .{plan_mod.target_log["/run/dkrescue-install/target".len..]}), normal, @intCast(r.w));
+                _ = ui.screen.text(r.x, r.y, "FenrirOS is installed.", good, @intCast(r.w));
+                _ = ui.screen.text(r.x, r.y + 2, "The install log and this summary were saved on the NEW system, in /var/log (fenriros-install.log, fenriros-install-summary.txt). Nothing needs copying off the live system first; read them after the reboot.", normal, @intCast(r.w));
                 _ = ui.screen.text(r.x, r.y + 3, "Remove the installation medium before the computer restarts.", normal, @intCast(r.w));
-                var wy = r.y + 5;
+                var wy = r.y + 6;
                 if (runner.notes.items.len > 0) {
                     _ = ui.screen.text(r.x, wy, "Key fingerprints:", bold, @intCast(r.w));
                     wy += 1;
@@ -2311,7 +3253,10 @@ pub fn confirmPlan(ui: *Ui, disk: Disk, plan: plan_mod.Plan) !bool {
     var lines: std.ArrayList(Line) = .empty;
     try lines.append(ui.arena, .{ .text = ui.fmt("Disk: /dev/{s}  {s}  {s}", .{ disk.name, fmtSize(ui.arena, disk.size), disk.model orelse "" }), .attr = bold });
     if (describeContents(ui.arena, disk)) |c| {
-        try lines.append(ui.arena, .{ .text = ui.fmt("Found on it (will be lost): {s}", .{c}), .attr = danger });
+        if (plan.partitioning == .auto)
+            try lines.append(ui.arena, .{ .text = ui.fmt("Found on it (will be lost): {s}", .{c}), .attr = danger })
+        else
+            try lines.append(ui.arena, .{ .text = ui.fmt("Found on it (lost only where a command below formats it): {s}", .{c}), .attr = warn });
     } else try lines.append(ui.arena, .{ .text = "(nothing found on it)", .attr = dim });
     try lines.append(ui.arena, .{ .text = "" });
     var w: Io.Writer.Allocating = .init(ui.arena);
@@ -2319,13 +3264,73 @@ pub fn confirmPlan(ui: *Ui, disk: Disk, plan: plan_mod.Plan) !bool {
     var it = std.mem.splitScalar(u8, w.written(), '\n');
     while (it.next()) |l| try lines.append(ui.arena, .{ .text = l, .attr = if (std.mem.startsWith(u8, l, "# ")) bold else normal });
     if (!try viewer(ui, "Summary", lines.items, "Up/Down, PgUp/PgDn: scroll   Enter: continue   Esc: quit")) return false;
+    if (!try adviseWindows(ui, plan, "Up/Down: scroll   Enter: continue   Esc: quit")) return false;
+    if (!try confirmWindows(ui, plan)) return false;
+    if (!try confirmBootCode(ui, plan)) return false;
     const prompt = try confirmPrompt(ui, disk, plan);
     return (try input(ui, "Confirm", prompt, "", .{ .expect = disk.name, .mismatch = "That is not the disk's name." })) != null;
+}
+
+/// Fast Startup, the clock and BitLocker, when Windows stays on the computer.
+fn adviseWindows(ui: *Ui, plan: plan_mod.Plan, help: []const u8) !bool {
+    if (plan.windows_kept.len == 0) return true;
+    var lines: std.ArrayList(Line) = .empty;
+    try lines.append(ui.arena, .{ .text = "Windows or NTFS data stays on this computer:", .attr = warn });
+    for (plan.windows_kept) |w| try lines.append(ui.arena, .{ .text = ui.fmt("  {s}", .{w}), .attr = warn });
+    try lines.append(ui.arena, .{ .text = "" });
+    for (windows.keep_advice) |t| try lines.append(ui.arena, .{ .text = t });
+    return viewer(ui, "Keeping Windows", lines.items, help);
+}
+
+const windows_phrase = "erase windows";
+
+/// The separate question for a plan that destroys Windows or NTFS data, before the usual one.
+/// True when there is nothing of that kind.
+fn confirmWindows(ui: *Ui, plan: plan_mod.Plan) !bool {
+    if (plan.windows_lost.len == 0) return true;
+    var lines: std.ArrayList(Line) = .empty;
+    try lines.append(ui.arena, .{ .text = "This DESTROYS Windows, or data Windows uses:", .attr = danger });
+    for (plan.windows_lost) |w| try lines.append(ui.arena, .{ .text = ui.fmt("  {s}", .{w}), .attr = danger });
+    for ([_][]const u8{
+        "",
+        "Before going on:",
+        "- Back up your files to another drive, and check the backup.",
+        "- If BitLocker or device encryption is on, save the recovery key",
+        "  somewhere other than this computer.",
+        "",
+        "To keep Windows instead, go back and install into unused space.",
+    }) |t| try lines.append(ui.arena, .{ .text = t });
+    if (!try viewer(ui, "Windows will be destroyed", lines.items, "Up/Down: scroll   Enter: continue   Esc: back")) return false;
+    const prompt = ui.fmt("To destroy what was listed, type {s} and press Enter.", .{windows_phrase});
+    return (try input(ui, "Destroy Windows?", prompt, "", .{ .expect = windows_phrase, .mismatch = "That is not the phrase." })) != null;
+}
+
+const boot_code_phrase = "replace boot code";
+
+/// The separate question for a BIOS boot loader on a disk that keeps Windows or NTFS data.
+fn confirmBootCode(ui: *Ui, plan: plan_mod.Plan) !bool {
+    if (plan.boot_code_risk.len == 0) return true;
+    var lines: std.ArrayList(Line) = .empty;
+    try lines.append(ui.arena, .{ .text = "The boot loader REPLACES this disk's startup code. These stay on it:", .attr = danger });
+    for (plan.boot_code_risk) |w| try lines.append(ui.arena, .{ .text = ui.fmt("  {s}", .{w}), .attr = danger });
+    for ([_][]const u8{
+        "",
+        "If Windows starts from this disk in BIOS (legacy) mode, it may no",
+        "longer start, even though its files are kept. This system's boot menu",
+        "may not list it. Have Windows recovery media and a backup ready.",
+        "",
+        "On a disk that only holds data, there is no Windows startup to lose.",
+    }) |t| try lines.append(ui.arena, .{ .text = t });
+    if (!try viewer(ui, "Windows may not start", lines.items, "Up/Down: scroll   Enter: continue   Esc: back")) return false;
+    const prompt = ui.fmt("To replace the startup code, type {s} and press Enter.", .{boot_code_phrase});
+    return (try input(ui, "Replace boot code?", prompt, "", .{ .expect = boot_code_phrase, .mismatch = "That is not the phrase." })) != null;
 }
 
 /// What the typed confirmation says. Partitions formatted on other disks are named, since the
 /// name typed is only the target disk's.
 fn confirmPrompt(ui: *Ui, disk: Disk, plan: plan_mod.Plan) ![]const u8 {
+    if (plan.partitioning == .@"free-space")
+        return ui.fmt("This adds a partition to /dev/{s} and installs to it. To go on, type the disk's name ({s}) and press Enter.", .{ disk.name, disk.name });
     const also = if (plan.other_formats.len == 0) "" else ui.fmt(" and FORMAT {s}", .{try std.mem.join(ui.arena, ", ", plan.other_formats)});
     return ui.fmt("This will erase data on /dev/{s}{s}. To go on, type the disk's name ({s}) and press Enter.", .{ disk.name, also, disk.name });
 }
@@ -2336,6 +3341,26 @@ fn testKeys(comptime s: []const u8) [s.len]Key {
     var out: [s.len]Key = undefined;
     for (s, 0..) |c, i| out[i] = .{ .char = c };
     return out;
+}
+
+test "free space is offered beside Windows and carries no partition choices" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try loadFixture(arena, "uefi-nvme-windows-free.json");
+    // Down three times, Enter.
+    const keys = [_]Key{ .down, .down, .down, .enter };
+    var ui: Ui = .{ .gpa = std.testing.allocator, .arena = arena, .screen = try term.Screen.init(arena, 80, 24, false), .script = &keys };
+    var d: Draft = .{ .disk = p.disks[0], .partitioning = .existing, .root = p.disks[0].partitions[2], .esp = p.disks[0].partitions[0], .format_esp = true, .user = "u", .root_pw = "a", .user_pw = "b" };
+    try std.testing.expect(try screenPartitioning(&ui, p, .{ .is_root = true, .dry_run = true, .ids = test_ids, .cfdisk = false }, &d));
+    try std.testing.expectEqual(answers_mod.Partitioning.@"free-space", d.partitioning);
+    const a = try buildAnswers(&ui, &d, p);
+    try std.testing.expect(a.root == null and a.esp == null and a.format_root and !a.format_esp);
+    var q = a;
+    q.bootloader = .grub;
+    q.root_pw = .{ .hash = "$6$r$x" };
+    q.user_pw = .{ .hash = "$6$u$x" };
+    try std.testing.expect((try plan_mod.build(arena, p, q, test_ids)) == .plan);
 }
 
 const test_ids: files.Ids = .{
@@ -2365,11 +3390,12 @@ test "full flow, automatic layout, ends at a typed confirmation" {
 
     // checks Enter, disk (first = nvme0n1) Enter, auto Enter, hostname Enter, domain Enter,
     // root pw x2, user, user pw x2, timezone, keymap, summary Enter, confirm.
-    // checks, boot mode, disk, partitioning, boot loader (default dklilo), root filesystem (default ext4), hostname, domain
-    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
+    // checks, boot mode, disk, partitioning, boot loader (default dklilo), root filesystem (default ext4), other
+    // drives (the blank USB stick; Continue), hostname, domain
+    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
-        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{.enter} ++
+        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{ .enter, .enter } ++
         [_]Key{ .enter, .enter, .enter } ++
         testKeys("nvme0n1") ++ [_]Key{.enter};
     var ui = try testUi(gpa, arena, &keys);
@@ -2381,6 +3407,80 @@ test "full flow, automatic layout, ends at a typed confirmation" {
     try std.testing.expect(done.plan.steps.len > 20);
 }
 
+test "users: the first is an administrator; another user is added, standard or ticked" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try loadFixture(arena, "uefi-nvme-blank.json");
+    // Users list: Up to "Add another user". Bob: name, password, confirm; Enter. Carol: the same, then Down to the box,
+    // Space ticks it, Enter. Then Continue.
+    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
+        testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
+        testKeys("dakota") ++ [_]Key{.enter} ++
+        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{.enter} ++
+        [_]Key{ .up, .enter } ++
+        testKeys("bob") ++ [_]Key{.enter} ++ testKeys("bobpw") ++ [_]Key{.enter} ++ testKeys("bobpw") ++ [_]Key{.enter} ++
+        [_]Key{ .up, .enter } ++
+        testKeys("carol") ++ [_]Key{.enter} ++ testKeys("carolpw") ++ [_]Key{.enter} ++ testKeys("carolpw") ++ [_]Key{ .down, .{ .char = ' ' }, .enter } ++
+        [_]Key{ .enter, .enter, .enter, .enter } ++
+        testKeys("nvme0n1") ++ [_]Key{.enter};
+    var ui = try testUi(gpa, arena, &keys);
+    defer ui.screen.deinit(gpa);
+    const done = (try run(&ui, p, .{ .is_root = true, .dry_run = true, .ids = test_ids })).?;
+    try std.testing.expect(done.answers.user_admin);
+    try std.testing.expectEqual(@as(usize, 2), done.answers.extra_users.len);
+    try std.testing.expectEqualStrings("bob", done.answers.extra_users[0].name);
+    try std.testing.expect(!done.answers.extra_users[0].admin);
+    try std.testing.expectEqualStrings("carolpw", done.answers.extra_users[1].pw.plain);
+    try std.testing.expect(done.answers.extra_users[1].admin);
+    var out: Io.Writer.Allocating = .init(arena);
+    try done.plan.writeDryRun(&out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "useradd -R /run/dkrescue-install/target -m -G wheel,video,render") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "-G video,render") != null);
+}
+
+test "a tick list stays where it was after a tick" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    var items: [40]Item = undefined;
+    for (&items, 0..) |*it, i| it.* = .{ .label = try std.fmt.allocPrint(arena, "item {d}", .{i}) };
+    // Down to item 25 (past the first screenful), tick it; then the list is shown again at item 25 and ticked again.
+    const keys = downs(25) ++ [_]Key{ .{ .char = ' ' }, .{ .char = ' ' } };
+    var ui = try testUi(gpa, arena, &keys);
+    defer ui.screen.deinit(gpa);
+    var top: usize = 0;
+    try std.testing.expectEqual(@as(?usize, 25), try tickMenu(&ui, "t", "", &items, 0, &top));
+    const first = top;
+    try std.testing.expect(first > 0);
+    try std.testing.expectEqual(@as(?usize, 25), try tickMenu(&ui, "t", "", &items, 25, &top));
+    try std.testing.expectEqual(first, top);
+}
+
+test "timezone picker: typing narrows the list, Enter picks, words may be in any case" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    const zones = [_][]const u8{ "America/Chicago", "America/New_York", "Asia/Tokyo", "Europe/Berlin", "Europe/London", "UTC" };
+    // "new york", Enter.
+    const typed = testKeys("New York") ++ [_]Key{.enter};
+    var ui = try testUi(gpa, arena, &typed);
+    defer ui.screen.deinit(gpa);
+    try std.testing.expectEqualStrings("America/New_York", (try zonePicker(&ui, &zones, "UTC")).?);
+    // No typing: it starts on the current zone; Up moves to the one before.
+    var ui3 = try testUi(gpa, arena, &[_]Key{ .up, .enter });
+    defer ui3.screen.deinit(gpa);
+    try std.testing.expectEqualStrings("Asia/Tokyo", (try zonePicker(&ui3, &zones, "Europe/Berlin")).?);
+    // Nothing matches: Enter does nothing; Backspace brings the list back.
+    const none = testKeys("zzz") ++ [_]Key{ .enter, .backspace, .backspace, .backspace, .enter };
+    var ui4 = try testUi(gpa, arena, &none);
+    defer ui4.screen.deinit(gpa);
+    try std.testing.expectEqualStrings("America/Chicago", (try zonePicker(&ui4, &zones, "")).?);
+}
+
 test "Esc goes back one screen at a time" {
     const gpa = std.testing.allocator;
     var st = std.heap.ArenaAllocator.init(gpa);
@@ -2389,7 +3489,7 @@ test "Esc goes back one screen at a time" {
     const p = try loadFixture(arena, "uefi-nvme-blank.json");
     // checks, boot mode, disk, partitioning, boot loader, root filesystem, hostname; Esc back through each of
     // them to the checks; Esc quits.
-    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .esc, .esc, .esc, .esc, .esc, .esc, .esc };
+    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .esc, .esc, .esc, .esc, .esc, .esc, .esc, .esc };
     var ui = try testUi(gpa, arena, &keys);
     defer ui.screen.deinit(gpa);
     const done = try run(&ui, p, .{ .is_root = true, .dry_run = true, .ids = test_ids });
@@ -2420,11 +3520,11 @@ test "choosing BIOS on a UEFI boot makes a BIOS install and says so" {
     defer st.deinit();
     const arena = st.allocator();
     const p = try loadFixture(arena, "uefi-nvme-blank.json");
-    // checks, boot mode (down: BIOS), disk, partitioning, boot loader, root filesystem, hostname, domain
-    const keys = [_]Key{ .enter, .down, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
+    // checks, boot mode (down: BIOS), disk, partitioning, boot loader, root filesystem, other drives, hostname, domain
+    const keys = [_]Key{ .enter, .down, .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
-        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{.enter} ++
+        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{ .enter, .enter } ++
         [_]Key{ .enter, .enter, .enter } ++
         testKeys("nvme0n1") ++ [_]Key{.enter};
     var ui = try testUi(gpa, arena, &keys);
@@ -2527,15 +3627,16 @@ test "full flow with services, ssh and network screens: manual network, key past
     const p = try loadFixture(arena, "uefi-services.json");
     // checks, boot mode, disk, auto, hostname, domain "lab.test", root pw x2, user, user pw x2, timezone, keymap,
     // network: Manual (nothing) = 3rd item (Guided, Copy, Manual), then the services list: the
-    // cursor starts on sshd (the first that can be switched), Enter ticks it, Done is last;
+    // cursor starts on dbus (the first that can be switched; the network services are greyed out), Down
+    // goes to sshd, Enter ticks it, Done is last;
     // ssh: Set up SSH, root no, password yes, no key; SELinux as the image has it; summary; confirm.
-    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++ testKeys("lab.test") ++ [_]Key{.enter} ++
+    const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++ testKeys("lab.test") ++ [_]Key{.enter} ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
-        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{.enter} ++
+        testKeys("userpw") ++ [_]Key{.enter} ++ testKeys("userpw") ++ [_]Key{ .enter, .enter } ++
         [_]Key{ .enter, .enter } ++
         downs(2) ++ [_]Key{.enter} ++
-        [_]Key{.enter} ++ downs(11) ++ [_]Key{.enter} ++
+        [_]Key{ .down, .enter } ++ downs(11) ++ [_]Key{.enter} ++
         [_]Key{ .down, .enter, .enter, .enter, .enter } ++
         [_]Key{.enter} ++
         [_]Key{.enter} ++
@@ -2668,6 +3769,64 @@ test "choosing no extra packages forgets a repository the screens mounted" {
     try std.testing.expect(p.repo == null and d.packages.len == 0 and !d.keep_repo);
 }
 
+test "services: conflicting ones are red, and unticking selinux is SELinux disabled" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    p.selinux = true;
+    var svcs = [_]probe_mod.Service{ .{ .name = "selinux" }, .{ .name = "chronyd", .enabled = true }, .{ .name = "ntpd", .enabled = true } };
+    p.services = &svcs;
+    // Untick selinux, go to Done, keep the two that conflict.
+    var ui = try testUi(gpa, arena, &([_]Key{.enter} ++ downs(3) ++ [_]Key{ .enter, .up, .enter }));
+    defer ui.screen.deinit(gpa);
+    var d: Draft = .{};
+    try std.testing.expect(try screenServices(&ui, p, &d));
+    try std.testing.expect(!d.svc_on[0]);
+    try std.testing.expectEqual(answers_mod.SelinuxMode.disabled, d.selinux.?);
+    const items = try serviceItems(&ui, p, &d);
+    try std.testing.expect(!items[0].bad and items[0].enabled and items[1].bad and items[2].bad);
+    // The list as drawn has red cells.
+    ui.script = &.{.esc};
+    ui.script_i = 0;
+    try std.testing.expect(!try screenServices(&ui, p, &d));
+    var red = false;
+    for (ui.screen.cells) |c| if (c.attr.fg == .red) {
+        red = true;
+    };
+    try std.testing.expect(red);
+    // Choosing a mode on the SELinux screen ticks the service again.
+    ui.script = &.{ .up, .up, .enter };
+    ui.script_i = 0;
+    try std.testing.expect(try screenOther(&ui, p, &d));
+    try std.testing.expectEqual(answers_mod.SelinuxMode.permissive, d.selinux.?);
+    try std.testing.expect(d.svc_on[0]);
+}
+
+test "the encryption screen: offered for the whole disk with dklilo, passphrase typed twice" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    var d: Draft = .{};
+    try std.testing.expect(!mayEncrypt(p, &d));
+    p.luks = true;
+    try std.testing.expect(mayEncrypt(p, &d));
+    d.partitioning = .existing;
+    try std.testing.expect(!mayEncrypt(p, &d));
+    d.partitioning = .auto;
+    const keys = [_]Key{ .up, .enter } ++ testKeys("longenough") ++ [_]Key{.enter} ++ testKeys("longenough") ++ [_]Key{.enter};
+    var ui = try testUi(gpa, arena, &keys);
+    defer ui.screen.deinit(gpa);
+    var scr: Scr = .keymap;
+    scr = next(&ui, p, &d, scr);
+    try std.testing.expectEqual(Scr.encrypt, scr);
+    try std.testing.expect(try screenEncrypt(&ui, &d));
+    try std.testing.expectEqualStrings("longenough", d.passphrase.?);
+}
+
 test "a tiny terminal is clipped, not a crash" {
     const gpa = std.testing.allocator;
     var st = std.heap.ArenaAllocator.init(gpa);
@@ -2681,6 +3840,60 @@ test "a tiny terminal is clipped, not a crash" {
         const lines = [_]Line{ .{ .text = "a" }, .{ .text = "b" } };
         try std.testing.expect(!try viewer(&ui, "Title", &lines, "hint"));
     }
+}
+
+test "destroying Windows needs its own phrase before the disk's name" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try loadFixture(arena, "bios-sata-windows.json");
+    const env: Env = .{ .is_root = true, .dry_run = true, .ids = test_ids };
+    var d: Draft = .{ .disk = p.findDisk("sda").?, .user = "dakota", .root_pw = "a", .user_pw = "b" };
+
+    // The disk's name is not the phrase: Esc, and nothing is returned.
+    var wrong = try testUi(gpa, arena, &([_]Key{ .enter, .enter } ++ testKeys("sda") ++ [_]Key{ .enter, .esc }));
+    defer wrong.screen.deinit(gpa);
+    try std.testing.expect((try screenSummary(&wrong, p, env, &d)) == null);
+    try std.testing.expectEqual(wrong.script.len, wrong.script_i);
+
+    var right = try testUi(gpa, arena, &([_]Key{ .enter, .enter } ++ testKeys("erase windows") ++ [_]Key{.enter} ++ testKeys("sda") ++ [_]Key{.enter}));
+    defer right.screen.deinit(gpa);
+    const done = (try screenSummary(&right, p, env, &d)).?;
+    try std.testing.expect(done.answers.erase_windows);
+    try std.testing.expectEqual(@as(usize, 2), done.plan.windows_lost.len);
+    try std.testing.expectEqual(right.script.len, right.script_i);
+}
+
+/// The fixture with the PARTUUIDs a manual install needs.
+fn withPartuuids(arena: Allocator, p: *probe_mod.Probe) !void {
+    const disks = try arena.dupe(probe_mod.Disk, p.disks);
+    for (disks) |*d| {
+        const parts = try arena.dupe(probe_mod.Partition, d.partitions);
+        for (parts) |*q| q.partuuid = q.name;
+        d.partitions = parts;
+    }
+    p.disks = disks;
+}
+
+test "replacing a Windows disk's BIOS startup code needs its own phrase" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "bios-sata-windows.json");
+    try withPartuuids(arena, &p);
+    const a: answers_mod.Answers = .{ .disk = "sda", .partitioning = .existing, .root = "sda2", .erase_windows = true, .replace_windows_boot_code = true, .root_pw = .{ .hash = "$6$r$x" }, .user = "dakota", .user_pw = .{ .hash = "$6$u$x" } };
+    const plan = (try plan_mod.build(arena, p, a, test_ids)).plan;
+    // The other phrase does not count.
+    var wrong = try testUi(gpa, arena, &([_]Key{.enter} ++ testKeys("erase windows") ++ [_]Key{ .enter, .esc }));
+    defer wrong.screen.deinit(gpa);
+    try std.testing.expect(!try confirmBootCode(&wrong, plan));
+    try std.testing.expectEqual(wrong.script.len, wrong.script_i);
+    var right = try testUi(gpa, arena, &([_]Key{.enter} ++ testKeys("replace boot code") ++ [_]Key{.enter}));
+    defer right.screen.deinit(gpa);
+    try std.testing.expect(try confirmBootCode(&right, plan));
+    try std.testing.expectEqual(right.script.len, right.script_i);
 }
 
 test "wrong confirmation is not accepted" {
