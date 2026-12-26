@@ -87,7 +87,7 @@ a desktop login on ZFS under enforcing works; standard installs pass. **Not chec
 encrypted or ZFS roots, an encrypted install under enforcing. The services screen with a `services.d` drop-in present
 has no test.
 
-rc.14 and rc.15 have not been installed from an ISO. The other drives work (SPEC.md 5.3.5) has unit
+None of rc.14 to rc.20 has been installed from an ISO (the user, 2026-12-25). The other drives work (SPEC.md 5.3.5) has unit
 tests only: install with a second disk, then boot with it unplugged (`nofail`). Try a blank drive and an NTFS partition
 too.
 
@@ -99,10 +99,10 @@ fallback entries for GRUB and systemd-boot. Only dklilo gets the "(SELinux permi
 
 ## Next
 
-1. dkbuild makes an ISO with rc.21. None of rc.14 to rc.20 has been installed from an ISO (the user, 2026-12-25).
-2. The user has updated their laptop with it and it is running (2026-12-25; which release was not said, and that
-   is not an install from an ISO). Drive the new network screen in a VM, on an image with NetworkManager and on one with dhcpcd, and reboot to see
-   the settings hold.
+1. dkbuild makes an ISO with rc.21.
+2. The user has updated their laptop with it and it is running (2026-12-25; which release was not said, and that is
+   not an install from an ISO). Drive the new network screen in a VM, on an image with NetworkManager and on one with
+   dhcpcd, and reboot to see the settings hold.
 3. Still to check: encrypted and ZFS roots on UEFI and real hardware; an encrypted install under enforcing; the keymap
    at the unlock prompt with a non-US layout; the final screen's shell on an encrypted or ZFS root; the "(text login)"
    and splash entries; red conflicts on the services screen; the DNS screen at 80x24.
@@ -116,7 +116,7 @@ An option that is missing on the screens usually means one of these is not in th
 | Encrypted root | `pre-mount.d/30-luks` (cryptsetup-initramfs), `cryptsetup`, `dkinitramfs` |
 | Unattended encryption | the above, and `age` on the live system |
 | ZFS root | `pre-mount.d/40-zfs` (zfs-initramfs), `zpool`, `extra/zfs.ko` for the kernel, `dkinitramfs`, the `zfs` service |
-| Text login question | `/etc/dinit.d/text-boot` (dinit-services r23), and greetd or sddm |
+| Text login question | `text-boot` in `/usr/lib/dinit.d` or `/etc/dinit.d` (dinit-services r23), and greetd or sddm |
 | Splash | `/usr/sbin/plymouthd` in the new system |
 
 The hooks are under `/usr/lib/dkinitramfs/hooks/`. On an install without ZFS, check that `zfs-kmod` really goes when
@@ -141,21 +141,22 @@ in `/root`.
 - The install log is copied after the labelling, so that one file has no label.
 - Nothing warns when a `ttyN` is unticked without a matching `dkttyN`.
 - Root login hang on the serial console, seen once on rc.6-era testing, not reproduced.
-- `docs/live-greetd-leftovers.md` and `docs/bugs/08-live-greetd-leftovers.md` still describe the old `/etc/issue`.
+- `docs/live-greetd-leftovers.md` (a 2026-11-25 note from reading the code, never tested) has an update banner for
+  `/etc/issue` only; the rest is as it was written.
 - Not written: a test that dkinitramfs runs after the copy and packages and before the SELinux finish steps.
 - Planned, not started: essential vs recommended services, with "needed by X" from the dependency data.
 - Seen on the test machine with older packages, not looked into since: `firewall-cmd --state` said `failed`
   (a python-nftables error). A packaging matter if it is still there.
-- The user mentioned having asked for a DNS table "in that entry"; what was meant is not known, ask.
 
 ## QEMU config test (tests/qemu/config_test.py)
 
 Run as `LIVE_USER=live python3 tests/qemu/config_test.py --iso ISO --binary zig-out/bin/dkrescue-install --firmware bios`
-(needs `pexpect`; there was no OVMF on this host, so only BIOS ran). It assumes a desktop image: with `server.iso`
-(a quick server install image, 2026-12-24) these checks fail by design: services (`greetd`, `bluetoothd`; the
-install is refused at "no such service in the image: greetd" unless the answers drop them), "network services left as
-the image has them" and the NetworkManager connection (the image uses dhcpcd). There is no dhcpcd check yet. Everything
-else passed on 2026-12-25, after two fixes to the test itself: the bash live shell ends output with a bracketed-paste
+(needs `pexpect`; there was no OVMF on this host, so only BIOS ran). The network checks follow the image's stack:
+the NetworkManager keyfile, or the installer's block in `dhcpcd.conf`. The answers still assume a desktop image: with
+`server.iso` (a quick server install image, 2026-12-24, dhcpcd) the services check fails by design (`greetd`,
+`bluetoothd`), and the install is refused at "no such service in the image: greetd" unless the answers drop them. With
+those two lines dropped everything else passed on 2026-12-25 (the NetworkManager path was not exercised). Two fixes to
+the test itself came out of it: the bash live shell ends output with a bracketed-paste
 escape (`ESC[?2004h`), which made the "live user removed" and "bind mounts cleaned up" checks read the wrong line
 (`last_line()` strips it).
 
