@@ -1481,6 +1481,33 @@ fn isNetService(name: []const u8) bool {
     return false;
 }
 
+/// Whether a service starts at boot once the changes are made.
+fn svcOn(p: Probe, changes: []const SvcChange, name: []const u8) bool {
+    var on = if (probe_mod.findService(p.services, name)) |sv| sv.enabled else false;
+    for (changes) |c| if (std.mem.eql(u8, c.name, name)) {
+        on = c.on;
+    };
+    return on;
+}
+
+/// The seat: seatd or elogind, never both (they take the same display and input devices and fight over them;
+/// greetd starts after either and starts neither). The one that is on is written to /etc/dksysconf/seat, and
+/// dksysconf's seat-select (when the image has it) makes greetd's PAM file match it: pam_elogind with elogind only.
+fn planSeat(b: *Builder, p: Probe, changes: []const SvcChange) BuildError!void {
+    const seatd = svcOn(p, changes, "seatd");
+    const elogind = svcOn(p, changes, "elogind");
+    if (seatd and elogind) return b.refuse("seatd and elogind can't both start at boot: they fight over the screen and input devices. Switch one off", .{});
+    if (!seatd and !elogind) return;
+    try b.cmd("Create /etc/dksysconf", &.{ "mkdir", "-p", target ++ "/etc/dksysconf" });
+    try b.file("Record the seat service (seat-choice)", target ++ "/etc/dksysconf/seat", if (seatd) "seatd\n" else "elogind\n", 0o644);
+    try b.steps.append(b.arena, .{
+        .desc = "Make greetd's PAM file match the seat (seat-select apply)",
+        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "chroot", target, "/usr/libexec/dksysconf/seat-select", "apply" }) } },
+        .when = .{ .exists = &.{target ++ "/usr/libexec/dksysconf/seat-select"} },
+        .soft = true,
+    });
+}
+
 /// dinit services (the Services, NTP and firewall screens, SSH's enable box)
 /// and the SSH configuration. A service is enabled by the link the image step
 /// makes (dkbuild image.zig), disabled by removing it.
@@ -1539,6 +1566,8 @@ fn planConfig(b: *Builder, p: Probe, a: Answers) BuildError!void {
             try b.cmd(try b.fmt("Disable the {s} service at boot", .{c.name}), &.{ "rm", "-f", link });
         }
     }
+
+    try planSeat(b, p, changes.items);
 
     const ssh = a.ssh orelse return;
     const have_key = ssh.authorized_key != null or ssh.generate_key;
@@ -3745,6 +3774,36 @@ test "services: enable and disable as the image does; core and unknown are refus
     try std.testing.expect(contains((try buildSvc(arena, a)).refused, "needed to boot"));
     a.services_disable = &.{"nonesuch"};
     try std.testing.expect(contains((try buildSvc(arena, a)).refused, "no such service"));
+}
+
+test "seat: the one that is on is recorded and seat-select applies it; both on is refused" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    var svcs: std.ArrayList(probe_mod.Service) = .empty;
+    try svcs.appendSlice(arena, p.services);
+    try svcs.append(arena, .{ .name = "elogind", .enabled = true });
+    try svcs.append(arena, .{ .name = "seatd" });
+    p.services = svcs.items;
+    var a = svcAnswers();
+    var out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(out, "/run/dkrescue-install/target/etc/dksysconf/seat"));
+    try std.testing.expect(contains(out, "elogind\n"));
+    try std.testing.expect(contains(out, "chroot /run/dkrescue-install/target /usr/libexec/dksysconf/seat-select apply"));
+    try std.testing.expect(contains(out, "runs only if all of these exist: /run/dkrescue-install/target/usr/libexec/dksysconf/seat-select"));
+    // switched to seatd in the installer
+    a.services_enable = &.{"seatd"};
+    a.services_disable = &.{"elogind"};
+    out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(out, "seatd\n") and contains(out, "rm -f /run/dkrescue-install/target/etc/dinit.d/boot.d/elogind"));
+    // both on
+    a.services_disable = &.{};
+    try std.testing.expect(contains((try build(arena, p, a, test_ids)).refused, "can't both start at boot"));
+    // neither (a server): nothing is written
+    a.services_enable = &.{};
+    a.services_disable = &.{"elogind"};
+    try std.testing.expect(!contains(try dryRun(arena, (try build(arena, p, a, test_ids)).plan), "dksysconf/seat"));
 }
 
 test "a service with a missing dependency is refused" {

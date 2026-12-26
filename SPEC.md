@@ -653,6 +653,11 @@ session don't count; without that mount, the running system is read.
   agetty and dkconsole on the same console is a conflict, a text login on `tty7` clashes with greetd/sddm, and
   no text console and no graphical login at all is a warning (nothing is unticked). Older images (dinit-services up to
   1-r27) start `tty1` from the `boot` service itself, so there it stays on and fixed. `ttyS*` is not offered for switching off.
+- **The seat.** `seatd` and `elogind` give the desktop its screen and input devices; only one may run (they fight over
+  them), and greetd (r6 and newer) starts after either and starts neither. Both on is a conflict on the services screen and the
+  plan refuses it; greetd or sddm on with neither is a warning. The one that is on is written to `/etc/dksysconf/seat`
+  (dksysconf's `seat-choice`), and `seat-select apply`, run in the new system when the image has it, makes greetd's PAM
+  file match (pam_elogind with elogind only).
 - **SELinux.** NTP and the firewall are services, so they are chosen in the
   services list only (the answers file also has `ntp` and `firewall` keys).
   SELinux mode (`enforcing` is the installer's default, as in AlmaLinux; `permissive`,

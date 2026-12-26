@@ -627,7 +627,7 @@ pub fn recommendedWhy(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "syslogd")) return "Nothing writes the system log.";
     if (std.mem.eql(u8, name, "dbus") or std.mem.eql(u8, name, "dbus-prepare"))
         return "Programs that talk over the system message bus (desktops, NetworkManager, Bluetooth) may not work. dinit still starts it when something you ticked depends on it.";
-    if (std.mem.eql(u8, name, "seatd")) return "A desktop session may not get access to the screen and input devices. dinit still starts it when something you ticked depends on it.";
+    if (std.mem.eql(u8, name, "seatd")) return "A desktop session may not get access to the screen and input devices, unless elogind is on instead.";
     if (std.mem.eql(u8, name, "sshd-keys")) return "sshd's host keys are not generated, so ssh logins fail until they exist. dinit still starts it when sshd depends on it.";
     if (std.mem.eql(u8, name, "hwclock")) return "The clock is not set from the hardware clock at boot, or saved to it at shutdown.";
     return null;
@@ -664,6 +664,23 @@ pub fn serviceConflicts(arena: Allocator, services: []const Service, on: []const
         if (first_tty) |f| if (!any_on)
             try out.append(arena, .{ .a = f, .b = "every console", .why = "No text console (tty1 to tty12, dktty1 to dktty12) and no graphical login is switched on, so nobody could log in at this machine. Keep at least one." });
     }
+    // The seat: seatd or elogind give the session its screen and input devices; only one may run (the plan refuses both),
+    // and greetd starts after them but starts neither.
+    {
+        var seatd = false;
+        var elogind = false;
+        var login: ?[]const u8 = null;
+        for (services, on) |sv, is_on| {
+            if (!is_on) continue;
+            if (std.mem.eql(u8, sv.name, "seatd")) seatd = true;
+            if (std.mem.eql(u8, sv.name, "elogind")) elogind = true;
+            if (std.mem.eql(u8, sv.name, "greetd") or std.mem.eql(u8, sv.name, "sddm")) login = sv.name;
+        }
+        if (seatd and elogind)
+            try out.append(arena, .{ .a = "seatd", .b = "elogind", .why = "Both give the desktop its screen and input devices and fight over them. Keep one: elogind also lets the desktop shut down without a password." });
+        if (login) |l| if (!seatd and !elogind)
+            try out.append(arena, .{ .a = l, .b = "seatd or elogind", .why = "The graphical login needs seatd or elogind for the screen and input devices, and does not start either itself. Switch one on." });
+    }
     // The graphical login (greetd, sddm) runs on tty7: a text login there would fight it for the screen.
     for (services, on) |sv, is_on| {
         if (!is_on or !(std.mem.eql(u8, sv.name, "greetd") or std.mem.eql(u8, sv.name, "sddm"))) continue;
@@ -698,15 +715,15 @@ test "every text console is a choice: both agetty and dkconsole on one console c
     try std.testing.expectEqualStrings("tty1", c[0].a);
     try std.testing.expectEqualStrings("dktty1", c[0].b);
     // the graphical login is on tty7
-    const gui = [_]Service{ .{ .name = "greetd" }, .{ .name = "tty7" }, .{ .name = "tty8" } };
-    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &gui, &.{ true, false, true })).len);
-    const g = try serviceConflicts(arena, &gui, &.{ true, true, true });
+    const gui = [_]Service{ .{ .name = "greetd" }, .{ .name = "tty7" }, .{ .name = "tty8" }, .{ .name = "elogind" } };
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &gui, &.{ true, false, true, true })).len);
+    const g = try serviceConflicts(arena, &gui, &.{ true, true, true, true });
     try std.testing.expectEqual(@as(usize, 1), g.len);
     try std.testing.expectEqualStrings("tty7", g[0].b);
     // no text console on: a warning, unless a graphical login is
     const none = try serviceConflicts(arena, &svcs, &.{ false, false, false, false, false });
     try std.testing.expectEqual(@as(usize, 1), none.len);
-    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &gui, &.{ true, false, false })).len);
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &gui, &.{ true, false, false, true })).len);
 }
 
 test "an older dinit-services starts tty1 from boot: it stays on and cannot be switched off" {
@@ -716,6 +733,23 @@ test "an older dinit-services starts tty1 from boot: it stays on and cannot be s
     var newer = [_]Service{ .{ .name = "tty1" } };
     markLegacyTty1(&newer, "type = internal\nwaits-for.d: boot.d\n");
     try std.testing.expect(!newer[0].enabled and !newer[0].core);
+}
+
+test "conflicts: seatd with elogind, and a graphical login with neither" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const svcs = [_]Service{ .{ .name = "elogind" }, .{ .name = "greetd" }, .{ .name = "seatd" }, .{ .name = "tty1" } };
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &svcs, &.{ true, true, false, true })).len);
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &svcs, &.{ false, true, true, true })).len);
+    const both = try serviceConflicts(arena, &svcs, &.{ true, true, true, true });
+    try std.testing.expectEqual(@as(usize, 1), both.len);
+    try std.testing.expectEqualStrings("elogind", both[0].b);
+    const neither = try serviceConflicts(arena, &svcs, &.{ false, true, false, true });
+    try std.testing.expectEqual(@as(usize, 1), neither.len);
+    try std.testing.expectEqualStrings("greetd", neither[0].a);
+    // a text-only system needs neither
+    try std.testing.expectEqual(@as(usize, 0), (try serviceConflicts(arena, &svcs, &.{ false, false, false, true })).len);
 }
 
 test "conflicts: two NTP daemons, and an NTP daemon with hwclock" {

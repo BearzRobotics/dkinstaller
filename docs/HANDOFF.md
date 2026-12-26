@@ -143,7 +143,9 @@ in `/root`.
 
 ## Open issues
 
-- Unticking `elogind` does nothing while `greetd` is on: the image's greetd `depends-on: elogind`.
+- Unticking `elogind` did nothing while `greetd` was on (the image's greetd `depends-on: elogind`; the package's said
+  `depends-on: seatd`, which started seatd beside elogind). Fixed in greetd r6 and `dkbuild image` (2026-12-25): greetd starts
+  after either and starts neither, so the seat is what the services list says. Older images still have the dependency.
 - The install log is copied after the labelling, so that one file has no label.
 - Nothing warns when a `ttyN` is unticked without a matching `dkttyN`.
 - Root login hang on the serial console, seen once on rc.6-era testing, not reproduced.
