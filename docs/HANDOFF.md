@@ -1,8 +1,14 @@
-# Handoff: dkinstaller 0.0.9-rc.21
+# Handoff: dkinstaller 0.0.9-rc.22
 
-State as of 2026-12-25. Tag `v0.0.9-rc.21` (a GitHub pre-release, no files). `main` was merged with the rc line on
-2026-12-25 and now has every change from rc.1 on; the branch is `prerelease/0.0.9-rc.21`. The ISO is built by a
+State as of 2026-12-25. Tag `v0.0.9-rc.22` (a GitHub pre-release, no files), made on `main`, which since the merge on
+2026-12-25 has every change from rc.1 on (the old rc line is `prerelease/0.0.9-rc.21`). The ISO is built by a
 separate dkbuild instance; nothing here builds one.
+
+## What changed in rc.22
+
+- Tests and docs only; the installer is the same as rc.21. The QEMU config test (`tests/qemu/config_test.py`) now
+  follows the image's network stack (a `dhcpcd.conf` check next to the NetworkManager one) and reads the last line of
+  a command's output without the live shell's escape codes. The handoff lost its stale notes.
 
 ## What changed in rc.21
 
@@ -99,7 +105,7 @@ fallback entries for GRUB and systemd-boot. Only dklilo gets the "(SELinux permi
 
 ## Next
 
-1. dkbuild makes an ISO with rc.21.
+1. dkbuild makes an ISO with rc.22 (the installer is the same as in rc.21).
 2. The user has updated their laptop with it and it is running (2026-12-25; which release was not said, and that is
    not an install from an ISO). Drive the new network screen in a VM, on an image with NetworkManager and on one with
    dhcpcd, and reboot to see the settings hold.
