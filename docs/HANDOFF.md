@@ -1,8 +1,16 @@
-# Handoff: dkinstaller 0.0.9-rc.22
+# Handoff: dkinstaller 0.0.9-rc.23
 
-State as of 2026-12-25. Tag `v0.0.9-rc.22` (a GitHub pre-release, no files), made on `main`, which since the merge on
+State as of 2026-12-25. Tag `v0.0.9-rc.23` (a GitHub pre-release, no files), made on `main`, which since the merge on
 2026-12-25 has every change from rc.1 on (the old rc line is `prerelease/0.0.9-rc.21`). The ISO is built by a
 separate dkbuild instance; nothing here builds one.
+
+## What changed in rc.23
+
+- The seat (SPEC.md 5.8, "The seat"): `seatd` and `elogind` both ticked is a conflict on the services screen and the plan
+  refuses it; greetd or sddm with neither is a warning. The one that is on is written to `/etc/dksysconf/seat`, and
+  `seat-select apply` (dksysconf's `seat-choice`, when the image has it) runs in the new system so greetd's PAM file matches.
+  A laptop ran both: the greetd package said `depends-on: seatd` while the image enabled elogind; greetd r6 (dkbuild) starts
+  after either and starts neither.
 
 ## What changed in rc.22
 
@@ -105,7 +113,7 @@ fallback entries for GRUB and systemd-boot. Only dklilo gets the "(SELinux permi
 
 ## Next
 
-1. dkbuild makes an ISO with rc.22 (the installer is the same as in rc.21).
+1. dkbuild makes an ISO with rc.23, with greetd r6 and dksysconf r2 (seat-choice).
 2. The user has updated their laptop with it and it is running (2026-12-25; which release was not said, and that is
    not an install from an ISO). Drive the new network screen in a VM, on an image with NetworkManager and on one with
    dhcpcd, and reboot to see the settings hold.
