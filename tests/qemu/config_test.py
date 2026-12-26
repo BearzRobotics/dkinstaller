@@ -89,6 +89,12 @@ def check(name, ok, why=""):
     print(("ok   " if ok else "FAIL ") + name + ("" if ok else "  <- " + why))
 
 
+def last_line(out):
+    """The last line of a command's output. Some live shells (bash) end their output with a
+    bracketed-paste escape code, so terminal escapes are dropped first."""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out).strip().splitlines()[-1].strip()
+
+
 def skip(name, why):
     print("SKIP " + name + "  (" + why + ")")
 
@@ -122,9 +128,7 @@ def main():
 
     run("mkdir -p /mnt/seed && mount -o ro /dev/vdc /mnt/seed && cp /mnt/seed/dkrescue-install /usr/sbin/dkrescue-install && chmod +x /usr/sbin/dkrescue-install")
     run("IF=$(ls /sys/class/net | grep -v '^lo$' | head -1); sed \"s/@IFACE@/$IF/\" /mnt/seed/answers.toml > /tmp/answers.toml; echo IFACE=$IF")
-    # Some live shells (bash) end their output with a bracketed-paste escape code: drop terminal escapes.
-    out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", run("awk -F: '$3>=1000 && $3<60000 && $6 ~ /^\\/home\\// {print $1; exit}' /etc/passwd"))
-    live_user = out.strip().splitlines()[-1].strip()
+    live_user = last_line(run("awk -F: '$3>=1000 && $3<60000 && $6 ~ /^\\/home\\// {print $1; exit}' /etc/passwd"))
     child.sendline("dkrescue-install --answers /tmp/answers.toml --yes-really-erase vda --repo /mnt/seed/repo 2>&1 | tee /tmp/install.out; echo EXIT=${PIPESTATUS[0]}")
     child.expect(r"EXIT=(\d+)", timeout=q.INSTALL_TIMEOUT)
     code = child.match.group(1)
@@ -171,7 +175,7 @@ def main():
     r = run("dkrescue-install --chroot-run 'echo from-shell > /etc/shell-ran; mount | grep -c \" /proc \" > /etc/shell-proc; sync'; echo CRC=$?")
     check("chroot helper ran the command", "CRC=0" in r, r)
     mounts = run("grep -c 'dkrescue-install/target/\\(proc\\|sys\\|dev\\|run\\)' /proc/mounts; true")
-    check("bind mounts cleaned up afterwards", mounts.strip().splitlines()[-1].strip() == "0", mounts)
+    check("bind mounts cleaned up afterwards", last_line(mounts) == "0", mounts)
     check("the shell's change persisted in the target", "from-shell" in run("cat /run/dkrescue-install/target/etc/shell-ran"))
     # Test setup only: the installed system has no serial getty enabled (the live
     # image gets its serial login from the live init), the kernel command line has no
