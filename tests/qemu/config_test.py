@@ -14,7 +14,7 @@ repository, WiFi) are listed in the output as SKIP with the reason.
 
 Environment: LIVE_USER (default root), LIVE_PASS (default empty).
 """
-import argparse, os, pathlib, shutil, subprocess, sys, tempfile
+import argparse, os, pathlib, re, shutil, subprocess, sys, tempfile
 import pexpect
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import qemu_test as q
@@ -122,7 +122,9 @@ def main():
 
     run("mkdir -p /mnt/seed && mount -o ro /dev/vdc /mnt/seed && cp /mnt/seed/dkrescue-install /usr/sbin/dkrescue-install && chmod +x /usr/sbin/dkrescue-install")
     run("IF=$(ls /sys/class/net | grep -v '^lo$' | head -1); sed \"s/@IFACE@/$IF/\" /mnt/seed/answers.toml > /tmp/answers.toml; echo IFACE=$IF")
-    live_user = run("awk -F: '$3>=1000 && $3<60000 && $6 ~ /^\\/home\\// {print $1; exit}' /etc/passwd").strip().splitlines()[-1].strip()
+    # Some live shells (bash) end their output with a bracketed-paste escape code: drop terminal escapes.
+    out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", run("awk -F: '$3>=1000 && $3<60000 && $6 ~ /^\\/home\\// {print $1; exit}' /etc/passwd"))
+    live_user = out.strip().splitlines()[-1].strip()
     child.sendline("dkrescue-install --answers /tmp/answers.toml --yes-really-erase vda --repo /mnt/seed/repo 2>&1 | tee /tmp/install.out; echo EXIT=${PIPESTATUS[0]}")
     child.expect(r"EXIT=(\d+)", timeout=q.INSTALL_TIMEOUT)
     code = child.match.group(1)
