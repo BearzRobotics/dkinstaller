@@ -1,7 +1,34 @@
-# Handoff: dkinstaller 0.0.9-rc.17
+# Handoff: dkinstaller 0.0.9-rc.21
 
-State as of 2026-12-10. Branch `prerelease/0.0.9-rc.3`. Tag `v0.0.9-rc.17`. The ISO is built by a separate dkbuild
-instance; nothing here builds one.
+State as of 2026-12-25. Tag `v0.0.9-rc.21` (a GitHub pre-release, no files). `main` was merged with the rc line on
+2026-12-25 and now has every change from rc.1 on; the branch is `prerelease/0.0.9-rc.21`. The ISO is built by a
+separate dkbuild instance; nothing here builds one.
+
+## What changed in rc.21
+
+- Guided network setup (SPEC.md 5.9) lists every interface found, each with its current setting, and configures only
+  the one picked: DHCP, static, disabled, or back to the default (a wired interface), or the WiFi network (a wireless
+  one). DNS servers and the search domain are one entry in the same list; **Done** keeps everything. Coming back to the
+  screen shows the earlier choices. Interfaces that are not picked get no setting. This replaces the old walk through
+  every wired interface. The user reported that settings did not stick; that was not reproduced, and the likely cause is
+  the old screen rebuilding its state on every pass. If settings still vanish on an installed system, look at the
+  image's network service, not the installer's files.
+- Unit tests: 185 pass (`-Dtarget=x86_64-linux-musl`, see Working notes). A new test drives the hub.
+- Checked in QEMU (BIOS, `server.iso`, a quick server install image that uses dhcpcd): the installer's block in
+  `/etc/dhcpcd.conf` is right (`interface`, `static ip_address`, `static routers`, `static domain_name_servers`,
+  `static domain_search`), and the installed system boots. The new screen itself was **not** driven in QEMU, and the
+  NetworkManager keyfile output was not tried (the image has no NetworkManager).
+
+## What changed in rc.18 to rc.20
+
+From the commit subjects; not re-read in detail.
+
+- rc.18: new users get `dksh` as their login shell; plain `dksysconf` output.
+- rc.19: documentation audit (full `--help`, autoinstall gates, answers keys, troubleshooting). No functional change.
+- After rc.19: the Packages screen offers the package sets published next to the live system's repository
+  (`packages-sets.txt`, over curl or wget) for online installs.
+- rc.20: services live in `/usr/lib/dinit.d` (selinux, filesystems, text-boot); every text console `tty1`..`tty12` and
+  `dktty1`..`dktty12` is a choice. `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md` and `ai/` (the documentation standard) were added.
 
 ## What changed in rc.17
 
@@ -72,8 +99,11 @@ fallback entries for GRUB and systemd-boot. Only dklilo gets the "(SELinux permi
 
 ## Next
 
-1. dkbuild makes an ISO with rc.16.
-2. Still to check: encrypted and ZFS roots on UEFI and real hardware; an encrypted install under enforcing; the keymap
+1. dkbuild makes an ISO with rc.21. None of rc.14 to rc.20 has been installed from an ISO (the user, 2026-12-25).
+2. The user has updated their laptop with it and it is running (2026-12-25; which release was not said, and that
+   is not an install from an ISO). Drive the new network screen in a VM, on an image with NetworkManager and on one with dhcpcd, and reboot to see
+   the settings hold.
+3. Still to check: encrypted and ZFS roots on UEFI and real hardware; an encrypted install under enforcing; the keymap
    at the unlock prompt with a non-US layout; the final screen's shell on an encrypted or ZFS root; the "(text login)"
    and splash entries; red conflicts on the services screen; the DNS screen at 80x24.
 
@@ -118,10 +148,23 @@ in `/root`.
   (a python-nftables error). A packaging matter if it is still there.
 - The user mentioned having asked for a DNS table "in that entry"; what was meant is not known, ask.
 
+## QEMU config test (tests/qemu/config_test.py)
+
+Run as `LIVE_USER=live python3 tests/qemu/config_test.py --iso ISO --binary zig-out/bin/dkrescue-install --firmware bios`
+(needs `pexpect`; there was no OVMF on this host, so only BIOS ran). It assumes a desktop image: with `server.iso`
+(a quick server install image, 2026-12-24) these checks fail by design: services (`greetd`, `bluetoothd`; the
+install is refused at "no such service in the image: greetd" unless the answers drop them), "network services left as
+the image has them" and the NetworkManager connection (the image uses dhcpcd). There is no dhcpcd check yet. Everything
+else passed on 2026-12-25, after two fixes to the test itself: the bash live shell ends output with a bracketed-paste
+escape (`ESC[?2004h`), which made the "live user removed" and "bind mounts cleaned up" checks read the wrong line
+(`last_line()` strips it).
+
 ## Working notes
 
 - Build: Zig 0.17.1. Release build: `zig build -Dtarget=x86_64-linux-musl -Dcpu=x86_64 -Doptimize=ReleaseSafe --prefix OUT`.
   `[_]Key{.down} ** 25` does not compile; use the `downs(n)` helper in `src/ui/ui.zig`.
+- On this host plain `zig build test` fails at compile with only a "StaticElfFile" warning, on a clean tree too; use
+  `zig build test -Dtarget=x86_64-linux-musl`.
 - `zig build test` does not compile `src/main.zig`: run the release build before tagging. Some tests flush to disk, so
   on a busy machine a run has taken 25 minutes while doing nothing; check the load before calling it stuck.
 - The doc-sync test requires the toml block in `docs/AUTOINSTALL.md` to match `tests/auto/example.toml` exactly.
