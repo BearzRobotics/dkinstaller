@@ -147,6 +147,9 @@ pub const Probe = struct {
     /// File name of the `vmlinuz-*` kernel inside the system image. Read
     /// from the image so that the plan can stay pure (SPEC.md 5.6.8).
     kernel: ?[]const u8,
+    /// The image's kernel packages, from their kernel-keep manifests. An image can carry two: the newest kernel,
+    /// and one on the newest series OpenZFS supports (FenrirOS's linux and linux-zfs).
+    kernels: []const Kernel = &.{},
     disks: []const Disk,
     /// A package repository medium found (or chosen with `--repo`), if any.
     repo: ?Repo = null,
@@ -1536,6 +1539,7 @@ pub fn live(arena: Allocator, io: Io) !Probe {
     const sfs = "/run/live/medium/live/rootfs.sfs";
     const is_live = exists(io, sfs);
     const kernel = if (is_live) findKernel(arena, io, sfs) else null;
+    const kernels = try readKernels(arena, io, image);
     const firmware: Firmware = if (exists(io, "/sys/firmware/efi")) .uefi else .bios;
     return .{
         .firmware = firmware,
@@ -1545,6 +1549,7 @@ pub fn live(arena: Allocator, io: Io) !Probe {
         .live_medium_source = medium,
         .rootfs_size = rootfs_size,
         .kernel = kernel,
+        .kernels = kernels,
         .disks = try readNtfsSizes(arena, io, try findFree(arena, io, try checkEsps(arena, io, try fillMissingIds(arena, io, try parseLsblk(arena, lsblk.stdout))))),
         .live_user = liveUser(arena, io, image),
         .accounts = try readAccounts(arena, io, image),
@@ -1556,7 +1561,7 @@ pub fn live(arena: Allocator, io: Io) !Probe {
         .initramfs = hasProgram(arena, io, image, "dkinitramfs"),
         .text_boot = existsIn(arena, io, image, "/usr/lib/dinit.d/text-boot") or existsIn(arena, io, image, "/etc/dinit.d/text-boot"),
         .zfs = existsIn(arena, io, image, "/usr/lib/dkinitramfs/hooks/pre-mount.d/40-zfs") and hasProgram(arena, io, image, "dkinitramfs") and
-            existsIn(arena, io, image, "/usr/sbin/zpool") and hasZfsModule(arena, io, image, kernel),
+            existsIn(arena, io, image, "/usr/sbin/zpool") and (newestKernel(kernels, true) != null or hasZfsModule(arena, io, image, kernel)),
         .net_ifaces = try readNetIfaces(arena, io),
         .net_stack = detectStack(arena, io, image, services),
         .live_connections = try readConnections(arena, io),
@@ -1781,6 +1786,72 @@ test "a program in /usr/sbin or /usr/bin of the image is found" {
     try std.testing.expect(hasProgram(arena, std.testing.io, root, "dkinitramfs"));
 }
 
+/// A kernel package of the system image, as its kernel-keep manifest (/usr/lib/kernel-keep/<package>.manifest)
+/// names it.
+pub const Kernel = struct {
+    package: []const u8,
+    /// `vmlinuz-...`, in /boot.
+    image: []const u8,
+    /// Its directory in /usr/lib/modules: the release dkinitramfs takes.
+    release: []const u8,
+    /// ZFS's module is built for it (/usr/lib/modules/<release>/extra/zfs.ko).
+    zfs: bool = false,
+};
+
+/// The kernel of a kernel-keep manifest: its `boot/vmlinuz-...` line and its `usr/lib/modules/<release>/modules.dep` line.
+pub fn parseManifest(package: []const u8, text: []const u8) ?Kernel {
+    var image: ?[]const u8 = null;
+    var release: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (std.mem.startsWith(u8, line, "boot/vmlinuz-") and std.mem.indexOfScalar(u8, line["boot/".len..], '/') == null) image = line["boot/".len..];
+        const pre = "usr/lib/modules/";
+        const post = "/modules.dep";
+        if (std.mem.startsWith(u8, line, pre) and std.mem.endsWith(u8, line, post) and line.len > pre.len + post.len) {
+            const r = line[pre.len .. line.len - post.len];
+            if (std.mem.indexOfScalar(u8, r, '/') == null) release = r;
+        }
+    }
+    return .{ .package = package, .image = image orelse return null, .release = release orelse return null };
+}
+
+/// The image's kernel packages (see `Kernel`). Images made before the manifests have none: the plan then goes by
+/// `kernel` alone.
+fn readKernels(arena: Allocator, io: Io, root: []const u8) ![]const Kernel {
+    var out: std.ArrayList(Kernel) = .empty;
+    const dir_path = try std.fmt.allocPrint(arena, "{s}/usr/lib/kernel-keep", .{root});
+    var d = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return out.items;
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| {
+        if (!std.mem.endsWith(u8, e.name, ".manifest")) continue;
+        const text = readSmall(arena, io, try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, e.name })) orelse continue;
+        var k = parseManifest(try arena.dupe(u8, e.name[0 .. e.name.len - ".manifest".len]), text) orelse continue;
+        for ([_][]const u8{ "zfs.ko", "zfs.ko.zst", "zfs.ko.xz", "zfs.ko.gz" }) |name| {
+            if (existsIn(arena, io, root, try std.fmt.allocPrint(arena, "/usr/lib/modules/{s}/extra/{s}", .{ k.release, name }))) k.zfs = true;
+        }
+        try out.append(arena, k);
+    }
+    return out.items;
+}
+
+/// The newest of `kernels` by version (as `pickKernel`); with `zfs`, the newest that ZFS's module is built for.
+pub fn newestKernel(kernels: []const Kernel, zfs: bool) ?Kernel {
+    var best: ?Kernel = null;
+    for (kernels) |k| {
+        if (zfs and !k.zfs) continue;
+        if (best == null or versionOrder(k.image, best.?.image) == .gt) best = k;
+    }
+    return best;
+}
+
+/// The kernel package whose image is `image`, if a manifest names it.
+pub fn kernelByImage(kernels: []const Kernel, image: []const u8) ?Kernel {
+    for (kernels) |k| if (std.mem.eql(u8, k.image, image)) return k;
+    return null;
+}
+
 /// Whether a module directory of the kernel's series (`vmlinuz-7.3-...` has `7.3.x-...`) holds `extra/zfs.ko`.
 fn hasZfsModule(arena: Allocator, io: Io, root: []const u8, kernel: ?[]const u8) bool {
     const k = kernel orelse return false;
@@ -1983,6 +2054,22 @@ test "BOOTX64.EFI is found whatever its case, and its absence is known" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "efi/Boot/bootx64.efi", .data = "x" });
     try std.testing.expectEqual(@as(?bool, true), hasFileCaseless(std.testing.io, root, &want));
     try std.testing.expectEqual(@as(?bool, null), hasFileCaseless(std.testing.io, "/nonexistent-dk", &want));
+}
+
+test "kernel-keep manifests: the kernel image and its module directory; the newest, and the newest for ZFS" {
+    const z = parseManifest("linux-zfs", "boot/vmlinuz-7.3-FenrirOS-zfs\nboot/System.map-7.3-FenrirOS-zfs\nboot/config-7.3-FenrirOS-zfs\nusr/lib/modules/7.3.11-FenrirOS-zfs/modules.dep\n").?;
+    try std.testing.expectEqualStrings("vmlinuz-7.3-FenrirOS-zfs", z.image);
+    try std.testing.expectEqualStrings("7.3.11-FenrirOS-zfs", z.release);
+    try std.testing.expect(parseManifest("x", "boot/vmlinuz-7.4-FenrirOS\n") == null);
+    try std.testing.expect(parseManifest("x", "usr/lib/modules/7.4.0-FenrirOS/modules.dep\n") == null);
+    var zk = z;
+    zk.zfs = true;
+    const l = parseManifest("linux", "boot/vmlinuz-7.10-FenrirOS\nusr/lib/modules/7.10.0-FenrirOS/modules.dep").?;
+    const ks = [_]Kernel{ zk, l };
+    try std.testing.expectEqualStrings("linux", newestKernel(&ks, false).?.package);
+    try std.testing.expectEqualStrings("linux-zfs", newestKernel(&ks, true).?.package);
+    try std.testing.expect(newestKernel(&.{l}, true) == null);
+    try std.testing.expectEqualStrings("7.10.0-FenrirOS", kernelByImage(&ks, "vmlinuz-7.10-FenrirOS").?.release);
 }
 
 test "the newest kernel is picked by version, not by string order" {

@@ -1,8 +1,17 @@
-# Handoff: dkinstaller 0.0.9-rc.23
+# Handoff: dkinstaller 0.0.9-rc.24
 
-State as of 2026-12-25. Tag `v0.0.9-rc.23` (a GitHub pre-release, no files), made on `main`, which since the merge on
+State as of 2026-12-31. Tag `v0.0.9-rc.24` (a GitHub pre-release, no files), made on `main`, which since the merge on
 2026-12-25 has every change from rc.1 on (the old rc line is `prerelease/0.0.9-rc.21`). The ISO is built by a
 separate dkbuild instance; nothing here builds one.
+
+## What changed in rc.24
+
+- Two kernels in one image (SPEC.md, ZFS): FenrirOS's ZFS images carry `linux` (the newest) and `linux-zfs` (the newest
+  series OpenZFS supports) and boot `linux-zfs`. The probe reads each kernel package's kernel-keep manifest
+  (`/usr/lib/kernel-keep/<package>.manifest`: its `vmlinuz-*` and module directory, and whether `extra/zfs.ko` is there).
+  A system that keeps ZFS boots the newest kernel with the module and removes the kernel packages without it; any other
+  boots the newest kernel, and removing `zfs` takes `linux-zfs` (only `zfs` depends on it). dkinitramfs gets the chosen
+  kernel's `--release`. ZFS is offered when any kernel of the image has the module. Not tried on a machine yet.
 
 ## What changed in rc.23
 
@@ -113,7 +122,8 @@ fallback entries for GRUB and systemd-boot. Only dklilo gets the "(SELinux permi
 
 ## Next
 
-1. dkbuild makes an ISO with rc.23, with greetd r6 and dksysconf r2 (seat-choice).
+1. dkbuild makes an ISO with rc.24, with linux and linux-zfs; install once with a ZFS root and once with ext4, and check
+   which kernel each boots (`uname -r`) and that the other kernel package is gone.
 2. The user has updated their laptop with it and it is running (2026-12-25; which release was not said, and that is
    not an install from an ISO). Drive the new network screen in a VM, on an image with NetworkManager and on one with
    dhcpcd, and reboot to see the settings hold.

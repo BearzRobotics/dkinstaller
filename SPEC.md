@@ -1,6 +1,6 @@
 # dkrescue-install — Specification
 
-Status: **Draft v0.1** (program version 0.0.9-rc.23). Anything marked **OPEN** is an undecided question.
+Status: **Draft v0.1** (program version 0.0.9-rc.24). Anything marked **OPEN** is an undecided question.
 Resolve it here before writing code that depends on it.
 
 ---
@@ -450,6 +450,17 @@ A system that has no use for ZFS has `zfs` and `zfs-initramfs` removed (soft,
 before dksysconf and the initramfs): `zfs-kmod` is built for one kernel and holds
 kernel upgrades back. It stays when the root is ZFS, the `zfs` service or a
 `zfs*` package was asked for, or a partition that is kept holds a pool.
+
+An image can carry two kernels: the newest, and one on the newest series OpenZFS
+supports (FenrirOS's `linux` and `linux-zfs`; the probe reads each kernel
+package's `/usr/lib/kernel-keep/<package>.manifest`, which names its
+`vmlinuz-*` and its module directory, and looks for `extra/zfs.ko` there). A
+system that keeps ZFS boots the newest kernel ZFS's module is built for, and the
+kernel packages without the module are removed with the live disc's packages
+(they could not mount the pools). Any other system boots the newest kernel; the
+ZFS kernel goes with `zfs`, the only package that depends on it. dkinitramfs is
+given the chosen kernel's module directory (`--release`) when a manifest names
+it.
 
 #### Extra boot entries (dklilo)
 

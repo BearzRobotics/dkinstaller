@@ -81,7 +81,8 @@ with it.
 **Kernel in the system image (5.6 step 8).** `/boot/vmlinuz-6.19-dkrescue`
 is in `rootfs.sfs`. The installer picks the `vmlinuz-*` file there for
 `dklilo.conf`. There should be exactly one such file; with several, it takes the newest version (since 0.0.7), which may not be the one
-you meant. The installed system boots **without an initramfs**
+you meant. The exception (since 0.0.9-rc.24) is a kernel for ZFS beside the newest one: each kernel package's kernel-keep manifest
+says which is which, and SPEC.md (ZFS) says which one an install keeps. The installed system boots **without an initramfs**
 (`root=PARTUUID=…`), so these must stay built into the kernel, not modules:
 
 ```

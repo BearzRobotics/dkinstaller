@@ -696,7 +696,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     b.boot_code_risk = try windows.bootCodeAtRisk(arena, p, a);
     if (b.boot_code_risk.len > 0 and !a.replace_windows_boot_code)
         return b.refuse("a BIOS boot loader on {s} replaces its startup code, and Windows or NTFS data stays on that disk: {s}. Windows may then not start. To do it anyway, set [install] replace_windows_boot_code = true", .{ disk.path, try std.mem.join(arena, ", ", b.boot_code_risk) });
-    const kernel = p.kernel orelse return b.refuse("no vmlinuz-* kernel found in the system image", .{});
+    const newest = p.kernel orelse return b.refuse("no vmlinuz-* kernel found in the system image", .{});
 
     // The root filesystem (SPEC.md 5.3.4): its tools are on the live disc and the
     // installed kernel can mount it; otherwise say why, before anything is written.
@@ -709,6 +709,12 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
         if (loader == .@"systemd-boot")
             return b.refuse("a kept root can't be used with systemd-boot, which moves everything in /boot to the EFI System Partition: choose dklilo or GRUB, or format the root", .{});
     }
+    // The kernel the new system boots. An image can carry two (FenrirOS's ZFS images: linux, the newest, and
+    // linux-zfs, on the newest series OpenZFS supports): a system that uses ZFS gets the newest one ZFS's module is
+    // built for, any other the newest. The other one is removed below.
+    const zfs_kernel: ?probe_mod.Kernel = if (usesZfs(p, a, disk)) probe_mod.newestKernel(p.kernels, true) else null;
+    const kernel = if (zfs_kernel) |k| k.image else newest;
+    const release: ?[]const u8 = if (probe_mod.kernelByImage(p.kernels, kernel)) |k| k.release else null;
     const fw: bl_mod.Firmware = if (p.firmware == .uefi) .uefi else .bios;
     switch (try bl_mod.availability(arena, loader, fw, p.tools, p.paths)) {
         .ok => {},
@@ -1018,8 +1024,11 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     for ([_][]const u8{ "rescue-tools", "dkinstaller", "live-initramfs" }) |n| if (!hasName(a.packages, n)) try gone.append(arena, n);
     for (unusedLoaders(loader, p.firmware)) |n| if (!hasName(a.packages, n)) try gone.append(arena, n);
     if (layout.luks == null and !hasName(a.packages, "cryptsetup-initramfs")) try gone.append(arena, "cryptsetup-initramfs");
+    // With ZFS, the kernels its module is not built for: they could not mount the pools. (Without ZFS, removing zfs
+    // above took the kernel that came only for it, linux-zfs, which only zfs depends on.)
+    if (zfs_kernel != null) for (p.kernels) |k| if (!k.zfs and !hasName(a.packages, k.package)) try gone.append(arena, k.package);
     try b.steps.append(arena, .{
-        .desc = "Remove the live disc's own packages and the boot loaders not chosen",
+        .desc = "Remove the live disc's own packages, the boot loaders not chosen and a kernel not used",
         .action = .{ .command = .{ .argv = gone.items } },
         .when = .{ .exists = &.{target ++ "/usr/lib/apk/db/installed"} },
         .soft = true,
@@ -1071,7 +1080,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
 
     // 7d. The initramfs, before the boot loader looks for it
     const needs_initramfs = layout.luks != null or layout.zfs or moduleRoot(p, a.root_fs);
-    try planInitramfs(b, kernel, needs_initramfs);
+    try planInitramfs(b, kernel, release, needs_initramfs);
 
     // 8. Bootloader
     switch (loader) {
@@ -1186,11 +1195,15 @@ fn moduleRoot(p: Probe, root_fs: fs_mod.Fs) bool {
 
 /// `/boot/initrd.img-<kernel>` from the `dkinitramfs` package, when the live image has it. Unless it is
 /// required, a failure is only a warning: the system boots without one (root=PARTUUID).
-fn planInitramfs(b: *Builder, kernel: []const u8, required: bool) !void {
+/// `release` is the kernel's module directory, when the image's manifests name it (without it, dkinitramfs takes
+/// the running kernel's, or the newest).
+fn planInitramfs(b: *Builder, kernel: []const u8, release: ?[]const u8, required: bool) !void {
     try bindMounts(b);
+    const name = kernel["vmlinuz-".len..];
+    const argv: []const []const u8 = if (release) |r| &.{ "chroot", target, "dkinitramfs", "--release", r, "--name", name } else &.{ "chroot", target, "dkinitramfs", "--name", name };
     try b.steps.append(b.arena, .{
         .desc = "Make the initramfs",
-        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "chroot", target, "dkinitramfs", "--name", kernel["vmlinuz-".len..] }) } },
+        .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, argv) } },
         // An encrypted, ZFS or module root can't be mounted without it: then it has to be there and work.
         .when = if (required) .{} else .{ .any_of = &dkinitramfs_paths },
         .soft = !required,
@@ -3268,6 +3281,38 @@ test "ZFS is removed from a system that has no use for it" {
     disks[p.disks.len] = other;
     p.disks = disks;
     try std.testing.expect(!contains(try dryRun(arena, (try build(arena, p, a, test_ids)).plan), "del zfs"));
+}
+
+test "two kernels: ZFS boots the one its module is built for and removes the other; without ZFS, the newest" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    p.kernel = "vmlinuz-7.4-FenrirOS";
+    p.kernels = &.{
+        .{ .package = "linux", .image = "vmlinuz-7.4-FenrirOS", .release = "7.4.0-FenrirOS" },
+        .{ .package = "linux-zfs", .image = "vmlinuz-7.3-FenrirOS-zfs", .release = "7.3.11-FenrirOS-zfs", .zfs = true },
+    };
+    p.tools = &.{ "zpool", "zfs" };
+    p.zfs = true;
+    const svcs = try arena.alloc(probe_mod.Service, p.services.len + 1);
+    @memcpy(svcs[0..p.services.len], p.services);
+    svcs[p.services.len] = .{ .name = "zfs" };
+    p.services = svcs;
+    var a = svcAnswers();
+    // Without ZFS: the newest kernel; zfs goes (and linux-zfs with it, by apk), linux stays.
+    var out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(out, "dkinitramfs --release 7.4.0-FenrirOS --name 7.4-FenrirOS"));
+    try std.testing.expect(contains(out, "del zfs zfs-initramfs"));
+    try std.testing.expect(!contains(out, "cryptsetup-initramfs linux"));
+    // A ZFS root: linux-zfs's kernel, and linux removed with the live disc's packages.
+    a.root_fs = .zfs;
+    out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(out, "dkinitramfs --release 7.3.11-FenrirOS-zfs --name 7.3-FenrirOS-zfs"));
+    try std.testing.expect(contains(out, "image = /vmlinuz-7.3-FenrirOS-zfs"));
+    try std.testing.expect(!contains(out, "vmlinuz-7.4"));
+    try std.testing.expect(contains(out, "systemd-boot cryptsetup-initramfs linux\n"));
+    try std.testing.expect(!contains(out, "del zfs"));
 }
 
 test "unattended encryption: only the encrypted passphrase is written, before the disk is erased" {
