@@ -525,8 +525,8 @@ area below a progress list. The steps, in order:
    UUID=<root>   /          ext4  defaults    1 1
    UUID=<esp>    /boot/efi  vfat  umask=0077  0 2
    ```
-   followed by the same `proc`, `sysfs`, `devpts`, `tmpfs`, `devtmpfs` and
-   `cgroup2` lines as the base system's `fstab`.
+   followed by the same `proc`, `sysfs`, `devtmpfs`, `devpts`, `tmpfs` and
+   `cgroup2` lines as the base system's `fstab` (`/dev` before `/dev/pts`).
 5. **Identity:** `/etc/hostname`; `/etc/hosts` with the new hostname;
    `/etc/localtime` linked to the zone; the keymap loaded at boot by a
    service the installer writes, `/etc/dinit.d/keymap` (`loadkeys -q <map>`),

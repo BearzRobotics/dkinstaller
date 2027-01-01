@@ -1,8 +1,15 @@
-# Handoff: dkinstaller 0.0.9-rc.24
+# Handoff: dkinstaller 0.0.9-rc.25
 
-State as of 2026-12-31. Tag `v0.0.9-rc.24` (a GitHub pre-release, no files), made on `main`, which since the merge on
+State as of 2027-01-01. Tag `v0.0.9-rc.25` (a GitHub pre-release, no files), made on `main`, which since the merge on
 2026-12-25 has every change from rc.1 on (the old rc line is `prerelease/0.0.9-rc.21`). The ISO is built by a
 separate dkbuild instance; nothing here builds one.
+
+## What changed in rc.25
+
+- `fstab` (SPEC.md 5.6.4): the pseudo-filesystem lines mount `/dev` before `/dev/pts`; `/dev/pts` came first, and
+  `findmnt --verify` reported "wrong order: /dev/pts specified before /dev" on installed systems. A test checks that
+  no mount point comes before the one it is under. FenrirOS's base-files and live fstab had the same order (fixed in
+  dkbuild).
 
 ## What changed in rc.24
 

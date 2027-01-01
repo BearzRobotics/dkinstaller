@@ -24,14 +24,15 @@ pub const Ids = struct {
     bios_partuuid: []const u8,
 };
 
-/// The pseudo-filesystem lines appended to every `fstab`.
+/// The pseudo-filesystem lines appended to every `fstab`. A mount point comes after the one it is under
+/// (`/dev` before `/dev/pts`), as `findmnt --verify` checks.
 /// OPEN: should be read from the base system's own fstab (SPEC.md 5.6.4).
 pub const base_fstab =
     \\proc      /proc           proc      nosuid,noexec,nodev        0 0
     \\sysfs     /sys            sysfs     nosuid,noexec,nodev        0 0
+    \\devtmpfs  /dev            devtmpfs  mode=0755,nosuid           0 0
     \\devpts    /dev/pts        devpts    gid=5,mode=620             0 0
     \\tmpfs     /run            tmpfs     defaults                   0 0
-    \\devtmpfs  /dev            devtmpfs  mode=0755,nosuid           0 0
     \\cgroup2   /sys/fs/cgroup  cgroup2   nosuid,noexec,nodev        0 0
     \\
 ;
@@ -380,4 +381,22 @@ test "fstab for each root filesystem" {
     try std.testing.expect(std.mem.indexOf(u8, b, "/boot/efi") == null);
     const e2 = try fstabFor(a, .ext2, "r", null);
     try std.testing.expect(std.mem.indexOf(u8, e2, "ext2  defaults    1 1") != null);
+}
+
+test "base_fstab: a mount point comes after the one it is under" {
+    var seen: [16][]const u8 = undefined;
+    var n: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, base_fstab, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        _ = fields.next();
+        const dir = fields.next().?;
+        // nothing earlier may lie under this one (/dev/pts before /dev)
+        for (seen[0..n]) |earlier| {
+            const under = earlier.len > dir.len and std.mem.startsWith(u8, earlier, dir) and earlier[dir.len] == '/';
+            try std.testing.expect(!under);
+        }
+        seen[n] = dir;
+        n += 1;
+    }
 }
