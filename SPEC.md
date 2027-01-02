@@ -685,6 +685,13 @@ and `setfiles` exists, the last steps run `setfiles -F -r TARGET -e ...
 file_contexts TARGET` (skipping `/proc /sys /dev /run` and the ESP). `setfiles` does not cross into
 another filesystem, so every other one mounted there (a separate `/boot` or
 `/home`, the ZFS `/home` dataset) is named after `TARGET`.
+The same `setfiles` command also runs once before the Users step, when the live
+system runs SELinux (`/sys/fs/selinux/enforce` exists) and the mode is not
+`disabled`: the user tools run confined there (`passwd_t`, `useradd_t`,
+`groupadd_t`) and may read labelled files only, so PAM could not read the new
+system's `/usr/lib/pam.d` or its modules in the unlabelled copy and
+`chpasswd` failed ("Module is unknown"). It is a warning when it fails; the
+last steps label again, for the files made in between.
 With the policy but no `setfiles`, the installer writes `/.autorelabel`.
 Without the policy the steps are skipped silently (the dry run says they run
 only if the policy exists). A labelling failure is a warning, never an
