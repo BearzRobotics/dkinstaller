@@ -215,20 +215,21 @@ pub fn dkliloConf(arena: Allocator, b: Boot) ![]u8 {
     return out.items;
 }
 
-/// The `sfdisk` script for the automatic layout (SPEC.md 5.3.1).
-pub fn sfdiskScript(arena: Allocator, ids: Ids) ![]u8 {
+/// The `sfdisk` script for the automatic layout (SPEC.md 5.3.1). `esp_mib`: `probe.autoEspMiB`.
+pub fn sfdiskScript(arena: Allocator, ids: Ids, esp_mib: u64) ![]u8 {
     return std.fmt.allocPrint(arena,
         \\label: gpt
         \\first-lba: 2048
         \\
         \\size=1MiB, type={s}, uuid={s}
-        \\size=512MiB, type={s}, uuid={s}
+        \\size={d}MiB, type={s}, uuid={s}
         \\type={s}, uuid={s}
         \\
     , .{
-        guid_bios_boot, ids.bios_partuuid,
-        guid_esp,       ids.esp_partuuid,
-        guid_linux,     ids.root_partuuid,
+        guid_bios_boot,    ids.bios_partuuid,
+        esp_mib,           guid_esp,
+        ids.esp_partuuid,  guid_linux,
+        ids.root_partuuid,
     });
 }
 
@@ -236,21 +237,22 @@ pub fn sfdiskScript(arena: Allocator, ids: Ids) ![]u8 {
 pub const guid_zfs = "6a85cf4d-1dd2-11b2-99a6-080020736631";
 
 /// The automatic layout for an encrypted or ZFS root: as `sfdiskScript`, with an ext4 /boot before the root.
-pub fn sfdiskScriptWithBoot(arena: Allocator, ids: Ids, boot_partuuid: []const u8, root_type: []const u8) ![]u8 {
+pub fn sfdiskScriptWithBoot(arena: Allocator, ids: Ids, esp_mib: u64, boot_partuuid: []const u8, root_type: []const u8) ![]u8 {
     return std.fmt.allocPrint(arena,
         \\label: gpt
         \\first-lba: 2048
         \\
         \\size=1MiB, type={s}, uuid={s}
-        \\size=512MiB, type={s}, uuid={s}
+        \\size={d}MiB, type={s}, uuid={s}
         \\size=2GiB, type={s}, uuid={s}
         \\type={s}, uuid={s}
         \\
     , .{
-        guid_bios_boot, ids.bios_partuuid,
-        guid_esp,       ids.esp_partuuid,
-        guid_linux,     boot_partuuid,
-        root_type,      ids.root_partuuid,
+        guid_bios_boot,    ids.bios_partuuid,
+        esp_mib,           guid_esp,
+        ids.esp_partuuid,  guid_linux,
+        boot_partuuid,     root_type,
+        ids.root_partuuid,
     });
 }
 
@@ -276,13 +278,19 @@ test "sfdisk script and partition paths" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const s = try sfdiskScript(a, .{
+    const ids: Ids = .{
         .root_fs_uuid = "x",
         .esp_vol_id = "AAAABBBB",
         .root_partuuid = "r",
         .esp_partuuid = "e",
         .bios_partuuid = "b",
-    });
+    };
+    const s = try sfdiskScript(a, ids, 512);
+    try std.testing.expect(std.mem.indexOf(u8, s, "size=512MiB, type=" ++ guid_esp) != null);
+    try std.testing.expect(std.mem.indexOf(u8, try sfdiskScript(a, ids, 1024), "size=1024MiB, type=" ++ guid_esp) != null);
+    const wb = try sfdiskScriptWithBoot(a, ids, 1024, "bt", guid_zfs);
+    try std.testing.expect(std.mem.indexOf(u8, wb, "size=1024MiB, type=" ++ guid_esp ++ ", uuid=e\nsize=2GiB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try sfdiskScriptWithBoot(a, ids, 512, "bt", guid_zfs), "size=512MiB, type=" ++ guid_esp) != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "label: gpt") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "size=1MiB, type=21686148-6449-6e6f-744e-656564454649, uuid=b") != null);
     try std.testing.expectEqualStrings("/dev/nvme0n1p3", try partitionPath(a, "nvme0n1", 3));

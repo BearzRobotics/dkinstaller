@@ -840,7 +840,10 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     b.datasets = datasets.items;
 
     var layout: Layout = switch (a.partitioning) {
-        .auto => if (a.root_fs == .zfs) try planAutoZfs(b, disk, ids) else if (a.encrypt_passphrase) |pw| try planAutoEncrypted(b, disk, a.root_fs, ids, pw) else if (snapshots or makesBoot(.auto, loader, a.root_fs)) try planAutoBoot(b, disk, a.root_fs, ids) else try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids),
+        .auto => blk: {
+            const esp_mib = autoEsp(p, a, disk);
+            break :blk if (a.root_fs == .zfs) try planAutoZfs(b, disk, ids, esp_mib) else if (a.encrypt_passphrase) |pw| try planAutoEncrypted(b, disk, a.root_fs, ids, pw, esp_mib) else if (snapshots or makesBoot(.auto, loader, a.root_fs)) try planAutoBoot(b, disk, a.root_fs, ids, esp_mib) else try planAuto(b, disk, a.root_fs, a.bootloader == .grub, ids, esp_mib);
+        },
         .@"free-space" => try planFreeSpace(b, p, disk, a, shrunk, ids),
         .existing => try planExisting(b, p, disk, a, ids),
     };
@@ -1716,6 +1719,14 @@ const key_backup_script =
     \\exit $r
 ;
 
+/// The ESP size of the automatic layout for this disk (`probe.autoEspMiB`): the layouts with a /boot partition
+/// need 2 GiB more.
+pub fn autoEsp(p: Probe, a: Answers, disk: Disk) u64 {
+    const snapshots = snapshotLayout(p, a.partitioning, a.bootloader, a.root_fs);
+    const separate_boot = a.root_fs == .zfs or a.encrypt_passphrase != null or snapshots or makesBoot(.auto, a.bootloader, a.root_fs);
+    return probe_mod.autoEspMiB(disk.size, p.rootfs_size, separate_boot);
+}
+
 /// A guard on the kernel choice: without ZFS, zfs is removed from the new system, and with it a ZFS kernel's modules.
 /// Returns the image of a kernel that is not built for ZFS when `kernel` is one and the system does not use ZFS.
 fn zfsKernelWithoutZfs(kernels: []const probe_mod.Kernel, kernel: []const u8, uses_zfs: bool) ?[]const u8 {
@@ -2073,7 +2084,7 @@ fn espBootx64(_: Probe, disk: Disk, esp_dev: []const u8) bool {
 /// (seen in QEMU on the dkde image). Wait for udev when it is there.
 /// The automatic layout with the root encrypted (LUKS2): BIOS boot, ESP, an unencrypted /boot, and the root.
 /// The passphrase goes to cryptsetup on stdin, without a newline (as the boot prompt reads it), and is never logged.
-fn planAutoEncrypted(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, ids: files.Ids, passphrase: []const u8) BuildError!Layout {
+fn planAutoEncrypted(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, ids: files.Ids, passphrase: []const u8, esp_mib: u64) BuildError!Layout {
     const arena = b.arena;
     const esp_dev = try files.partitionPath(arena, disk.name, 2);
     const boot_dev = try files.partitionPath(arena, disk.name, 3);
@@ -2083,7 +2094,7 @@ fn planAutoEncrypted(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, ids: files.Ids
     const name = try b.fmt("luks-{s}", .{luks_uuid});
     const mapper = try b.fmt("/dev/mapper/{s}", .{name});
     try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
-    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, try extraUuid(arena, ids, "boot-partition"), files.guid_linux), false);
+    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, esp_mib, try extraUuid(arena, ids, "boot-partition"), files.guid_linux), false);
     try waitForDevices(b);
     try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev });
     try b.cmd("Format /boot (ext4, not encrypted)", try fs_mod.mkfsArgv(arena, .ext4, null, boot_uuid, boot_dev, true, false));
@@ -2138,14 +2149,14 @@ fn mountsBefore(_: void, x: PlannedMount, y: PlannedMount) bool {
 }
 
 /// The automatic layout with a separate ext4 /boot, which a rollback of the root leaves alone.
-fn planAutoBoot(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, ids: files.Ids) BuildError!Layout {
+fn planAutoBoot(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, ids: files.Ids, esp_mib: u64) BuildError!Layout {
     const arena = b.arena;
     const esp_dev = try files.partitionPath(arena, disk.name, 2);
     const boot_dev = try files.partitionPath(arena, disk.name, 3);
     const root_dev = try files.partitionPath(arena, disk.name, 4);
     const boot_uuid = try extraUuid(arena, ids, boot_dev);
     try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
-    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, try extraUuid(arena, ids, "boot-partition"), files.guid_linux), false);
+    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, esp_mib, try extraUuid(arena, ids, "boot-partition"), files.guid_linux), false);
     try waitForDevices(b);
     try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev });
     try b.cmd("Format /boot (ext4)", try fs_mod.mkfsArgv(arena, .ext4, null, boot_uuid, boot_dev, true, false));
@@ -2248,14 +2259,14 @@ fn makeZfsPool(b: *Builder, partuuid: []const u8) !void {
 }
 
 /// The automatic layout with a ZFS root: BIOS boot, ESP, an ext4 /boot, and the pool.
-fn planAutoZfs(b: *Builder, disk: Disk, ids: files.Ids) BuildError!Layout {
+fn planAutoZfs(b: *Builder, disk: Disk, ids: files.Ids, esp_mib: u64) BuildError!Layout {
     const arena = b.arena;
     const esp_dev = try files.partitionPath(arena, disk.name, 2);
     const boot_dev = try files.partitionPath(arena, disk.name, 3);
     const boot_uuid = try extraUuid(arena, ids, boot_dev);
     try loadZfs(b);
     try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
-    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, try extraUuid(arena, ids, "boot-partition"), files.guid_zfs), false);
+    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScriptWithBoot(arena, ids, esp_mib, try extraUuid(arena, ids, "boot-partition"), files.guid_zfs), false);
     try waitForDevices(b);
     try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev });
     try b.cmd("Format /boot (ext4)", try fs_mod.mkfsArgv(arena, .ext4, null, boot_uuid, boot_dev, true, false));
@@ -2282,12 +2293,12 @@ fn waitForDevices(b: *Builder) !void {
     });
 }
 
-fn planAuto(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, grub_boot: bool, ids: files.Ids) BuildError!Layout {
+fn planAuto(b: *Builder, disk: Disk, root_fs: fs_mod.Fs, grub_boot: bool, ids: files.Ids, esp_mib: u64) BuildError!Layout {
     const arena = b.arena;
     const esp_dev = try files.partitionPath(arena, disk.name, 2);
     const root_dev = try files.partitionPath(arena, disk.name, 3);
     try b.cmd("Erase all signatures on the disk", &.{ "wipefs", "-a", disk.path });
-    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScript(arena, ids), false);
+    try b.cmdStdin("Write the partition table", &.{ "sfdisk", "--wipe-partitions", "always", disk.path }, try files.sfdiskScript(arena, ids, esp_mib), false);
     try waitForDevices(b);
     try b.cmd("Format the EFI System Partition", &.{ "mkfs.vfat", "-F", "32", "-i", ids.esp_vol_id, esp_dev });
     // Forced: `wipefs` cleared only the disk's own signatures, so a disk used before can have an
@@ -3345,6 +3356,29 @@ test "target-repositories and dksysconf: conditional, soft, before the initramfs
     try expectSoft(r.plan, "target-repositories", 1);
     try expectSoft(r.plan, "dksysconf", 1);
     for (r.plan.programs) |prog| try std.testing.expect(!std.mem.eql(u8, prog, "dksysconf"));
+}
+
+test "the automatic layout's ESP: 1 GiB on a big disk, 512 MiB on a small one, with and without /boot" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    p.luks = true;
+    const disks = try arena.dupe(Disk, p.disks);
+    p.disks = disks;
+    const i = for (disks, 0..) |d, n| {
+        if (std.mem.eql(u8, d.name, "nvme0n1")) break n;
+    } else unreachable;
+    for ([_]?[]const u8{ null, "correct horse" }) |pw| {
+        var a = svcAnswers();
+        a.encrypt_passphrase = pw;
+        for ([_]struct { size: u64, esp: []const u8 }{ .{ .size = 500 * 1024 * MiB, .esp = "size=1024MiB" }, .{ .size = 20 * 1024 * MiB, .esp = "size=512MiB" } }) |c| {
+            disks[i].size = c.size;
+            const out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+            try std.testing.expect(contains(out, c.esp));
+            try std.testing.expectEqual(pw != null, contains(out, "size=2GiB"));
+        }
+    }
 }
 
 test "encrypted root: the layout, a hidden passphrase, a required initramfs and the mapper in dklilo.conf" {

@@ -1359,7 +1359,7 @@ fn screenPartitioning(ui: *Ui, p: Probe, env: Env, d: *Draft) !bool {
     const room = try plan_mod.freeSpace(ui.arena, target, disk, null);
     const windows_room = try shrinkable(ui, target, disk);
     const items = [_]Item{
-        .{ .label = "Erase the disk and partition it automatically", .sub = "GPT: BIOS boot 1 MiB, ESP 512 MiB, root (the rest; ext4 unless you choose another next). Everything on the disk is lost." },
+        .{ .label = "Erase the disk and partition it automatically", .sub = ui.fmt("GPT: BIOS boot 1 MiB, ESP {s}, root (the rest; ext4 unless you choose another next). Everything on the disk is lost.", .{espSize(probe_mod.autoEspMiB(disk.size, p.rootfs_size, false))}) },
         .{
             .label = "Partition by hand with cfdisk",
             .sub = if (env.cfdisk) "Runs cfdisk on the disk. This writes to the disk before the summary." else "cfdisk was not found.",
@@ -2786,6 +2786,11 @@ pub fn keyLabel(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
     return if (comment.len == 0) kind else std.fmt.allocPrint(arena, "{s} {s}", .{ kind, comment });
 }
 
+/// "512 MiB", "1 GiB": the automatic layout's ESP.
+fn espSize(mib: u64) []const u8 {
+    return if (mib == 1024) "1 GiB" else if (mib == 512) "512 MiB" else "?";
+}
+
 /// What the summary says about the keys.
 fn keysSummary(ui: *Ui, sh: answers_mod.Ssh) []const u8 {
     const given: []const u8 = switch (sh.authorized_keys.len) {
@@ -3242,18 +3247,19 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
     var lines: std.ArrayList(Line) = .empty;
     try lines.append(ui.arena, .{ .text = ui.fmt("Disk: /dev/{s}  {s}  {s}", .{ disk.name, fmtSize(ui.arena, disk.size), disk.model orelse "" }), .attr = bold });
     if (d.partitioning == .auto) {
+        const esp = espSize(plan_mod.autoEsp(p, a, disk));
         try lines.append(ui.arena, .{ .text = "The whole disk will be ERASED:", .attr = danger });
         if (describeContents(ui.arena, disk)) |c| {
             try lines.append(ui.arena, .{ .text = ui.fmt("  found: {s}", .{c}), .attr = danger });
         } else try lines.append(ui.arena, .{ .text = "  (nothing found on it)", .attr = dim });
         if (a.encrypt_passphrase != null) {
-            try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP, 2 GiB /boot, rest encrypted root ({s})", .{fs_mod.info(d.root_fs).name}) });
+            try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, {s} ESP, 2 GiB /boot, rest encrypted root ({s})", .{ esp, fs_mod.info(d.root_fs).name }) });
             try lines.append(ui.arena, .{ .text = "The root is ENCRYPTED. Lose the passphrase and the data is gone.", .attr = warn });
         } else if (d.root_fs == .zfs) {
-            try lines.append(ui.arena, .{ .text = "Layout: 1 MiB BIOS boot, 512 MiB ESP, 2 GiB /boot, rest ZFS pool rpool (/home its own dataset)" });
+            try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, {s} ESP, 2 GiB /boot, rest ZFS pool rpool (/home its own dataset)", .{esp}) });
         } else if (plan_mod.makesBoot(a.partitioning, a.bootloader, a.root_fs) or plan_mod.snapshotLayout(p, a.partitioning, a.bootloader, a.root_fs)) {
-            try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP, 2 GiB /boot, rest root ({s})", .{fs_mod.info(d.root_fs).name}) });
-        } else try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, 512 MiB ESP (FAT32), rest root ({s})", .{fs_mod.info(d.root_fs).name}) });
+            try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, {s} ESP, 2 GiB /boot, rest root ({s})", .{ esp, fs_mod.info(d.root_fs).name }) });
+        } else try lines.append(ui.arena, .{ .text = ui.fmt("Layout: 1 MiB BIOS boot, {s} ESP (FAT32), rest root ({s})", .{ esp, fs_mod.info(d.root_fs).name }) });
     } else if (d.partitioning == .@"free-space") {
         var after = disk;
         if (a.shrink) |name| {

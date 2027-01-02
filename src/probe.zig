@@ -235,6 +235,17 @@ pub fn minDiskSize(rootfs_size: u64) u64 {
     return (need + GiB - 1) / GiB * GiB;
 }
 
+/// The ESP of an automatic layout, in MiB (SPEC.md 5.3.1): 1 GiB when the disk has room, else 512 MiB. A bigger
+/// ESP holds more kernels and initramfs images (systemd-boot keeps them there) and firmware updates. "Room": at
+/// least 32 GiB, where the extra 512 MiB is under 2% of the disk, and at least the minimum size (with the 2 GiB
+/// /boot of the layouts that have one) plus those 512 MiB, so the bigger ESP never leaves the root less than the
+/// size check promised.
+pub fn autoEspMiB(disk_size: u64, rootfs_size: ?u64, separate_boot: bool) u64 {
+    const min = if (rootfs_size) |rs| minDiskSize(rs) else 0;
+    const need = min + (if (separate_boot) 2 * GiB else 0) + 512 * MiB;
+    return if (disk_size >= 32 * GiB and disk_size >= need) 1024 else 512;
+}
+
 /// Minimum root partition size when partitions already exist (5.3.3):
 /// the minimum disk size less the ESP's share.
 pub fn minRootSize(rootfs_size: u64) u64 {
@@ -2014,6 +2025,17 @@ fn versionOrder(a: []const u8, b: []const u8) std.math.Order {
 test "min sizes" {
     // 3 GiB image -> 3.75 GiB + 0.5 GiB = 4.25 -> 5 GiB
     try std.testing.expectEqual(5 * GiB, minDiskSize(3 * GiB));
+    // The automatic layout's ESP: 512 MiB on a small disk, 1 GiB on a big one, with or without a /boot.
+    for ([_]bool{ false, true }) |boot| {
+        try std.testing.expectEqual(@as(u64, 512), autoEspMiB(16 * GiB, 3 * GiB, boot));
+        try std.testing.expectEqual(@as(u64, 512), autoEspMiB(32 * GiB - 1, null, boot));
+        try std.testing.expectEqual(@as(u64, 1024), autoEspMiB(32 * GiB, 3 * GiB, boot));
+        try std.testing.expectEqual(@as(u64, 1024), autoEspMiB(500 * GiB, 20 * GiB, boot));
+    }
+    // A big image on a disk just big enough for it keeps 512 MiB (minimum 38 GiB; with /boot 40 GiB).
+    try std.testing.expectEqual(@as(u64, 512), autoEspMiB(38 * GiB, 30 * GiB, false));
+    try std.testing.expectEqual(@as(u64, 1024), autoEspMiB(39 * GiB, 30 * GiB, false));
+    try std.testing.expectEqual(@as(u64, 512), autoEspMiB(40 * GiB, 30 * GiB, true));
     try std.testing.expectEqual(5 * GiB - 512 * MiB, minRootSize(3 * GiB));
 }
 

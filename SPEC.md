@@ -177,8 +177,15 @@ Always GPT:
 | # | Size | Type | Filesystem | Mounted at |
 |---|---|---|---|---|
 | 1 | 1 MiB | BIOS boot (`21686148-6449-6E6F-744E-656564454649`) | none | |
-| 2 | 512 MiB | EFI System | FAT32, no label | `/boot/efi` |
+| 2 | 1 GiB, or 512 MiB on a small disk | EFI System | FAT32, no label | `/boot/efi` |
 | 3 | the rest | Linux filesystem | ext4, no label | `/` |
+
+The ESP is 1 GiB (room for more kernels and initramfs images, which systemd-boot
+keeps there, and firmware updates) when the disk is at least 32 GiB, where the
+extra 512 MiB is under 2% of it, and at least the minimum size (5.2.1; with the
+2 GiB `/boot` of the layouts that have one) plus 512 MiB; otherwise 512 MiB, as
+the minimum size assumes. The same holds for the layouts with a `/boot`
+partition (encrypted root, ZFS, snapshots). The summary shows the size chosen.
 
 Partition 1 is created on **both** firmware types: it's where dklilo's
 stage 2 lives on BIOS machines, and it costs 1 MiB. Partition 2 is likewise
