@@ -945,6 +945,8 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     }
     try b.cmd("Remove the machine id (first boot makes a new one)", &.{ "rm", "-f", target ++ "/etc/machine-id" });
 
+    try planSelinuxEarly(b, a, layout.esp_dev != null, esp_at, b.mounts);
+
     // 6. Users
     try b.cmdStdin("Set the root password", chpasswdArgv(a.root_pw), try b.fmt("root:{s}\n", .{pwText(a.root_pw)}), true);
     // Before `useradd`: the chosen name may be the live user's.
@@ -1425,22 +1427,10 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
         .when = .{ .exists = &policy, .none_of = &.{ selinux_service, selinux_service_etc } },
         .soft = true,
     });
-    // Mount points of the target's own pseudo filesystems and the FAT ESP
-    // (no xattrs there) are not labelled.
     var argv: std.ArrayList([]const u8) = .empty;
     // Enforcing: `sh -c` runs setfiles and, if it fails, drops to permissive.
     if (enforcing) try argv.appendSlice(b.arena, &.{ "sh", "-c", selinux_fallback_script, "sh" });
-    try argv.appendSlice(b.arena, &.{ "setfiles", "-F", "-r", target });
-    const skip = [_][]const u8{ "/proc", "/sys", "/dev", "/run" };
-    for (skip) |d| try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, d }) });
-    if (esp_mounted) try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, esp_at }) });
-    // A kept partition's labels are its owner's business; /home is labelled, so that this system can use it.
-    for (extra) |x| if (x.fat or (x.kept and !std.mem.eql(u8, x.at, "/home"))) try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, x.at }) });
-    try argv.appendSlice(b.arena, &.{ selinux_file_contexts, target });
-    // setfiles stops where another filesystem is mounted, so each one is named. Not the FAT ones (no labels) or the
-    // kept ones left alone above.
-    for (extra) |x| if (!x.fat and !(x.kept and !std.mem.eql(u8, x.at, "/home"))) try argv.appendSlice(b.arena, &.{try b.fmt("{s}{s}", .{ target, x.at })});
-    for (b.datasets) |ds| try argv.appendSlice(b.arena, &.{try b.fmt("{s}{s}", .{ target, ds.at })});
+    try argv.appendSlice(b.arena, try labelArgv(b, esp_mounted, esp_at, extra));
     try b.steps.append(b.arena, .{
         .desc = if (enforcing) "SELinux: label the new system (only when its policy is installed); on failure the system is set permissive" else "SELinux: label the new system (only when its policy is installed)",
         .action = .{ .command = .{ .argv = argv.items } },
@@ -1459,6 +1449,45 @@ fn planSelinux(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, e
         .desc = "SELinux: no setfiles here, ask for a relabel at the first boot",
         .action = .{ .command = .{ .argv = try b.arena.dupe([]const u8, &.{ "touch", target ++ "/.autorelabel" }) } },
         .when = .{ .exists = &policy, .none_of = &setfiles_paths },
+        .soft = true,
+    });
+}
+
+/// The `setfiles` command that labels the new system (its own /proc, /sys, /dev, /run, FAT
+/// file systems and kept partitions other than /home left out; each other mounted file system named).
+fn labelArgv(b: *Builder, esp_mounted: bool, esp_at: []const u8, extra: []const Extra) BuildError![]const []const u8 {
+    // Mount points of the target's own pseudo filesystems and the FAT ESP
+    // (no xattrs there) are not labelled.
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(b.arena, &.{ "setfiles", "-F", "-r", target });
+    const skip = [_][]const u8{ "/proc", "/sys", "/dev", "/run" };
+    for (skip) |d| try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, d }) });
+    if (esp_mounted) try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, esp_at }) });
+    // A kept partition's labels are its owner's business; /home is labelled, so that this system can use it.
+    for (extra) |x| if (x.fat or (x.kept and !std.mem.eql(u8, x.at, "/home"))) try argv.appendSlice(b.arena, &.{ "-e", try b.fmt("{s}{s}", .{ target, x.at }) });
+    try argv.appendSlice(b.arena, &.{ selinux_file_contexts, target });
+    // setfiles stops where another filesystem is mounted, so each one is named. Not the FAT ones (no labels) or the
+    // kept ones left alone above.
+    for (extra) |x| if (!x.fat and !(x.kept and !std.mem.eql(u8, x.at, "/home"))) try argv.appendSlice(b.arena, &.{try b.fmt("{s}{s}", .{ target, x.at })});
+    for (b.datasets) |ds| try argv.appendSlice(b.arena, &.{try b.fmt("{s}{s}", .{ target, ds.at })});
+    return argv.items;
+}
+
+/// Needed by the early label step: the new system's policy, and SELinux active in the live system.
+const early_label_needs = [_][]const u8{ selinux_config, selinux_file_contexts, "/sys/fs/selinux/enforce" };
+
+/// SELinux, before the users are made: when the live system runs SELinux, `chpasswd`, `useradd`,
+/// `userdel` and `groupadd` run confined (passwd_t, useradd_t, groupadd_t) and may only read labelled
+/// files; the copy from the image has no labels, so PAM could not read the new system's /usr/lib/pam.d
+/// or its modules ("pam_chauthtok() failed ... Module is unknown") and the passwords were not set.
+/// The copy is labelled here and again at the end, for the files made in between.
+fn planSelinuxEarly(b: *Builder, a: Answers, esp_mounted: bool, esp_at: []const u8, extra: []const Extra) BuildError!void {
+    if (hasName(a.services_disable, "selinux")) return;
+    if (a.selinux) |m| if (m == .disabled) return;
+    try b.steps.append(b.arena, .{
+        .desc = "SELinux: label the copied system before the users are made (the live system's SELinux lets the user tools read labelled files only)",
+        .action = .{ .command = .{ .argv = try labelArgv(b, esp_mounted, esp_at, extra) } },
+        .when = .{ .exists = &early_label_needs, .any_of = &setfiles_paths },
         .soft = true,
     });
 }
@@ -3172,7 +3201,8 @@ test "target-repositories and dksysconf: conditional, soft, before the initramfs
     const out = try dryRun(arena, r.plan);
     try std.testing.expect(contains(out, "cp -f /etc/dkinstaller/target-repositories /run/dkrescue-install/target/etc/apk/repositories"));
     const sys = std.mem.indexOf(u8, out, "dksysconf --color=never --root /run/dkrescue-install/target run --all").?;
-    try std.testing.expect(sys < std.mem.indexOf(u8, out, "setfiles").?);
+    // The final labelling (an earlier one, before the users, labels only the copy).
+    try std.testing.expect(sys < std.mem.lastIndexOf(u8, out, "setfiles").?);
     try std.testing.expect(sys < std.mem.indexOf(u8, out, "dkinitramfs").?);
     try expectSoft(r.plan, "target-repositories", 1);
     try expectSoft(r.plan, "dksysconf", 1);
@@ -3744,7 +3774,7 @@ test "SELinux: label step is conditional and never fatal; mode is written" {
     try std.testing.expect(contains(out, "setfiles -F -r /run/dkrescue-install/target -e /run/dkrescue-install/target/proc"));
     try std.testing.expect(contains(out, "-e /run/dkrescue-install/target/boot/efi /run/dkrescue-install/target/etc/selinux/targeted/contexts/files/file_contexts /run/dkrescue-install/target"));
     try std.testing.expect(contains(out, "runs only if all of these exist: /run/dkrescue-install/target/etc/selinux/config"));
-    try expectSoft(r.plan, "SELinux", 6);
+    try expectSoft(r.plan, "SELinux", 7);
     try std.testing.expect(contains(out, "touch /run/dkrescue-install/target/.autorelabel"));
     // The policy is loaded by the image's selinux service: linked into boot.d, or a warning when the image lacks it.
     try std.testing.expect(contains(out, "ln -sf /usr/lib/dinit.d/selinux /run/dkrescue-install/target/etc/dinit.d/boot.d/selinux"));
@@ -4504,4 +4534,22 @@ test "the user is made with /proc mounted, and the default files are checked" {
     const umount = std.mem.indexOfPos(u8, out, useradd, "umount /run/dkrescue-install/target/proc\n").?;
     try std.testing.expect(mount < useradd and useradd < umount);
     try std.testing.expect(contains(out, "/run/dkrescue-install/target/etc/skel /run/dkrescue-install/target/home/"));
+}
+
+test "SELinux: the copy is labelled before the users are made, when the live system runs SELinux" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p = try loadFixture(arena, "uefi-services.json");
+    var a = svcAnswers();
+    const out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    const early = std.mem.indexOf(u8, out, "SELinux: label the copied system before the users are made").?;
+    const root_pw = std.mem.indexOf(u8, out, "Set the root password").?;
+    try std.testing.expect(early < root_pw);
+    try std.testing.expect(contains(out, "/sys/fs/selinux/enforce"));
+    // The final label step is still there, for the files made after the early one.
+    try std.testing.expect(std.mem.lastIndexOf(u8, out, "setfiles").? > root_pw);
+    a.selinux = .disabled;
+    const off = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(!contains(off, "setfiles"));
 }
