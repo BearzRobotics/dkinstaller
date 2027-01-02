@@ -67,6 +67,12 @@ when_done = "reboot"
 #at = "/var"
 #format = true
 #fs = "ext4"
+# With "existing" only: at = "swap" makes a partition swap space. format = true runs mkswap; without it the
+# partition must already hold swap space. No fs; options default to "defaults".
+#[[partitions.mount]]
+#device = "nvme0n1p5"
+#at = "swap"
+#format = true
 
 [system]
 hostname = "node01"

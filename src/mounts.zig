@@ -9,15 +9,35 @@ const fs_mod = @import("fs.zig");
 pub const Mount = struct {
     /// Partition, by kernel name or device path; it may be on any disk.
     device: []const u8,
-    /// Where the new system mounts it, e.g. "/home".
+    /// Where the new system mounts it, e.g. "/home"; or `swap` (existing partitions only).
     at: []const u8,
-    /// Off: the partition and what is on it are kept.
+    /// Off: the partition and what is on it are kept. For swap: `mkswap`, else its swap signature is kept.
     format: bool = false,
     /// The new filesystem, when formatting.
     fs: fs_mod.Fs = .ext4,
     /// The fstab options; null: `defaultOptions` of the mount point.
     options: ?[]const u8 = null,
 };
+
+/// The `at` of a partition used as swap space: not mounted, one fstab line `none swap`.
+pub const swap = "swap";
+
+pub fn isSwap(at: []const u8) bool {
+    return std.mem.eql(u8, at, swap);
+}
+
+/// The partition type a partitioning tool gives "Linux swap" (GPT, then MBR as lsblk writes it). It says what the
+/// partition was made for, not that it holds a swap signature (cfdisk writes none).
+pub fn isSwapType(parttype: ?[]const u8) bool {
+    const t = parttype orelse return false;
+    return std.ascii.eqlIgnoreCase(t, "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f") or std.ascii.eqlIgnoreCase(t, "0x82");
+}
+
+/// Why `at` can be neither a mount point nor `swap`, or null.
+pub fn atError(at: []const u8) ?[]const u8 {
+    if (isSwap(at)) return null;
+    return pathError(at);
+}
 
 /// Directories the installed system needs before it mounts what is in fstab (it has no initramfs).
 const needed_early = [_][]const u8{ "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64" };
@@ -112,6 +132,13 @@ test "mount points: what is allowed" {
     for ([_][]const u8{ "/home", "/var", "/var/log", "/boot", "/srv/data", "/mnt/media_1", "/tmp", "/opt" }) |p| try std.testing.expect(pathError(p) == null);
     for ([_][]const u8{ "", "/", "home", "/home/", "//home", "/a/../etc", "/./x", "/my data", "/a\nb", "/etc", "/etc/x", "/usr", "/usr/local", "/lib64", "/proc", "/run/x", "/var/run", "/boot/efi", "/boot/x" }) |p| try std.testing.expect(pathError(p) != null);
     try std.testing.expect(pathError("/usrdata") == null);
+}
+
+test "swap: the word, and the partition types that mean it" {
+    try std.testing.expect(atError("swap") == null and atError("/home") == null and atError("Swap") != null and atError("/swap") == null);
+    try std.testing.expect(pathError("swap") != null);
+    try std.testing.expect(isSwapType("0657FD6D-A4AB-43C4-84E5-0933C84B4F4F") and isSwapType("0x82"));
+    try std.testing.expect(!isSwapType("0fc63daf-8483-4772-8e79-3d69d8477de4") and !isSwapType("0x83") and !isSwapType(null));
 }
 
 test "mount options and what may be kept" {

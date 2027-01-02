@@ -1547,9 +1547,13 @@ fn screenMounts(ui: *Ui, p: Probe, d: *Draft) !bool {
     while (true) {
         var items: std.ArrayList(Item) = .empty;
         try items.append(ui.arena, .{ .label = "Continue", .sub = if (d.mounts.len == 0) "No other mount points." else "Done with mount points." });
-        try items.append(ui.arena, .{ .label = "Add a mount point", .sub = if (existing) "For example /home, /var or /boot, on any disk." else "Use a partition on another drive, for example at /home or /data." });
+        try items.append(ui.arena, .{ .label = "Add a mount point", .sub = if (existing) "For example /home, /var, /boot or swap, on any disk." else "Use a partition on another drive, for example at /home or /data." });
         if (existing and d.root_fs != .zfs) try items.append(ui.arena, .{ .label = "Mount options for /", .detail = d.root_options orelse fs_mod.info(d.root_fs).fstab_options });
-        for (d.mounts) |m| try items.append(ui.arena, .{
+        for (d.mounts) |m| try items.append(ui.arena, if (mounts_mod.isSwap(m.at)) .{
+            .label = ui.fmt("swap  on {s}", .{m.device}),
+            .sub = if (m.format) "FORMAT as swap (mkswap)" else "keep the swap space on it",
+            .sub_attr = if (m.format) warn else dim,
+        } else .{
             .label = ui.fmt("{s}  on {s}", .{ m.at, m.device }),
             .sub = ui.fmt("{s}; options: {s}", .{
                 if (m.format) ui.fmt("FORMAT as {s}", .{fs_mod.info(m.fs).name}) else "keep what is on it",
@@ -1593,7 +1597,8 @@ fn chosenOptions(v: []const u8, at: []const u8, fstype: []const u8) ?[]const u8 
 fn editMount(ui: *Ui, p: Probe, d: *Draft, index: usize) !void {
     const m = d.mounts[index];
     const fstype = if (m.format) "" else fstypeOf(p, m.device);
-    const items = [_]Item{ .{ .label = "Change its mount options" }, .{ .label = "Remove this mount point", .sub = "To change anything else, remove it and add it again." } };
+    // Swap gets the usual options only (an answers file can give others).
+    const items = [_]Item{ .{ .label = "Change its mount options", .enabled = !mounts_mod.isSwap(m.at) }, .{ .label = "Remove this mount point", .sub = "To change anything else, remove it and add it again." } };
     const pick = try menu(ui, ui.fmt("{s} on {s}", .{ m.at, m.device }), "", &items, 0) orelse return;
     var list: std.ArrayList(answers_mod.Mount) = .empty;
     try list.appendSlice(ui.arena, d.mounts);
@@ -1633,11 +1638,16 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     const pick = try menu(ui, "Add a mount point", "Which partition?", items.items, 0) orelse return;
     const c = found.items[pick];
 
-    var at: []const u8 = "";
+    const existing = d.partitioning == .existing;
+    // A partition made as "Linux swap" (cfdisk writes only the type) or holding swap space is most likely meant for that.
+    const looks_swap = existing and (mounts_mod.isSwapType(c.part.parttype) or std.mem.eql(u8, c.part.fstype orelse "", "swap"));
+    var at: []const u8 = if (looks_swap) mounts_mod.swap else "";
     while (true) {
-        at = try input(ui, "Mount point", ui.fmt("Where should {s} be mounted? For example /home.", .{c.part.path}), at, .{ .validate = mounts_mod.pathError }) orelse return;
+        at = try input(ui, "Mount point", ui.fmt("Where should {s} be mounted? For example /home.{s}", .{ c.part.path, if (existing) " Type swap to use it as swap space." else "" }), at, .{ .validate = mounts_mod.atError }) orelse return;
         var why: ?[]const u8 = null;
-        for (d.mounts) |m| if (std.mem.eql(u8, m.at, at)) {
+        if (mounts_mod.isSwap(at)) {
+            if (!existing) why = "Swap can be set up only with existing partitions." else if (c.part.number == 0) why = "A drive without partitions can't be swap: make a partition on it first." else if (isEspType(c.part.parttype)) why = "An EFI System Partition can't be swap.";
+        } else for (d.mounts) |m| if (std.mem.eql(u8, m.at, at)) {
             why = ui.fmt("Another partition is already mounted at {s}.", .{at});
         };
         if (p.live_user.len > 0 and mounts_mod.within(at, ui.fmt("/home/{s}", .{p.live_user}))) why = "That is in the live disc's user's home directory, which is removed. Mount /home instead.";
@@ -1652,6 +1662,8 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
         const w = why orelse break;
         _ = try message(ui, "Mount point", &.{w}, warn, "Enter or Esc: back");
     }
+
+    if (mounts_mod.isSwap(at)) return addSwap(ui, d, c);
 
     const boot = std.mem.eql(u8, at, "/boot");
     const ntfs = mounts_mod.isNtfs(c.part.fstype orelse "");
@@ -1695,6 +1707,21 @@ fn addMount(ui: *Ui, p: Probe, d: *Draft) !void {
     var list: std.ArrayList(answers_mod.Mount) = .empty;
     try list.appendSlice(ui.arena, d.mounts);
     try list.append(ui.arena, mount);
+    std.mem.sort(answers_mod.Mount, list.items, {}, mounts_mod.before);
+    d.mounts = list.items;
+}
+
+/// The rest of `addMount` for swap: keep the swap space that is there, or make it with mkswap. No filesystem or options.
+fn addSwap(ui: *Ui, d: *Draft, c: Candidate) !void {
+    const has_swap = std.mem.eql(u8, c.part.fstype orelse "", "swap");
+    const choices = [_]Item{
+        .{ .label = "Keep the swap space on it", .sub = if (has_swap) "It is used as it is." else "It holds no swap space yet (a partition type alone is not enough).", .enabled = has_swap },
+        .{ .label = "Format it as swap", .sub = "mkswap: everything on it is lost.", .sub_attr = warn },
+    };
+    const how = try menu(ui, ui.fmt("swap on {s}", .{c.part.path}), "", &choices, if (has_swap) 0 else 1) orelse return;
+    var list: std.ArrayList(answers_mod.Mount) = .empty;
+    try list.appendSlice(ui.arena, d.mounts);
+    try list.append(ui.arena, .{ .device = c.part.path, .at = mounts_mod.swap, .format = how == 1 });
     std.mem.sort(answers_mod.Mount, list.items, {}, mounts_mod.before);
     d.mounts = list.items;
 }
@@ -2848,7 +2875,10 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
         if (d.set_bios_boot_type) try lines.append(ui.arena, .{ .text = ui.fmt("{s} will become the BIOS boot partition; its contents are OVERWRITTEN.", .{d.bios_boot.?.path}), .attr = danger });
         if (a.root_options) |o| try lines.append(ui.arena, .{ .text = ui.fmt("Mount options for /: {s}", .{o}) });
     }
-    for (a.mounts) |m| try lines.append(ui.arena, if (m.format)
+    for (a.mounts) |m| try lines.append(ui.arena, if (mounts_mod.isSwap(m.at)) (if (m.format)
+        Line{ .text = ui.fmt("{s} will be FORMATTED as swap space.", .{m.device}), .attr = danger }
+    else
+        Line{ .text = ui.fmt("{s} is NOT BEING FORMATTED; its swap space is used as it is.", .{m.device}) }) else if (m.format)
         .{ .text = ui.fmt("{s} will be FORMATTED ({s}) and mounted at {s}.", .{ m.device, fs_mod.info(m.fs).name, m.at }), .attr = danger }
     else
         .{ .text = ui.fmt("{s} is NOT BEING FORMATTED; it is kept as it is and mounted at {s}.", .{ m.device, m.at }) });
@@ -3570,6 +3600,32 @@ test "the mount points screen: add a formatted /home, set root options, continue
     defer again.screen.deinit(gpa);
     try std.testing.expect(try screenMounts(&again, p, &d));
     try std.testing.expectEqual(@as(usize, 0), d.mounts.len);
+}
+
+test "the mount points screen: a partition cfdisk typed Linux swap is offered as swap and formatted with mkswap" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-sata-fdisk.json");
+    var disk = p.findDisk("sda").?;
+    var parts: std.ArrayList(Partition) = .empty;
+    try parts.appendSlice(arena, disk.partitions);
+    // cfdisk sets the type only: no swap signature, so keeping it is not offered.
+    try parts.append(arena, .{ .name = "sda3", .path = "/dev/sda3", .number = 3, .size = 1 << 30, .parttype = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f" });
+    disk.partitions = parts.items;
+    p.disks = try arena.dupe(Disk, &.{disk});
+    var d: Draft = .{ .disk = disk, .partitioning = .existing, .root = disk.partitions[1], .esp = disk.partitions[0] };
+    // Add; the only free partition; "swap" is filled in; format (preselected); then Continue.
+    const keys = [_]Key{ .down, .enter, .enter, .enter, .enter, .up, .enter };
+    var ui = try testUi(gpa, arena, &keys);
+    defer ui.screen.deinit(gpa);
+    try std.testing.expect(try screenMounts(&ui, p, &d));
+    try std.testing.expectEqual(keys.len, ui.script_i);
+    try std.testing.expectEqual(@as(usize, 1), d.mounts.len);
+    try std.testing.expectEqualStrings("swap", d.mounts[0].at);
+    try std.testing.expectEqualStrings("/dev/sda3", d.mounts[0].device);
+    try std.testing.expect(d.mounts[0].format and d.mounts[0].options == null);
 }
 
 test "another root filesystem drops the options typed for the old one" {

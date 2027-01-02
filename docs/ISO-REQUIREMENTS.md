@@ -100,7 +100,8 @@ checked.)
 **Programs the plan runs (6.3).** All present in the image:
 `lsblk blkid wipefs sfdisk cfdisk mount umount mkfs.ext4 mkfs.vfat
 unsquashfs chpasswd useradd userdel visudo dklilo loadkeys sync cp mv rm ln
-mkdir reboot`. (`cfdisk` is only needed for manual partitioning;
+mkdir reboot`. (`mkswap` (util-linux, `-L` and `-U`) only when a swap partition is formatted, 5.3.5;
+`cfdisk` is only needed for manual partitioning;
 `terminfo` for `linux`, `vt100` and `xterm` is present, which it needs.)
 
 **Options those programs must support:**

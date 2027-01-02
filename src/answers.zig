@@ -8,6 +8,7 @@
 //!                   confirm_erase, when_done
 //!     [partitions]  root, esp, bios_boot, format_esp, set_esp_type, set_bios_boot_type, root_options,
 //!                   and one [[partitions.mount]] (device, at, format, fs, options) per extra mount
+//!                   (at = "swap": swap space, with existing partitions)
 //!     [system]      hostname, domain, root_hash, user, user_hash, user_admin, timezone, keymap,
 //!                   ntp, firewall, selinux
 //!     [[users]]     name, hash, admin: one per further user
@@ -658,12 +659,13 @@ fn parseMounts(arena: Allocator, p: *Parser, t: *const toml.Table) ![]const moun
         try p.only(it, &.{ "device", "at", "format", "fs", "options" }, what);
         var m: mounts_mod.Mount = .{
             .device = try p.str(it, what, "device") orelse return fail(diag, "[[partitions.mount]] needs a device"),
-            .at = try p.str(it, what, "at") orelse return fail(diag, "[[partitions.mount]] needs at = \"/DIRECTORY\""),
+            .at = try p.str(it, what, "at") orelse return fail(diag, "[[partitions.mount]] needs at = \"/DIRECTORY\" or at = \"swap\""),
         };
-        if (mounts_mod.pathError(m.at)) |why| return fail(diag, try std.fmt.allocPrint(arena, "[[partitions.mount]] at: {s}", .{why}));
+        if (mounts_mod.atError(m.at)) |why| return fail(diag, try std.fmt.allocPrint(arena, "[[partitions.mount]] at: {s}", .{why}));
         if (try p.boolean(it, what, "format")) |b| m.format = b;
         if (try p.enumv(fs_mod.Fs, it, what, "fs", "ext4, ext3, ext2, btrfs, xfs or zfs")) |f| {
             if (!m.format) return fail(diag, "[[partitions.mount]] fs is only used with format = true");
+            if (mounts_mod.isSwap(m.at)) return fail(diag, "[[partitions.mount]] fs is not used with at = \"swap\" (format = true runs mkswap)");
             m.fs = f;
         }
         m.options = try p.str(it, what, "options");
@@ -783,7 +785,13 @@ test "extra mounts and the firmware choice in an answers file" {
     try std.testing.expectEqualStrings("noatime", a.root_options.?);
     try std.testing.expectEqual(@as(usize, 2), a.mounts.len);
     try std.testing.expect(!a.mounts[0].format and a.mounts[1].format and a.mounts[1].fs == .btrfs);
+    // Swap: at = "swap", kept or made with mkswap; any number of them.
+    const sw = try parse(arena, head ++ "[[partitions.mount]]\ndevice = \"sda3\"\nat = \"swap\"\nformat = true\n[[partitions.mount]]\ndevice = \"sdb3\"\nat = \"swap\"\n", &diag);
+    try std.testing.expectEqual(@as(usize, 2), sw.mounts.len);
+    try std.testing.expect(std.mem.eql(u8, sw.mounts[0].at, "swap") and sw.mounts[0].format and !sw.mounts[1].format);
     for ([_][]const u8{
+        "[[partitions.mount]]\ndevice = \"sda3\"\nat = \"swap\"\nformat = true\nfs = \"ext4\"\n",
+        "[[partitions.mount]]\ndevice = \"sda3\"\nat = \"SWAP\"\n",
         "[[partitions.mount]]\ndevice = \"sdb1\"\n",
         "[[partitions.mount]]\ndevice = \"sdb1\"\nat = \"/etc\"\n",
         "[[partitions.mount]]\ndevice = \"sdb1\"\nat = \"/a\"\nfs = \"ext4\"\n",

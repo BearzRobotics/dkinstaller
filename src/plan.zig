@@ -305,6 +305,8 @@ const PlannedMount = struct {
     new_table: ?[]const u8 = null,
     /// NTFS: only written to fstab. The install does not mount it (a hibernated Windows would stop it).
     fstab_only: bool = false,
+    /// Swap space (also `fstab_only`): no directory, no mount, nothing copied or labelled there.
+    swap: bool = false,
 };
 
 fn formatMount(b: *Builder, x: PlannedMount) !void {
@@ -314,6 +316,7 @@ fn formatMount(b: *Builder, x: PlannedMount) !void {
         try b.cmdStdin(try b.fmt("Put one partition on {s}", .{drive}), &.{ "sfdisk", "--wipe-partitions", "always", drive }, try b.fmt("label: gpt\ntype={s}\n", .{files.guid_linux}), false);
         try waitForDevices(b);
     }
+    if (x.swap) return b.cmd(try b.fmt("Make swap space on {s}", .{x.mount.dev}), argv);
     try b.cmd(try b.fmt("Format {s} for {s} ({s})", .{ x.mount.dev, x.mount.at, x.fstab.fstype }), argv);
 }
 
@@ -335,7 +338,8 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
     std.mem.sort(mounts_mod.Mount, sorted, {}, mounts_mod.before);
     var out: std.ArrayList(PlannedMount) = .empty;
     for (sorted) |m| {
-        if (mounts_mod.pathError(m.at)) |why| return b.refuse("mount point {s}: {s}", .{ m.at, why });
+        if (mounts_mod.atError(m.at)) |why| return b.refuse("mount point {s}: {s}", .{ m.at, why });
+        const swap = mounts_mod.isSwap(m.at);
         // The live user's directory is removed with its contents, and `useradd` leaves a directory that is already
         // there as it is: without the skeleton files and, when the installer made it, owned by root.
         if (p.live_user.len > 0 and mounts_mod.within(m.at, try b.fmt("/home/{s}", .{p.live_user})))
@@ -359,11 +363,12 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
         for (taken) |t| if (t) |used| if (std.mem.eql(u8, used, q.path)) return b.refuse("{s} (for {s}) is already the root, the ESP or the BIOS boot partition", .{ q.path, m.at });
         for (out.items) |o| {
             if (std.mem.eql(u8, o.mount.dev, q.path) or (o.new_table != null and std.mem.eql(u8, o.new_table.?, q.path))) return b.refuse("{s} is given two mount points", .{q.path});
-            if (std.mem.eql(u8, o.mount.at, m.at)) return b.refuse("two partitions are mounted at {s}", .{m.at});
+            if (!swap and std.mem.eql(u8, o.mount.at, m.at)) return b.refuse("two partitions are mounted at {s}", .{m.at});
         }
         const same_disk = std.mem.eql(u8, on.path, target_disk.path);
         const whole = q.number == 0;
         if (whole and same_disk) return b.refuse("{s} (for {s}) is the disk being installed to", .{ q.path, m.at });
+        if (whole and swap) return b.refuse("{s} is a drive without partitions: make a partition on it for swap first", .{q.path});
         const boot = std.mem.eql(u8, m.at, "/boot");
         if (boot) {
             if (a.bootloader == .@"systemd-boot") return b.refuse("with systemd-boot, /boot is the EFI System Partition: no other partition can be mounted there", .{});
@@ -379,7 +384,19 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
         var format: ?[]const []const u8 = null;
         var dev = q.path;
         var ntfs = false;
-        if (m.format) {
+        if (swap) {
+            if (isEspType(q.parttype) or isBiosBootType(q.parttype)) return b.refuse("{s} is an EFI System or BIOS boot partition; it can't be swap", .{q.path});
+            var uuid: []const u8 = undefined;
+            if (m.format) {
+                uuid = try extraUuid(arena, ids, dev);
+                format = try arena.dupe([]const u8, &.{ "mkswap", "-L", "swap", "-U", uuid, dev });
+            } else {
+                // Kept: it must already be swap space (cfdisk's "Linux swap" type alone writes no signature).
+                if (!std.mem.eql(u8, q.fstype orelse "", "swap")) return b.refuse("{s} holds {s}, not swap space: format it to use it as swap (mkswap)", .{ q.path, q.fstype orelse "nothing" });
+                uuid = q.uuid orelse return b.refuse("{s} (for swap) has no UUID", .{q.path});
+            }
+            entry = .{ .uuid = uuid, .at = "none", .fstype = "swap", .options = options orelse "defaults", .pass = 0 };
+        } else if (m.format) {
             if (whole) dev = try files.partitionPath(arena, on.name, 1);
             if (isEspType(q.parttype) or isBiosBootType(q.parttype)) return b.refuse("{s} is an EFI System or BIOS boot partition; it is not formatted for {s}", .{ q.path, m.at });
             const check: fs_mod.BootCheck = .{ .readable = !boot or bl_mod.canReadRoot(a.bootloader, m.fs), .loader = bl_mod.info(a.bootloader).name };
@@ -413,7 +430,8 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
             .format = format,
             .number = if (same_disk) q.number else null,
             .new_table = if (whole and m.format) q.path else null,
-            .fstab_only = ntfs,
+            .fstab_only = ntfs or swap,
+            .swap = swap,
         });
     }
     return out.items;
@@ -789,6 +807,8 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     if (a.partitioning != .existing and a.mounts.len > 0) {
         for (a.mounts) |m| {
             if (std.mem.eql(u8, m.at, "/boot")) return b.refuse("/boot can be put on a chosen partition only with existing partitions", .{});
+            // A layout the installer makes has no swap partition (SPEC.md 5.3.1): the new system uses zram.
+            if (mounts_mod.isSwap(m.at)) return b.refuse("{s}: swap can be set up only with existing partitions", .{m.device});
             const q = disk.findVolume(m.device) orelse if (std.mem.eql(u8, m.device, disk.path) or std.mem.eql(u8, m.device, disk.name))
                 return b.refuse("{s} (for {s}) is the disk being installed to", .{ m.device, m.at })
             else
@@ -880,13 +900,15 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     for (layout.extra) |x| if (std.mem.eql(u8, x.mount.at, "/var"))
         try b.cmd("Create /var/log on the root, under the separate /var", &.{ "mkdir", "-p", target ++ "/var/log" });
     for (layout.extra) |x| {
+        // The drive itself, when all of it is taken: that is the name to confirm.
+        if (x.format != null and x.number == null) try other_formats.append(arena, x.new_table orelse x.mount.dev);
+        // Swap has no directory and is never mounted; the new system turns it on from fstab.
+        if (x.swap) continue;
         const at = try b.fmt("{s}{s}", .{ target, x.mount.at });
         try b.cmd(try b.fmt("Create {s}", .{x.mount.at}), &.{ "mkdir", "-p", at });
         if (x.fstab_only) continue;
         try mountCmd(b, try b.fmt("Mount {s}", .{x.mount.at}), x.mount.dev, at, x.mount.options);
         try extra.append(arena, x.mount);
-        // The drive itself, when all of it is taken: that is the name to confirm.
-        if (x.format != null and x.number == null) try other_formats.append(arena, x.new_table orelse x.mount.dev);
     }
     b.mounts = extra.items;
     b.other_formats = other_formats.items;
@@ -965,7 +987,7 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try planUser(b, a.user, a.user_pw, a.user_admin, kept_home);
     for (a.extra_users) |u| try planUser(b, u.name, u.pw, u.admin, kept_home);
     // A new filesystem belongs to root. A data drive is given to the first user; a kept one is left as it is.
-    for (layout.extra) |x| if (x.format != null and !mounts_mod.systemMount(x.mount.at))
+    for (layout.extra) |x| if (x.format != null and !x.swap and !mounts_mod.systemMount(x.mount.at))
         try b.cmd(try b.fmt("Give {s} to {s}", .{ x.mount.at, a.user }), &.{ "chroot", target, "chown", a.user, x.mount.at });
     try b.cmd("Unmount /proc again", &.{ "umount", target ++ "/proc" });
     // The image logs the live user in on tty1 by itself (`agetty --autologin <user>` in /etc/dinit.d/tty1). In the new
@@ -3142,6 +3164,64 @@ test "extra mounts that are refused" {
             return e;
         };
     }
+}
+
+test "swap on existing partitions: made with mkswap or kept, one fstab line each, never mounted, copied or labelled" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try twoDisks(arena);
+    // A second disk with swap space already on it, as cfdisk's "Linux swap" and mkswap leave it.
+    const disks = try arena.dupe(Disk, p.disks);
+    var parts: std.ArrayList(Partition) = .empty;
+    try parts.appendSlice(arena, disks[1].partitions);
+    try parts.append(arena, .{ .name = "sdb4", .path = "/dev/sdb4", .number = 4, .size = 4096 * MiB, .fstype = "swap", .uuid = "kept-swap-uuid", .parttype = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f" });
+    disks[1].partitions = parts.items;
+    p.disks = disks;
+
+    const made = try build(arena, p, mountAnswers(&.{.{ .device = "sda3", .at = "swap", .format = true }}), test_ids);
+    const out = try dryRun(arena, made.plan);
+    const uuid = try extraUuid(arena, test_ids, "/dev/sda3");
+    const mkswap = std.mem.indexOf(u8, out, try std.fmt.allocPrint(arena, "mkswap -L swap -U {s} /dev/sda3\n", .{uuid})).?;
+    try std.testing.expect(mkswap < std.mem.indexOf(u8, out, "unsquashfs").?);
+    try std.testing.expect(contains(out, try std.fmt.allocPrint(arena, "UUID={s}  none  swap  defaults  0 0\n", .{uuid})));
+    try std.testing.expect(!contains(out, "target/swap") and !contains(out, "mount /dev/sda3") and !contains(out, "-excludes"));
+    try std.testing.expectEqual(@as(usize, 0), made.plan.mounts.len);
+    try std.testing.expectEqual(@as(usize, 0), made.plan.other_formats.len);
+    try std.testing.expect(hasName(made.plan.programs, "mkswap"));
+
+    // Kept: its own UUID, no mkswap. Any number of swap partitions, beside ordinary mounts.
+    const kept = try build(arena, p, mountAnswers(&.{ .{ .device = "sdb4", .at = "swap" }, .{ .device = "sdb2", .at = "swap", .format = true }, .{ .device = "sdb1", .at = "/home" } }), test_ids);
+    const k = try dryRun(arena, kept.plan);
+    try std.testing.expect(contains(k, "UUID=kept-swap-uuid  none  swap  defaults  0 0\n"));
+    try std.testing.expect(!contains(k, "/dev/sdb4"));
+    try std.testing.expect(contains(k, "mkswap -L swap -U ") and contains(k, " /dev/sdb2\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, k, "mkswap"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, k, "  none  swap  defaults  0 0\n"));
+    // A formatted swap on another disk is named for the confirmation like any other; the kept /home is mounted.
+    try std.testing.expectEqual(@as(usize, 1), kept.plan.other_formats.len);
+    try std.testing.expectEqualStrings("/dev/sdb2", kept.plan.other_formats[0]);
+    try std.testing.expectEqual(@as(usize, 1), kept.plan.mounts.len);
+
+    const cases = [_]struct { m: []const mounts_mod.Mount, why: []const u8 }{
+        .{ .m = &.{.{ .device = "sda2", .at = "swap", .format = true }}, .why = "already the root" },
+        .{ .m = &.{.{ .device = "sda1", .at = "swap", .format = true }}, .why = "already the root, the ESP" },
+        .{ .m = &.{.{ .device = "sdb2", .at = "swap" }}, .why = "not swap space: format it" },
+        .{ .m = &.{.{ .device = "sdb1", .at = "swap" }}, .why = "holds ext4, not swap space" },
+        .{ .m = &.{ .{ .device = "sdb4", .at = "swap" }, .{ .device = "/dev/sdb4", .at = "swap" } }, .why = "two mount points" },
+    };
+    for (cases) |c| {
+        const r = try build(arena, p, mountAnswers(c.m), test_ids);
+        std.testing.expect(r == .refused and contains(r.refused, c.why)) catch |e| {
+            std.debug.print("wanted '{s}', got {s}\n", .{ c.why, if (r == .refused) r.refused else "a plan" });
+            return e;
+        };
+    }
+    // The installer's own layouts make no swap (SPEC.md 5.3.1), also not on another drive beside them.
+    var auto = testAnswers("sda", .auto);
+    auto.mounts = &.{.{ .device = "sdb4", .at = "swap" }};
+    const r = try build(arena, p, auto, test_ids);
+    try std.testing.expect(r == .refused and contains(r.refused, "only with existing partitions"));
 }
 
 test "existing partitions on BIOS/MBR installs without an ESP" {

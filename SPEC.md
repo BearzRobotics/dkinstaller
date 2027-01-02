@@ -184,7 +184,8 @@ Partition 1 is created on **both** firmware types: it's where dklilo's
 stage 2 lives on BIOS machines, and it costs 1 MiB. Partition 2 is likewise
 created on both, so a disk installed on one kind of machine also boots on
 the other once the matching dklilo half is installed. Partitions are
-aligned to 1 MiB. No swap partition is made.
+aligned to 1 MiB. No swap partition is made (the installed system has zram swap); a
+swap partition can be used with existing partitions (5.3.5).
 
 The layout is written with one `sfdisk` script, after `wipefs -a` on the
 disk. The script is shown in the summary (5.5).
@@ -328,6 +329,17 @@ beforehand. Answers file: `[partitions] root_options` and
 - Refused: `/etc`, `/usr`, `/bin`, `/sbin`, `/lib*` (needed before `fstab` is
   mounted, with no initramfs), `/proc`, `/sys`, `/dev`, `/run`, anything under
   `/boot`, and formatting an EFI System or BIOS boot partition.
+- **Swap** (existing partitions only; since 0.0.9): `swap` typed instead of a
+  mount point (`at = "swap"` in the answers file) makes a partition, on any disk,
+  swap space. It is filled in for a partition typed "Linux swap" (GPT
+  `0657FD6D-A4AB-43C4-84E5-0933C84B4F4F`, MBR `0x82`) or holding swap space.
+  Formatted, it gets `mkswap -L swap -U <uuid>` (`mkswap` is then needed on the
+  live disc); kept, it must already hold swap space (cfdisk's type alone writes
+  none) and its UUID is used. Each gets the line `UUID=<uuid>  none  swap
+  defaults  0 0` (options may be given in the answers file), and is not
+  mounted, copied to, left out of the copy or labelled. Any number may be used.
+  Not the root, ESP or BIOS boot partition, not a drive without partitions, and
+  not beside a layout the installer makes (5.3.1).
 - `/boot` must be on the target disk, at least 256 MiB, on a filesystem the
   boot loader reads; not with systemd-boot, whose `/boot` is the ESP. With
   dklilo its kernel paths are relative to that partition, and `install-bios`
