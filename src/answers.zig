@@ -13,8 +13,8 @@
 //!                   ntp, firewall, selinux
 //!     [[users]]     name, hash, admin: one per further user
 //!     [services]    enable = ["name"], disable = ["name"]
-//!     [ssh]         enable, root_login, password_auth, authorized_key, generate_key,
-//!                   allow_lockout
+//!     [ssh]         enable, root_login, password_auth, authorized_keys = [..], generate_key,
+//!                   key_backup, allow_lockout (authorized_key, one key, is still read)
 //!     [network]     mode, copy, dns = [..], search, wifi_ssid, wifi_psk, wifi_hidden,
 //!                   and one [[network.iface]] (name, kind, address, gateway) per interface
 //!     [packages]    install = ["name"], keep_repo, trust_medium_key,
@@ -185,10 +185,13 @@ pub const Ssh = struct {
     enable: ?bool = null,
     root_login: RootLogin = .no,
     password_auth: bool = true,
-    /// A public key line for the new user's authorized_keys.
-    authorized_key: ?[]const u8 = null,
+    /// Public key lines for the new user's authorized_keys, one per line, no two the same key.
+    authorized_keys: []const []const u8 = &.{},
     /// Generate an ed25519 pair for the user and authorize it.
     generate_key: bool = false,
+    /// A directory on the live system (a mounted stick) the generated pair is copied to, after it is made. A
+    /// copy that fails is a warning: the install goes on, and the pair is still in the user's ~/.ssh.
+    key_backup: ?[]const u8 = null,
     /// Accept `password_auth = false` with no key (locks everyone out of ssh).
     allow_lockout: bool = false,
 };
@@ -203,6 +206,53 @@ pub fn validPubKey(k: []const u8) bool {
     if (!(std.mem.startsWith(u8, kind, "ssh-") or std.mem.startsWith(u8, kind, "ecdsa-") or std.mem.startsWith(u8, kind, "sk-"))) return false;
     for (body) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '/' and c != '=') return false;
     return body.len >= 16;
+}
+
+/// Two key lines are the same key when their type and base64 are: the comment does not count.
+pub fn sameKey(a: []const u8, b: []const u8) bool {
+    var ia = std.mem.tokenizeAny(u8, a, " \t");
+    var ib = std.mem.tokenizeAny(u8, b, " \t");
+    for (0..2) |_| {
+        const x = ia.next() orelse return false;
+        const y = ib.next() orelse return false;
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
+
+/// Appends `key` (trimmed) unless the list already has the same key. True when it was added.
+pub fn addKey(arena: Allocator, list: *std.ArrayList([]const u8), key: []const u8) Allocator.Error!bool {
+    const k = std.mem.trim(u8, key, " \t");
+    for (list.items) |have| if (sameKey(have, k)) return false;
+    try list.append(arena, k);
+    return true;
+}
+
+/// The public key lines of a key file (a `.pub` file may hold several, as an authorized_keys file does): blank
+/// lines, comments and lines that are not a plain OpenSSH key (an authorized_keys line with options) are skipped.
+/// The slices point into `text`.
+pub fn pubKeyLines(arena: Allocator, text: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const l = std.mem.trim(u8, raw, " \t\r");
+        if (l.len == 0 or l[0] == '#' or !validPubKey(l)) continue;
+        try out.append(arena, l);
+    }
+    return out.items;
+}
+
+/// An absolute path with no control characters and no `..`, for the generated key's backup folder.
+pub fn validBackupDir(d: []const u8) bool {
+    if (d.len < 2 or d[0] != '/' or d.len > 1024) return false;
+    for (d) |c| if (c < 0x20 or c == 0x7f) return false;
+    var it = std.mem.tokenizeScalar(u8, d, '/');
+    while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
+    return true;
+}
+
+fn validPubKeyTrimmed(k: []const u8) bool {
+    return validPubKey(std.mem.trim(u8, k, " \t"));
 }
 
 /// Everything the user decides.
@@ -548,16 +598,25 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) !Answers {
     }
 
     if (try p.section(root, "ssh")) |t| {
-        try p.only(t, &.{ "enable", "root_login", "password_auth", "authorized_key", "generate_key", "allow_lockout" }, "ssh");
+        try p.only(t, &.{ "enable", "root_login", "password_auth", "authorized_keys", "authorized_key", "generate_key", "key_backup", "allow_lockout" }, "ssh");
         var s: Ssh = .{};
         s.enable = try p.boolean(t, "ssh", "enable");
         if (try p.enumv(RootLogin, t, "ssh", "root_login", "no, prohibit-password or yes")) |v| s.root_login = v;
         if (try p.boolean(t, "ssh", "password_auth")) |v| s.password_auth = v;
+        var keys: std.ArrayList([]const u8) = .empty;
+        // The single key of older answers files is still read; with the list too, both count.
         if (try p.str(t, "ssh", "authorized_key")) |v| {
-            if (!validPubKey(v)) return fail(diag, "authorized_key is not an OpenSSH public key line");
-            s.authorized_key = v;
+            if (!validPubKey(std.mem.trim(u8, v, " \t"))) return fail(diag, "authorized_key is not an OpenSSH public key line");
+            _ = try addKey(arena, &keys, v);
         }
+        for (try p.strings(t, "ssh", "authorized_keys", validPubKeyTrimmed, "not an OpenSSH public key line")) |v| _ = try addKey(arena, &keys, v);
+        s.authorized_keys = keys.items;
         if (try p.boolean(t, "ssh", "generate_key")) |v| s.generate_key = v;
+        if (try p.str(t, "ssh", "key_backup")) |v| {
+            if (!s.generate_key) return fail(diag, "[ssh] key_backup goes with generate_key = true");
+            if (!validBackupDir(v)) return fail(diag, "[ssh] key_backup must be an absolute directory path");
+            s.key_backup = v;
+        }
         if (try p.boolean(t, "ssh", "allow_lockout")) |v| s.allow_lockout = v;
         a.ssh = s;
     }
@@ -960,9 +1019,61 @@ test "parse services, ssh and the optional system keys" {
     try std.testing.expectEqual(@as(usize, 2), a.services_disable.len);
     try std.testing.expectEqual(RootLogin.@"prohibit-password", a.ssh.?.root_login);
     try std.testing.expect(!a.ssh.?.password_auth);
-    try std.testing.expect(a.ssh.?.authorized_key != null);
+    // The old single-key field is still read.
+    try std.testing.expectEqual(@as(usize, 1), a.ssh.?.authorized_keys.len);
     try std.testing.expect(!validPubKey("ssh-rsa"));
     try std.testing.expect(!validPubKey("hello world AAAAAAAAAAAAAAAAAAAA"));
+}
+
+test "several authorized keys: list, old single field, duplicates" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var diag: Diag = .{};
+    const head = "[install]\ndisk = \"sda\"\npartitioning = \"auto\"\n[system]\nroot_hash = \"$6$salt$roothash\"\nuser = \"u\"\nuser_hash = \"$6$salt$userhash\"\n[ssh]\n";
+    const k1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl one@host";
+    const k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB2bU3v9w8Yk7mN0pQ1rS2tU3vW4xY5zA6bC7dE8fG9h two@host";
+    // The list, and the same key as k1 with another comment in the old field: it counts once.
+    const a = try parse(arena, head ++ "authorized_key = \"" ++ k1 ++ "\"\nauthorized_keys = [\"" ++ k2 ++ "\", \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl again\"]\n", &diag);
+    const keys = a.ssh.?.authorized_keys;
+    try std.testing.expectEqual(@as(usize, 2), keys.len);
+    try std.testing.expectEqualStrings(k1, keys[0]);
+    try std.testing.expectEqualStrings(k2, keys[1]);
+    // The old field alone.
+    const old = try parse(arena, head ++ "authorized_key = \"" ++ k2 ++ "\"\n", &diag);
+    try std.testing.expectEqualStrings(k2, old.ssh.?.authorized_keys[0]);
+    try std.testing.expectError(error.BadAnswers, parse(arena, head ++ "authorized_keys = [\"ssh-ed25519 short\"]\n", &diag));
+    try std.testing.expectError(error.BadAnswers, parse(arena, head ++ "authorized_keys = \"" ++ k1 ++ "\"\n", &diag));
+    // A backup folder for a generated key: only with generate_key, and an absolute path.
+    const g = try parse(arena, head ++ "generate_key = true\nkey_backup = \"/run/live/host/sdb1/keys\"\n", &diag);
+    try std.testing.expectEqualStrings("/run/live/host/sdb1/keys", g.ssh.?.key_backup.?);
+    try std.testing.expectError(error.BadAnswers, parse(arena, head ++ "key_backup = \"/run/live/host/sdb1\"\n", &diag));
+    try std.testing.expectError(error.BadAnswers, parse(arena, head ++ "generate_key = true\nkey_backup = \"keys\"\n", &diag));
+    try std.testing.expectError(error.BadAnswers, parse(arena, head ++ "generate_key = true\nkey_backup = \"/media/../etc\"\n", &diag));
+}
+
+test "key lines in a key file, and what makes two keys the same" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const text =
+        \\# my keys
+        \\ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl laptop
+        \\
+        \\from="10.0.0.1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB2bU3v9w8Yk7mN0pQ1rS2tU3vW4xY5zA6bC7dE8fG9h restricted
+        \\  ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 desktop  
+        \\ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl laptop again
+        \\not a key
+    ;
+    const lines = try pubKeyLines(arena, text);
+    try std.testing.expectEqual(@as(usize, 3), lines.len);
+    try std.testing.expectEqualStrings("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 desktop", lines[1]);
+    try std.testing.expect(sameKey(lines[0], lines[2]) and !sameKey(lines[0], lines[1]));
+    var list: std.ArrayList([]const u8) = .empty;
+    for (lines) |l| _ = try addKey(arena, &list, l);
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+    try std.testing.expect(sameKey("ssh-rsa  AAAAB3NzaC1yc2EAAAADAQABAAABAQC7", lines[1]));
+    try std.testing.expect(!sameKey("ssh-rsa", "ssh-rsa"));
 }
 
 test "network validators and section" {

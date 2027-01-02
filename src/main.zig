@@ -585,7 +585,8 @@ fn mountAndDiscover(arena: std.mem.Allocator, io: Io, err: *Io.Writer) !?dk.auto
     const cands = try dk.probe.repoCandidates(arena, p, "");
     Io.Dir.cwd().createDirPath(io, dk.auto.mount_point) catch {};
     for (cands) |c| {
-        const r = std.process.run(arena, io, .{ .argv = &.{ "mount", "-o", dk.auto.mountOptions(c.fstype), c.path, dk.auto.mount_point } }) catch continue;
+        const argv = try dk.probe.mediumMountArgv(arena, c.fstype, dk.auto.mountOptions(c.fstype), c.path, dk.auto.mount_point);
+        const r = std.process.run(arena, io, .{ .argv = argv }) catch continue;
         if (!r.term.success()) continue;
         const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dk.auto.mount_point, dk.auto.removable_file });
         Io.Dir.cwd().access(io, path, .{}) catch {

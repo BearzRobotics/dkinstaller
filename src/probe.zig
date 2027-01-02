@@ -357,7 +357,6 @@ const core_services = [_][]const u8{ "boot", "udevd", "udev-trigger", "udev-sett
 /// Good to have, so they start ticked, but nothing breaks without them: switching one off asks first.
 const recommended_services = [_][]const u8{ "rootfscheck", "auxfscheck", "fsck", "syslogd", "hwclock", "dbus", "seatd", "dbus-prepare", "sshd-keys" };
 
-
 fn inList(list: []const []const u8, name: []const u8) bool {
     for (list) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
@@ -733,7 +732,7 @@ test "an older dinit-services starts tty1 from boot: it stays on and cannot be s
     var svcs = [_]Service{ .{ .name = "tty1" }, .{ .name = "tty2" } };
     markLegacyTty1(&svcs, "type = internal\ndepends-ms: tty1\nwaits-for.d: boot.d\n");
     try std.testing.expect(svcs[0].enabled and svcs[0].core and !svcs[1].enabled and !svcs[1].core);
-    var newer = [_]Service{ .{ .name = "tty1" } };
+    var newer = [_]Service{.{ .name = "tty1" }};
     markLegacyTty1(&newer, "type = internal\nwaits-for.d: boot.d\n");
     try std.testing.expect(!newer[0].enabled and !newer[0].core);
 }
@@ -967,30 +966,52 @@ pub fn findRepo(arena: Allocator, io: Io, explicit: ?[]const u8, arch: []const u
     return null;
 }
 
-/// Where public key files are looked for (mounted media, one level of
-/// sub-directories too: /media/<label>/).
-pub const key_roots = [_][]const u8{ "/mnt/cdrom", "/mnt/dkinstall-keys", "/mnt/repo", "/mnt/usb", "/media", "/run/media" };
+/// Where the key screen mounts removable media it looks at by itself, one directory per device.
+pub const key_auto_root = "/run/dkinstall-keys";
 
-/// `*.pub` files directly in `roots` and one directory below them.
+/// Where public key files are looked for: mounted media, at the root and one level of sub-directories down
+/// (/media/<label>/, /run/live/host/<device>/, where the live initramfs mounts the stick a Ventoy-booted .iso is on).
+pub const key_roots = [_][]const u8{ "/mnt/cdrom", "/mnt/dkinstall-keys", "/mnt/repo", "/mnt/usb", "/media", "/run/media", "/run/live/host", key_auto_root };
+
+/// A key file: `*.pub`, or in a `keys/` directory also `authorized_keys`.
+fn isKeyFile(name: []const u8, in_keys_dir: bool) bool {
+    return std.mem.endsWith(u8, name, ".pub") or (in_keys_dir and std.mem.eql(u8, name, "authorized_keys"));
+}
+
+/// Adds the key files directly in `dir` to `out`.
+fn keyFilesIn(arena: Allocator, io: Io, dir: []const u8, in_keys_dir: bool, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    var d = Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return;
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| {
+        if (!isKeyFile(e.name, in_keys_dir)) continue;
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, e.name });
+        // A link to a file counts; a directory named *.pub does not.
+        const file = e.kind == .file or (e.kind == .sym_link and isFilePath(io, path));
+        if (file) try out.append(arena, path);
+    }
+}
+
+pub fn isFilePath(io: Io, path: []const u8) bool {
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return st.kind == .file;
+}
+
+/// The key files on the media under `roots`. A medium is a root itself or a directory in one (a mount point);
+/// its keys are the `*.pub` files at its top and in a `keys/` directory there. Sorted.
 pub fn findPubFiles(arena: Allocator, io: Io, roots: []const []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (roots) |root| {
         var d = Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch continue;
         defer d.close(io);
+        try keyFilesIn(arena, io, root, false, &out);
+        try keyFilesIn(arena, io, try std.fmt.allocPrint(arena, "{s}/keys", .{root}), true, &out);
         var it = d.iterate();
         while (it.next(io) catch null) |e| {
+            if (e.kind != .directory or std.mem.eql(u8, e.name, "keys")) continue;
             const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, e.name });
-            if (e.kind == .file and std.mem.endsWith(u8, e.name, ".pub")) {
-                try out.append(arena, path);
-            } else if (e.kind == .directory) {
-                var sub = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch continue;
-                defer sub.close(io);
-                var it2 = sub.iterate();
-                while (it2.next(io) catch null) |e2| {
-                    if (e2.kind == .file and std.mem.endsWith(u8, e2.name, ".pub"))
-                        try out.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ path, e2.name }));
-                }
-            }
+            try keyFilesIn(arena, io, path, false, &out);
+            try keyFilesIn(arena, io, try std.fmt.allocPrint(arena, "{s}/keys", .{path}), true, &out);
         }
     }
     std.mem.sort([]const u8, out.items, {}, struct {
@@ -1001,14 +1022,28 @@ pub fn findPubFiles(arena: Allocator, io: Io, roots: []const []const u8) Allocat
     return out.items;
 }
 
-/// The first public key line in a key file (skips blanks and comments).
-pub fn firstKeyLine(text: []const u8) ?[]const u8 {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw| {
-        const l = std.mem.trim(u8, raw, " \t\r");
-        if (l.len > 0 and l[0] != '#') return l;
-    }
-    return null;
+/// Whether a medium mounted at `dir` has key files (at its top or in keys/).
+pub fn hasKeyFiles(arena: Allocator, io: Io, dir: []const u8) Allocator.Error!bool {
+    var out: std.ArrayList([]const u8) = .empty;
+    try keyFilesIn(arena, io, dir, false, &out);
+    try keyFilesIn(arena, io, try std.fmt.allocPrint(arena, "{s}/keys", .{dir}), true, &out);
+    return out.items.len > 0;
+}
+
+/// The `mount` command for a medium: NTFS with the kernel's ntfs3 driver (as the live initramfs mounts the Ventoy
+/// stick), everything else as `mount` finds it. `options` starts with "ro" or "rw".
+pub fn mediumMountArgv(arena: Allocator, fstype: ?[]const u8, options: []const u8, dev: []const u8, mp: []const u8) Allocator.Error![]const []const u8 {
+    const ntfs = if (fstype) |f| std.mem.eql(u8, f, "ntfs") else false;
+    if (ntfs) return arena.dupe([]const u8, &.{ "mount", "-t", "ntfs3", "-o", options, dev, mp });
+    return arena.dupe([]const u8, &.{ "mount", "-o", options, dev, mp });
+}
+
+/// A candidate on a drive that is plugged in and taken out (USB, an SD card, a disc), which the key screen may
+/// mount by itself to look for keys. Internal drives are mounted only when the user asks.
+pub fn removableTransport(t: ?[]const u8, kind: []const u8) bool {
+    if (std.mem.eql(u8, kind, "rom")) return true;
+    const tr = t orelse return false;
+    return std.mem.eql(u8, tr, "usb") or std.mem.eql(u8, tr, "mmc");
 }
 
 /// A block device that might hold a repository: not the target disk, not the
@@ -1018,11 +1053,15 @@ pub const RepoCandidate = struct {
     fstype: []const u8,
     label: ?[]const u8,
     size: u64,
+    /// Of the drive it is on: "usb", "nvme", ...
+    transport: ?[]const u8 = null,
+    /// lsblk TYPE of that drive ("disk", "rom").
+    kind: []const u8 = "disk",
 };
 
 fn mediumFs(fs: ?[]const u8) bool {
     const f = fs orelse return false;
-    for ([_][]const u8{ "iso9660", "vfat", "ext4", "exfat" }) |m| if (std.mem.eql(u8, f, m)) return true;
+    for ([_][]const u8{ "iso9660", "vfat", "ext4", "exfat", "ntfs" }) |m| if (std.mem.eql(u8, f, m)) return true;
     return false;
 }
 
@@ -1033,11 +1072,11 @@ pub fn repoCandidates(arena: Allocator, p: Probe, target_disk: []const u8) Alloc
         if (std.mem.eql(u8, d.name, target_disk) or std.mem.eql(u8, d.path, target_disk)) continue;
         if (std.mem.startsWith(u8, d.name, "zram") or std.mem.startsWith(u8, d.name, "ram") or std.mem.startsWith(u8, d.name, "loop")) continue;
         if (p.holdsLiveMedium(d)) continue;
-        if (!d.mounted and mediumFs(d.fstype)) try out.append(arena, .{ .path = d.path, .fstype = d.fstype.?, .label = d.label, .size = d.size });
+        if (!d.mounted and mediumFs(d.fstype)) try out.append(arena, .{ .path = d.path, .fstype = d.fstype.?, .label = d.label, .size = d.size, .transport = d.transport, .kind = d.kind });
         for (d.partitions) |q| {
             if (q.mounted or !mediumFs(q.fstype)) continue;
             if (p.live_medium_source) |src| if (std.mem.eql(u8, src, q.path)) continue;
-            try out.append(arena, .{ .path = q.path, .fstype = q.fstype.?, .label = q.label, .size = q.size });
+            try out.append(arena, .{ .path = q.path, .fstype = q.fstype.?, .label = q.label, .size = q.size, .transport = d.transport, .kind = d.kind });
         }
     }
     return out.items;
@@ -2220,4 +2259,43 @@ test "the largest free stretch of a GPT disk, aligned, whatever the table's orde
     // 4096-byte sectors: aligned to 256 of them.
     const big = (try largestFree(a, "{\"partitiontable\": {\"label\": \"gpt\", \"unit\": \"sectors\", \"firstlba\": 6, \"lastlba\": 100000, \"sectorsize\": 4096}}")).?;
     try std.testing.expectEqual(@as(u64, 256), big.start);
+}
+
+test "key files: a medium's top and its keys/ folder, at a root and one directory down" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // root/*.pub; dev1 (as /run/live/host/sdb1) with keys/; dev2 with an empty keys/; deeper and wrong files.
+    for ([_][]const u8{ "dev1/keys", "dev2/keys", "dev3/deep/keys", "keys", "dev4/x.pub" }) |d| try tmp.dir.createDirPath(io, d);
+    for ([_][]const u8{ "top.pub", "notes.txt", "keys/authorized_keys", "keys/b.pub", "dev1/keys/laptop.pub", "dev1/keys/authorized_keys", "dev1/keys/readme", "dev1/stick.pub", "dev1/authorized_keys", "dev3/deep/keys/too-deep.pub" }) |f|
+        try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "x" });
+    const found = try findPubFiles(arena, io, &.{root});
+    const want = [_][]const u8{ "dev1/keys/authorized_keys", "dev1/keys/laptop.pub", "dev1/stick.pub", "keys/authorized_keys", "keys/b.pub", "top.pub" };
+    try std.testing.expectEqual(want.len, found.len);
+    for (want, found) |w, f| try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, w }), f);
+    try std.testing.expect(try hasKeyFiles(arena, io, try std.fmt.allocPrint(arena, "{s}/dev1", .{root})));
+    try std.testing.expect(!try hasKeyFiles(arena, io, try std.fmt.allocPrint(arena, "{s}/dev2", .{root})));
+    // The live init's mounts are looked at, and the key screens' own.
+    for ([_][]const u8{ "/run/live/host", key_auto_root }) |r| {
+        try std.testing.expect(for (key_roots) |k| {
+            if (std.mem.eql(u8, k, r)) break true;
+        } else false);
+    }
+}
+
+test "media mounts: NTFS with ntfs3, removable drives only" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const n = try mediumMountArgv(arena, "ntfs", "ro", "/dev/sdb1", "/run/dkinstall-keys/sdb1");
+    try std.testing.expectEqualStrings("ntfs3", n[2]);
+    try std.testing.expectEqual(@as(usize, 7), n.len);
+    try std.testing.expectEqual(@as(usize, 5), (try mediumMountArgv(arena, "vfat", "ro", "/dev/sdb1", "/m")).len);
+    try std.testing.expect(mediumFs("ntfs"));
+    try std.testing.expect(removableTransport("usb", "disk") and removableTransport("mmc", "disk") and removableTransport(null, "rom"));
+    try std.testing.expect(!removableTransport("nvme", "disk") and !removableTransport(null, "disk"));
 }

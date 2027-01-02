@@ -30,7 +30,7 @@ In this order, the first that exists wins:
    ISO.
 3. `dkinstall.toml` at the root of a medium that is already mounted (`/mnt`,
    `/media`, `/run/media`, one directory down), else of each unmounted
-   iso9660/vfat/ext4/exfat device in turn (mounted read-only at
+   iso9660/vfat/ext4/exfat/ntfs device in turn (mounted read-only at
    `/mnt/dkinstall-auto`; label does not matter; the live medium and loop
    devices are skipped; ext4 with `noload`, so no journal is replayed). Any USB
    stick or second virtual disk will do.
@@ -123,7 +123,7 @@ requires `[partitions] root`.
 | Symptom (stderr) | Cause and fix |
 |---|---|
 | `autoinstall: dkinstall.auto=1 is not on the kernel command line; nothing to do` (exit 0) | Add `dkinstall.auto=1` to the boot entry. Test with `--cmdline FILE`. |
-| `autoinstall: no answers file (...); starting the normal installer` | Nothing found. Check the path of `dkinstall.answers=`, that the file is `install/answers.toml` on the live medium or `dkinstall.toml` at the root of a vfat/ext4/exfat/iso9660 stick. |
+| `autoinstall: no answers file (...); starting the normal installer` | Nothing found. Check the path of `dkinstall.answers=`, that the file is `install/answers.toml` on the live medium or `dkinstall.toml` at the root of a vfat/ext4/exfat/ntfs/iso9660 stick. |
 | `<file>:<line>: <message>` or `<file>: <message>` | The file does not parse or a key is wrong; fix the named key. Check offline with `--answers FILE --dry-run`. |
 | `autoinstall REFUSED: ...` | One of the gates above; fix `confirm_erase` or `disk`. |
 | `refused: ...` | The plan cannot be built (missing tool, filesystem the loader cannot boot from, Windows data without `erase_windows`, ...). The text says which. |
@@ -238,8 +238,14 @@ disable = ["bluetoothd"]
 enable = true
 root_login = "no"
 password_auth = false
-# Public key for the new user; an authorized_keys line.
-authorized_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl admin@lab"
+# Public keys for the new user's authorized_keys, one line each (the same key twice counts once).
+# Older files with one key, authorized_key = "ssh-ed25519 ...", are still read.
+authorized_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl admin@lab"]
+# Also generate an ed25519 pair for the user (its fingerprint is shown at the end), and copy it
+# to a folder on a mounted stick during the install (made writable for the copy if it is mounted
+# read-only; a failed copy is a warning). The answers medium itself is unmounted before the install.
+#generate_key = true
+#key_backup = "/run/live/host/sdb1/keys"
 
 [network]
 # guided, copy (the live session's NetworkManager connection), manual
@@ -287,8 +293,8 @@ by-label disk selection; `manual-shell` network is skipped when unattended.
 Things that are refused before anything is written: a user name the system
 already has, a time zone that isn't in the image, a repository whose signing
 key the image doesn't trust (unless `[packages] trust_medium_key = true`), and
-`password_auth = false` without an `authorized_key` (a `generate_key` pair
-doesn't count; set `[ssh] allow_lockout = true` to go on).
+`password_auth = false` without `authorized_keys` (a `generate_key` pair
+counts only with a `key_backup` folder; else set `[ssh] allow_lockout = true` to go on).
 
 The WiFi passphrase is the one secret in plain text (it has no hash form); it
 is never printed or logged, but keep the file private.

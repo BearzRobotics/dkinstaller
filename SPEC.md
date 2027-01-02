@@ -657,19 +657,36 @@ session don't count; without that mount, the running system is read.
   does not parse is skipped whole, with a warning during the install. With no
   drop-ins, `boot.d` alone decides.
 - **SSH.** Only when sshd is ticked in the services list (which is where it
-  is switched on or off; the screens don't ask again): root login (`no` default, `prohibit-password`,
-  `yes`), password login, and a key for the new user: pasted, read from a
-  `*.pub` file on a mounted medium (`/mnt/cdrom`, `/media/*`, or a device
-  the screen mounts read-only at `/mnt/dkinstall-keys`; never the target disk), or
-  generated (ed25519, the fingerprint is shown on the last screen). A
-  pasted or read key is checked with `ssh-keygen -l -f` before it is
-  accepted. Settings go in `/etc/ssh/sshd_config.d/10-dkinstall.conf`;
+  is switched on or off; ticking it is the choice to set it up, so the screens go straight to the
+  settings and Esc on the first goes back to the list): root login (`no` default, `prohibit-password`,
+  `yes`), password login, and the keys for the new user, on one tick list ("Keys for the new user"):
+  - Every key found, one row per key line (a file may hold several), labelled with what
+    `ssh-keygen -l` says (size, fingerprint, comment, type) and the file it is in; found keys start
+    unticked, the same key twice (type and base64) is one row. Keys are `*.pub` files at the top of a
+    medium or in its `keys/` folder (there `authorized_keys` too), on media mounted under `/mnt/cdrom`,
+    `/mnt/repo`, `/mnt/usb`, `/media/*`, `/run/media/*` and `/run/live/host/*` (where the live initramfs
+    mounts the stick a Ventoy-booted `.iso` is on). Unmounted USB sticks, SD cards and discs (never the
+    target disk or the live medium; internal drives only when asked) are mounted read-only at
+    `/run/dkinstall-keys/<device>` (NTFS with `ntfs3`, ext4 with `noload`) to look; one without keys is
+    unmounted at once, the others when the key screen is left.
+  - Paste a key, type a path (a folder opens the browser), browse (`f`, as in dkconsole: typing narrows
+    the list, Enter or Right opens a folder, Left or Backspace goes up, Enter takes a file; folders first,
+    then key files), or mount a device read-only at `/mnt/dkinstall-keys`: what is added that way comes
+    ticked.
+  - Generate a pair (ed25519, the fingerprint is shown on the last screen), with or besides given keys,
+    and optionally back it up to a folder on a stick (`[ssh] key_backup`): after it is made, the pair is
+    copied there as `<user>@<hostname>-id_ed25519` and `.pub` (or `-2`... when such a file exists), a
+    read-only mount made writable for the copy and read-only again after, then `sync`; a stick the key
+    screens mounted is unmounted. A failed copy is a warning: the install goes on, and the pair is still
+    in the user's `~/.ssh`.
+
+  A key that `ssh-keygen -l -f` refuses can't be ticked. Settings go in `/etc/ssh/sshd_config.d/10-dkinstall.conf`;
   `sshd_config` is not rewritten except to add
   `Include /etc/ssh/sshd_config.d/*.conf` when it has none. Host keys are made
   with `ssh-keygen -A -f TARGET`. `authorized_keys` is written mode 0600 in a
-  0700 `.ssh`, chowned inside a chroot. Password login off with sshd on and
+  0700 `.ssh`, one key per line, chowned inside a chroot. Password login off with sshd on and
   no given key is a lockout: the screen asks for confirmation, the plan refuses
-  it unless `allow_lockout` is set. A generated key doesn't count: its private
+  it unless `allow_lockout` is set. A generated key counts only when it is backed up: otherwise its private
   half (no passphrase) exists only on the new system. An `[ssh]` section on an
   image without sshd is refused.
 - **Consoles.** dkconsole's `dktty1`..`dktty12` are optional swap-outs for the agetty
@@ -796,7 +813,7 @@ Detection: `--repo PATH` (the medium's mount point, or the arch directory;
 an error if it is missing or has no layout), else the first of
 `/mnt/cdrom /mnt/repo /media/cdrom /run/live/medium-repo /run/live/medium`
 that has the layout. If none is mounted, the *Package repository* screen
-lists block devices (iso9660, vfat, ext4, exfat; not the target disk, not
+lists block devices (iso9660, vfat, ext4, exfat, ntfs (mounted with `ntfs3`); not the target disk, not
 the live medium, not mounted) and mounts the chosen one read-only at
 `/mnt/cdrom`. The *Package source* screen also offers *Online repositories* when the live
 system has a default route: apk then uses the live `/etc/apk/repositories` and

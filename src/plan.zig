@@ -441,7 +441,7 @@ fn planMounts(b: *Builder, p: Probe, target_disk: Disk, a: Answers, ids: files.I
 /// like the live user (that user is removed, directory and all), nor, when an ssh key is to be set up, a .ssh
 /// directory of the new user (its keys would be written over).
 fn checkKeptHome(b: *Builder, p: Probe, a: Answers, x: PlannedMount) !void {
-    const ssh_keys = if (a.ssh) |s| s.authorized_key != null or s.generate_key else false;
+    const ssh_keys = if (a.ssh) |s| s.authorized_keys.len > 0 or s.generate_key else false;
     const live: []const u8 = p.live_user;
     const dot_ssh: []const u8 = if (ssh_keys) try b.fmt("{s}/.ssh", .{a.user}) else "";
     if (live.len == 0 and dot_ssh.len == 0) return;
@@ -472,7 +472,7 @@ fn checkKeptHome(b: *Builder, p: Probe, a: Answers, x: PlannedMount) !void {
 /// writes over under /home must not be there. (With a separate /home, that one is what is used.)
 fn checkKeptRoot(b: *Builder, p: Probe, a: Answers, dev: []const u8) !void {
     for (a.mounts) |m| if (std.mem.eql(u8, m.at, "/home")) return;
-    const ssh_keys = if (a.ssh) |s| s.authorized_key != null or s.generate_key else false;
+    const ssh_keys = if (a.ssh) |s| s.authorized_keys.len > 0 or s.generate_key else false;
     const live: []const u8 = if (p.live_user.len > 0) try b.fmt("home/{s}", .{p.live_user}) else "";
     const dot_ssh: []const u8 = if (ssh_keys) try b.fmt("home/{s}/.ssh", .{a.user}) else "";
     if (live.len == 0 and dot_ssh.len == 0) return;
@@ -1608,7 +1608,7 @@ fn planConfig(b: *Builder, p: Probe, a: Answers) BuildError!void {
     if (a.ssh) |ssh| {
         if (probe_mod.findService(p.services, "sshd") == null) return b.refuse("SSH was chosen but the image has no sshd service", .{});
         if (ssh.enable) |on| try setSvc(b, &changes, "sshd", on);
-        if (ssh.authorized_key) |k| if (!answers_mod.validPubKey(k)) return b.refuse("the authorized key is not an OpenSSH public key line", .{});
+        for (ssh.authorized_keys) |k| if (!answers_mod.validPubKey(std.mem.trim(u8, k, " \t"))) return b.refuse("an authorized key is not an OpenSSH public key line", .{});
     }
 
     // Whether sshd starts at boot, wherever that was said: the image, [services] or [ssh].
@@ -1636,11 +1636,14 @@ fn planConfig(b: *Builder, p: Probe, a: Answers) BuildError!void {
     try planSeat(b, p, changes.items);
 
     const ssh = a.ssh orelse return;
-    const have_key = ssh.authorized_key != null or ssh.generate_key;
-    // A generated key lets nobody in from outside: its private half exists only on the new system.
-    if (!ssh.password_auth and ssh_on and ssh.authorized_key == null and !ssh.allow_lockout) {
+    const given = ssh.authorized_keys.len > 0;
+    const have_key = given or ssh.generate_key;
+    // A generated key lets nobody in from outside: its private half exists only on the new system, unless it is
+    // backed up to a stick as well.
+    const reachable = given or (ssh.generate_key and ssh.key_backup != null);
+    if (!ssh.password_auth and ssh_on and !reachable and !ssh.allow_lockout) {
         return if (ssh.generate_key)
-            b.refuse("sshd would allow only keys, and the generated private key is only on the new system: nobody can log in over ssh until it is copied off at the console. Give a key, allow passwords, or confirm the lockout (allow_lockout)", .{})
+            b.refuse("sshd would allow only keys, and the generated private key is only on the new system: nobody can log in over ssh until it is copied off at the console. Give a key, allow passwords, back the generated key up (key_backup), or confirm the lockout (allow_lockout)", .{})
         else
             b.refuse("sshd would allow only keys and no key is set up: nobody could log in over ssh. Give a key, allow passwords, or confirm the lockout", .{});
     }
@@ -1655,20 +1658,60 @@ fn planConfig(b: *Builder, p: Probe, a: Answers) BuildError!void {
         const dir = try b.fmt("{s}/.ssh", .{home});
         const ak = try b.fmt("{s}/authorized_keys", .{dir});
         try b.cmd("Create the user's .ssh directory", &.{ "mkdir", "-p", "-m", "700", dir });
-        if (ssh.authorized_key) |k| try b.file("Write the user's authorized_keys", ak, try b.fmt("{s}\n", .{std.mem.trim(u8, k, " \t")}), 0o600);
+        if (given) {
+            var text: std.ArrayList(u8) = .empty;
+            for (ssh.authorized_keys) |k| try text.appendSlice(arena, try b.fmt("{s}\n", .{std.mem.trim(u8, k, " \t")}));
+            try b.file(if (ssh.authorized_keys.len == 1) "Write the user's authorized_keys" else try b.fmt("Write the user's authorized_keys ({d} keys)", .{ssh.authorized_keys.len}), ak, text.items, 0o600);
+        }
         if (ssh.generate_key) {
             const key = try b.fmt("{s}/id_ed25519", .{dir});
             try b.cmd("Generate an ed25519 key pair for the user (the fingerprint is shown)", &.{ "ssh-keygen", "-t", "ed25519", "-N", "", "-C", try b.fmt("{s}@{s}", .{ a.user, a.hostname }), "-f", key });
-            if (ssh.authorized_key != null) {
+            if (given) {
                 try b.cmd("Authorize the generated key too", &.{ "sh", "-c", "cat \"$1\" >> \"$2\"", "sh", try b.fmt("{s}.pub", .{key}), ak });
             } else {
                 try b.cmd("Authorize the generated key", &.{ "cp", try b.fmt("{s}.pub", .{key}), ak });
                 try b.cmd("Restrict authorized_keys", &.{ "chmod", "600", ak });
             }
+            if (ssh.key_backup) |to| {
+                try b.cmd(try b.fmt("Back up the generated key pair to {s} (if this fails, the pair is still in /home/{s}/.ssh/ on the new system)", .{ to, a.user }), &.{
+                    "sh", "-c", key_backup_script, "sh", to, key, try b.fmt("{s}@{s}-id_ed25519", .{ a.user, a.hostname }), probe_mod.key_auto_root,
+                });
+                b.softenLast();
+            }
         }
         try b.cmd("Give the .ssh directory to the user", &.{ "chroot", target, "chown", "-R", try b.fmt("{s}:", .{a.user}), try b.fmt("/home/{s}/.ssh", .{a.user}) });
     }
 }
+
+/// Copies the generated pair ($2, $2.pub) into the folder $1 as $3 and $3.pub, or $3-2... when such a file is
+/// there already (nothing is written over). A stick mounted read-only (the live initramfs mounts the one a
+/// Ventoy-booted .iso is on so, and the installer mounts media read-only) is remounted read-write for the copy and
+/// read-only again after; one the installer mounted under $4 is unmounted. chmod fails on FAT and NTFS, which
+/// have no modes: that is not an error.
+const key_backup_script =
+    \\d=$1 k=$2 base=$3 ours=$4
+    \\[ -d "$d" ] || { echo "$d is not a folder (is the stick still plugged in?)" >&2; exit 1; }
+    \\mp=$(df -P "$d" | awk 'NR == 2 { print $6 }')
+    \\[ -n "$mp" ] || { echo "can't tell what $d is mounted on" >&2; exit 1; }
+    \\ro=0
+    \\if awk -v m="$mp" '$2 == m && $4 ~ /(^|,)ro(,|$)/ { f = 1 } END { exit !f }' /proc/mounts; then
+    \\    mount -o remount,rw "$mp" || { echo "$mp can't be made writable" >&2; exit 1; }
+    \\    ro=1
+    \\fi
+    \\n=$base i=1
+    \\while [ -e "$d/$n" ] || [ -e "$d/$n.pub" ]; do i=$((i + 1)); n=$base-$i; done
+    \\r=0
+    \\if cp "$k" "$d/$n" && cp "$k.pub" "$d/$n.pub"; then
+    \\    chmod 600 "$d/$n" 2>/dev/null || true
+    \\    echo "the key pair is saved as $d/$n and $d/$n.pub"
+    \\else
+    \\    r=1
+    \\fi
+    \\sync
+    \\[ "$ro" = 1 ] && mount -o remount,ro "$mp"
+    \\case $mp in "$ours"/*) umount "$mp" && rmdir "$mp" ;; esac
+    \\exit $r
+;
 
 fn sanitize(arena: Allocator, name: []const u8) ![]u8 {
     const out = try arena.dupe(u8, name);
@@ -3992,7 +4035,7 @@ test "ssh: drop-in, host keys, authorized_keys, generated key" {
     defer st.deinit();
     const arena = st.allocator();
     var a = svcAnswers();
-    a.ssh = .{ .enable = true, .root_login = .no, .password_auth = false, .authorized_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@host" };
+    a.ssh = .{ .enable = true, .root_login = .no, .password_auth = false, .authorized_keys = &.{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@host"} };
     var out = try dryRun(arena, (try buildSvc(arena, a)).plan);
     try std.testing.expect(contains(out, "write /run/dkrescue-install/target/etc/ssh/sshd_config.d/10-dkinstall.conf (mode 0644)"));
     try std.testing.expect(contains(out, "| PermitRootLogin no"));
@@ -4003,7 +4046,24 @@ test "ssh: drop-in, host keys, authorized_keys, generated key" {
     try std.testing.expect(contains(out, "| ssh-ed25519 AAAAC3"));
     try std.testing.expect(contains(out, "chroot /run/dkrescue-install/target chown -R dakota: /home/dakota/.ssh"));
     try std.testing.expect(contains(out, "ln -sfn ../sshd"));
-    a.ssh.?.authorized_key = null;
+    // Several keys: one line each, and a generated key added after them.
+    a.ssh.?.authorized_keys = &.{ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@host", " ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 other@host " };
+    a.ssh.?.generate_key = true;
+    out = try dryRun(arena, (try buildSvc(arena, a)).plan);
+    try std.testing.expect(contains(out, "authorized_keys (2 keys)"));
+    try std.testing.expect(contains(out, "| ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@host\n"));
+    try std.testing.expect(contains(out, "| ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 other@host\n"));
+    try std.testing.expect(contains(out, "Authorize the generated key too"));
+    // Keys only and the generated key alone: refused, unless it is backed up too.
+    a.ssh.?.authorized_keys = &.{};
+    try std.testing.expect(contains((try buildSvc(arena, a)).refused, "key_backup"));
+    a.ssh.?.key_backup = "/run/live/host/sdb1/keys";
+    out = try dryRun(arena, (try buildSvc(arena, a)).plan);
+    try std.testing.expect(contains(out, "Back up the generated key pair to /run/live/host/sdb1/keys"));
+    try std.testing.expect(contains(out, "/run/live/host/sdb1/keys /run/dkrescue-install/target/home/dakota/.ssh/id_ed25519 dakota@dkrescue-id_ed25519 /run/dkinstall-keys"));
+    try std.testing.expect(contains(out, "failure here is a warning"));
+    a.ssh.?.key_backup = null;
+    a.ssh.?.authorized_keys = &.{};
     a.ssh.?.generate_key = true;
     // Passwords are off here, so the only private key would be locked inside the machine.
     try std.testing.expect(contains((try buildSvc(arena, a)).refused, "copied off at the console"));
@@ -4046,7 +4106,7 @@ test "ssh: no password and no key is a lockout, refused unless confirmed" {
     // sshd staying off: no lockout to warn about.
     a.ssh = .{ .enable = false, .password_auth = false };
     try std.testing.expect((try buildSvc(arena, a)) == .plan);
-    a.ssh = .{ .enable = true, .authorized_key = "ssh-ed25519 short" };
+    a.ssh = .{ .enable = true, .authorized_keys = &.{"ssh-ed25519 short"} };
     try std.testing.expect(contains((try buildSvc(arena, a)).refused, "public key"));
 }
 
@@ -4267,7 +4327,7 @@ test "package sets parse; candidates never include the target disk" {
     const keys = try probe_mod.findPubFiles(arena, std.testing.io, &.{"tests/keys"});
     try std.testing.expectEqual(@as(usize, 1), keys.len);
     try std.testing.expectEqualStrings("tests/keys/me.pub", keys[0]);
-    try std.testing.expect(answers_mod.validPubKey(probe_mod.firstKeyLine(try Io.Dir.cwd().readFileAlloc(std.testing.io, keys[0], arena, .limited(4096))).?));
+    try std.testing.expectEqual(@as(usize, 1), (try answers_mod.pubKeyLines(arena, try Io.Dir.cwd().readFileAlloc(std.testing.io, keys[0], arena, .limited(4096)))).len);
 }
 
 test "post-install commands run in the chroot as soft steps, after configuration and before the bootloader" {

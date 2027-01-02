@@ -17,6 +17,7 @@ const files = @import("../files.zig");
 const fs_mod = @import("../fs.zig");
 const mounts_mod = @import("../mounts.zig");
 const bl_mod = @import("../bootloader.zig");
+const auto_mod = @import("../auto.zig");
 const windows = @import("../windows.zig");
 const execute = @import("../execute.zig");
 
@@ -167,17 +168,42 @@ pub const Item = struct {
 
 /// A list to choose from. Returns the index, or null for Esc.
 pub fn menu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize) !?usize {
-    return menuEx(ui, title, intro, items, start, false, null);
+    return actIndex(try menuEx(ui, title, intro, items, start, .{}));
+}
+
+/// What a menu was left with: Enter on a row, Space on a row (tick lists), or one of `MenuOpts.keys`.
+pub const MenuAct = union(enum) { pick: usize, tick: usize, key: u21 };
+
+pub const MenuOpts = struct {
+    /// Space picks the highlighted item too (as `.tick`).
+    space_picks: bool = false,
+    /// The first row in view, kept between calls.
+    keep_top: ?*usize = null,
+    /// The highlighted row when the menu is left.
+    cur_out: ?*usize = null,
+    /// The footer, when it is not the usual one.
+    hint: ?[]const u8 = null,
+    /// Letters that leave the menu (`.key`), such as `f` for the file browser.
+    keys: []const u21 = &.{},
+};
+
+fn actIndex(act: ?MenuAct) ?usize {
+    return switch (act orelse return null) {
+        .pick, .tick => |i| i,
+        .key => null,
+    };
 }
 
 /// `menu` for tick lists: Space picks the highlighted item as well as Enter. The caller shows the list again after
 /// each tick; `top` (the first row in view) is kept between calls, so a long list stays where it was and the
 /// highlighted row doesn't jump.
 pub fn tickMenu(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize, top: *usize) !?usize {
-    return menuEx(ui, title, intro, items, start, true, top);
+    return actIndex(try menuEx(ui, title, intro, items, start, .{ .space_picks = true, .keep_top = top }));
 }
 
-fn menuEx(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize, space_picks: bool, keep_top: ?*usize) !?usize {
+pub fn menuEx(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, start: usize, opts: MenuOpts) !?MenuAct {
+    const space_picks = opts.space_picks;
+    const keep_top = opts.keep_top;
     var cur: usize = start;
     if (cur >= items.len or !items[cur].enabled) {
         cur = 0;
@@ -187,8 +213,11 @@ fn menuEx(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, st
     defer if (keep_top) |t| {
         t.* = top;
     };
+    defer if (opts.cur_out) |c| {
+        c.* = cur;
+    };
     while (true) {
-        const r = ui.frame(title, if (space_picks) "Up/Down: move   Space: tick   Enter: choose   Esc: back" else "Up/Down: move   Enter: choose   Esc: back");
+        const r = ui.frame(title, opts.hint orelse if (space_picks) "Up/Down: move   Space: tick   Enter: choose   Esc: back" else "Up/Down: move   Enter: choose   Esc: back");
         var y = r.y;
         const intro_lines = try wrap(ui.arena, intro, @intCast(r.w));
         for (intro_lines) |l| {
@@ -257,9 +286,12 @@ fn menuEx(ui: *Ui, title: []const u8, intro: []const u8, items: []const Item, st
                 }
             },
             // `cur` is past the end when nothing can be chosen (no usable disk).
-            .enter => if (cur < items.len and items[cur].enabled) return cur,
+            .enter => if (cur < items.len and items[cur].enabled) return .{ .pick = cur },
             .esc => return null,
-            .char => |c| if (space_picks and c == ' ' and cur < items.len and items[cur].enabled) return cur,
+            .char => |c| {
+                if (space_picks and c == ' ' and cur < items.len and items[cur].enabled) return .{ .tick = cur };
+                if (std.mem.indexOfScalar(u21, opts.keys, c) != null) return .{ .key = c };
+            },
             else => {},
         }
     }
@@ -422,6 +454,184 @@ pub fn viewer(ui: *Ui, title: []const u8, all: []const Line, hint: []const u8) !
             .end => top = max_top,
             .enter => return true,
             .esc => return false,
+            else => {},
+        }
+    }
+}
+
+/// One entry of a folder in the file browser.
+pub const BrowseEntry = struct {
+    name: []const u8,
+    dir: bool,
+    /// A key file (`*.pub`, `authorized_keys`): listed before the other files, in bold.
+    key: bool = false,
+};
+
+/// At most this many entries of one folder are listed (dkconsole's browser has the same bound).
+const browse_max = 5000;
+
+/// The entries of `dir` for the browser: folders, then key files, then the other files, each by name with case
+/// ignored. Hidden entries are in the list; `browseMatches` hides them. A link is a folder when it leads to one.
+pub fn listDirectory(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]BrowseEntry {
+    var out: std.ArrayList(BrowseEntry) = .empty;
+    var d = Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return out.items;
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| {
+        if (out.items.len >= browse_max) break;
+        const name = try arena.dupe(u8, e.name);
+        const is_dir = switch (e.kind) {
+            .directory => true,
+            .sym_link, .unknown => blk: {
+                const st = Io.Dir.cwd().statFile(io, try joinPath(arena, dir, name), .{}) catch break :blk false;
+                break :blk st.kind == .directory;
+            },
+            else => false,
+        };
+        const key = !is_dir and (std.mem.endsWith(u8, name, ".pub") or std.mem.eql(u8, name, "authorized_keys"));
+        try out.append(arena, .{ .name = name, .dir = is_dir, .key = key });
+    }
+    sortEntries(out.items);
+    return out.items;
+}
+
+pub fn sortEntries(entries: []BrowseEntry) void {
+    std.mem.sort(BrowseEntry, entries, {}, struct {
+        fn rank(e: BrowseEntry) u2 {
+            return if (e.dir) 0 else if (e.key) 1 else 2;
+        }
+        fn lt(_: void, a: BrowseEntry, b: BrowseEntry) bool {
+            if (rank(a) != rank(b)) return rank(a) < rank(b);
+            return std.ascii.lessThanIgnoreCase(a.name, b.name);
+        }
+    }.lt);
+}
+
+/// What the browser shows for `filter`, as dkconsole does: a part of the name, case ignored; hidden entries only
+/// when the filter starts with a dot.
+pub fn browseMatches(name: []const u8, filter: []const u8) bool {
+    if (name.len > 0 and name[0] == '.' and (filter.len == 0 or filter[0] != '.')) return false;
+    if (filter.len == 0) return true;
+    if (name.len < filter.len) return false;
+    for (0..name.len - filter.len + 1) |i| if (std.ascii.eqlIgnoreCase(name[i..][0..filter.len], filter)) return true;
+    return false;
+}
+
+/// The folder above `dir` ("/" stays "/").
+pub fn parentDir(dir: []const u8) []const u8 {
+    const t = std.mem.trimEnd(u8, dir, "/");
+    const i = std.mem.lastIndexOfScalar(u8, t, '/') orelse return "/";
+    return if (i == 0) "/" else t[0..i];
+}
+
+pub fn joinPath(arena: Allocator, dir: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    const sep: []const u8 = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
+    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ dir, sep, name });
+}
+
+/// Where the browser starts: the stick a Ventoy-booted .iso is on, else mounted media, else /.
+fn browseStart(io: Io) []const u8 {
+    for ([_][]const u8{ "/run/live/host", "/media", "/run/media" }) |d| {
+        const st = Io.Dir.cwd().statFile(io, d, .{}) catch continue;
+        if (st.kind == .directory) return d;
+    }
+    return "/";
+}
+
+/// A file browser, as dkconsole's `f`: typing narrows the list, Up/Down move, Enter or Right opens a folder,
+/// Left (or Backspace with nothing typed) goes up, Enter on a file takes it, Esc goes back. With `folder` set it
+/// chooses a folder: the first row is the folder shown. Returns the path, or null for Esc.
+pub fn browse(ui: *Ui, title: []const u8, start: []const u8, folder: bool) !?[]const u8 {
+    const io = ui.io orelse return null;
+    var dir: []const u8 = try ui.arena.dupe(u8, start);
+    var entries = try listDirectory(ui.arena, io, dir);
+    var filter: std.ArrayList(u8) = .empty;
+    // Start on the first thing in the folder, not on the way out of it.
+    var cur: usize = if (!folder and !std.mem.eql(u8, dir, "/")) 1 else 0;
+    var top: usize = 0;
+    while (true) {
+        // The rows: this folder (choosing a folder), the way up, then what matches the filter.
+        var rows: std.ArrayList(BrowseEntry) = .empty;
+        if (folder) try rows.append(ui.arena, .{ .name = "./   (use this folder)", .dir = true });
+        if (!std.mem.eql(u8, dir, "/")) try rows.append(ui.arena, .{ .name = "..", .dir = true });
+        const fixed = rows.items.len;
+        // Choosing a folder, files are not offered (as in dkconsole).
+        for (entries) |e| if ((e.dir or !folder) and browseMatches(e.name, filter.items)) try rows.append(ui.arena, e);
+        if (cur >= rows.items.len) cur = rows.items.len -| 1;
+
+        const r = ui.frame(title, if (folder) "type: search   Up/Down: move   Right: open   Left: up   Enter: use   Esc: back" else "type: search   Up/Down: move   Right: open   Left: up   Enter: open/take   Esc: back");
+        _ = ui.screen.text(r.x, r.y, ui.fmt("Search: {s}_", .{filter.items}), normal, @intCast(r.w));
+        // A long path shows its end.
+        const w: usize = @intCast(r.w);
+        _ = ui.screen.text(r.x, r.y + 1, if (dir.len > w) dir[dir.len - w ..] else dir, bold, @intCast(r.w));
+        const list_y = r.y + 3;
+        const avail: usize = @intCast(@max(1, r.y + r.h - 1 - list_y));
+        if (cur < top) top = cur;
+        if (cur >= top + avail) top = cur + 1 - avail;
+        for (rows.items[top..@min(rows.items.len, top + avail)], top..) |e, i| {
+            const y = list_y + @as(i32, @intCast(i - top));
+            var a = if (e.key) bold else normal;
+            if (i == cur) a = selected;
+            ui.screen.fill(r.x, y, r.w, 1, if (i == cur) selected else normal);
+            _ = ui.screen.text(r.x + 1, y, if (e.dir and i >= fixed) ui.fmt("{s}/", .{e.name}) else e.name, a, @intCast(r.w - 2));
+        }
+        if (rows.items.len == fixed) _ = ui.screen.text(r.x + 1, list_y + @as(i32, @intCast(fixed)), "nothing matches", dim, @intCast(r.w - 2));
+        _ = ui.screen.text(r.x, r.y + r.h - 1, ui.fmt("{d} shown", .{rows.items.len - fixed}), dim, @intCast(r.w));
+
+        const k = try ui.key();
+        const here: ?BrowseEntry = if (cur < rows.items.len) rows.items[cur] else null;
+        const is_self = folder and cur == 0;
+        const is_up = here != null and cur < fixed and !is_self;
+        switch (k) {
+            .up => cur -|= 1,
+            .down => cur = @min(cur + 1, rows.items.len -| 1),
+            .page_up => cur -|= avail,
+            .page_down => cur = @min(cur + avail, rows.items.len -| 1),
+            .home => cur = 0,
+            .end => cur = rows.items.len -| 1,
+            .esc => return null,
+            .left => {
+                dir = parentDir(dir);
+                entries = try listDirectory(ui.arena, io, dir);
+                filter.clearRetainingCapacity();
+                cur = 0;
+                top = 0;
+            },
+            .backspace => if (filter.items.len > 0) {
+                var n = filter.items.len - 1;
+                while (n > 0 and (filter.items[n] & 0xC0) == 0x80) n -= 1;
+                filter.shrinkRetainingCapacity(n);
+                cur = 0;
+            } else {
+                dir = parentDir(dir);
+                entries = try listDirectory(ui.arena, io, dir);
+                cur = 0;
+                top = 0;
+            },
+            .right, .enter => {
+                const e = here orelse continue;
+                if (is_self) {
+                    if (k == .enter) return dir;
+                    continue;
+                }
+                if (is_up or e.dir) {
+                    dir = if (is_up) parentDir(dir) else try joinPath(ui.arena, dir, e.name);
+                    entries = try listDirectory(ui.arena, io, dir);
+                    filter.clearRetainingCapacity();
+                    // Start on the first thing in the folder, not on the way out of it.
+                    cur = if (!std.mem.eql(u8, dir, "/") and !folder) 1 else 0;
+                    top = 0;
+                    continue;
+                }
+                if (k == .enter and !folder) return try joinPath(ui.arena, dir, e.name);
+            },
+            .char => |c| {
+                if (c < 0x20 or c > 0x10ffff) continue;
+                var tmp: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(c, &tmp) catch continue;
+                try filter.appendSlice(ui.arena, tmp[0..n]);
+                cur = fixed;
+            },
             else => {},
         }
     }
@@ -1863,7 +2073,7 @@ fn screenRepoPick(ui: *Ui, p: *Probe, env: Env, d: *Draft) !bool {
         dropRepo(ui, p, d);
         d.online = false;
         const c = cands[pick - 1 - have];
-        if (mountRepo(ui, p, c.path)) |why| {
+        if (mountRepo(ui, p, c.path, c.fstype)) |why| {
             _ = try message(ui, "Package source", &.{ui.fmt("{s}: {s}", .{ c.path, why })}, warn, "Enter: back");
             continue;
         }
@@ -1896,17 +2106,18 @@ const key_mount_point = "/mnt/dkinstall-keys";
 
 /// Mounts `dev` read-only and looks for a repository on it. Returns why not,
 /// or null with `p.repo` set.
-fn mountDevice(ui: *Ui, dev: []const u8, mp: []const u8) ?[]const u8 {
+fn mountDevice(ui: *Ui, dev: []const u8, fstype: ?[]const u8, mp: []const u8) ?[]const u8 {
     const io = ui.io orelse return "can't mount here";
     Io.Dir.cwd().createDirPath(io, mp) catch {};
-    const r = std.process.run(ui.arena, io, .{ .argv = &.{ "mount", "-o", "ro", dev, mp } }) catch return "mount could not run";
+    const argv = probe_mod.mediumMountArgv(ui.arena, fstype, "ro", dev, mp) catch return "out of memory";
+    const r = std.process.run(ui.arena, io, .{ .argv = argv }) catch return "mount could not run";
     if (!r.term.success()) return ui.fmt("mount failed: {s}", .{std.mem.trim(u8, r.stderr, " \n")});
     return null;
 }
 
-fn mountRepo(ui: *Ui, p: *Probe, dev: []const u8) ?[]const u8 {
+fn mountRepo(ui: *Ui, p: *Probe, dev: []const u8, fstype: []const u8) ?[]const u8 {
     const mp = probe_mod.repo_mount_point;
-    if (mountDevice(ui, dev, mp)) |why| return why;
+    if (mountDevice(ui, dev, fstype, mp)) |why| return why;
     const io = ui.io.?;
     const repo = probe_mod.repoAt(ui.arena, io, mp, probe_mod.repoArch()) catch null;
     if (repo) |rp| {
@@ -2551,18 +2762,42 @@ fn yesNo(ui: *Ui, title: []const u8, intro: []const u8, yes: []const u8, no: []c
     return pick == 0;
 }
 
-/// Runs `ssh-keygen -l -f` on `key`; null when it is a key, else why not.
-/// If ssh-keygen can't be run the key is accepted on its syntax.
-fn checkKey(ui: *Ui, key: []const u8) ?[]const u8 {
-    const io = ui.io orelse return null;
+/// Runs `ssh-keygen -l -f` on `key`. `label`: its size, fingerprint, comment and type; `bad`: why ssh-keygen
+/// refuses it. When ssh-keygen can't be run the key is accepted on its syntax, labelled with its type and comment.
+fn describeKey(ui: *Ui, key: []const u8) struct { label: []const u8, bad: ?[]const u8 = null } {
+    const plain = keyLabel(ui.arena, key) catch key;
+    const io = ui.io orelse return .{ .label = plain };
     const dir = "/run/dkrescue-install";
-    Io.Dir.cwd().createDirPath(io, dir) catch return null;
+    Io.Dir.cwd().createDirPath(io, dir) catch return .{ .label = plain };
     const path = dir ++ "/key-check.pub";
-    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = ui.fmt("{s}\n", .{key}) }) catch return null;
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = ui.fmt("{s}\n", .{key}) }) catch return .{ .label = plain };
     defer Io.Dir.cwd().deleteFile(io, path) catch {};
-    const r = std.process.run(ui.arena, io, .{ .argv = &.{ "ssh-keygen", "-l", "-f", path } }) catch return null;
-    if (r.term.success()) return null;
-    return ui.fmt("ssh-keygen: {s}", .{std.mem.trim(u8, if (r.stderr.len > 0) r.stderr else r.stdout, " \n")});
+    const r = std.process.run(ui.arena, io, .{ .argv = &.{ "ssh-keygen", "-l", "-f", path } }) catch return .{ .label = plain };
+    if (r.term.success()) return .{ .label = std.mem.trim(u8, r.stdout, " \n") };
+    return .{ .label = plain, .bad = ui.fmt("ssh-keygen: {s}", .{std.mem.trim(u8, if (r.stderr.len > 0) r.stderr else r.stdout, " \n")}) };
+}
+
+/// A key line shown without its base64: the type and the comment.
+pub fn keyLabel(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
+    var it = std.mem.tokenizeAny(u8, key, " \t");
+    const kind = it.next() orelse return "";
+    _ = it.next() orelse return kind;
+    const comment = std.mem.trim(u8, it.rest(), " \t");
+    return if (comment.len == 0) kind else std.fmt.allocPrint(arena, "{s} {s}", .{ kind, comment });
+}
+
+/// What the summary says about the keys.
+fn keysSummary(ui: *Ui, sh: answers_mod.Ssh) []const u8 {
+    const given: []const u8 = switch (sh.authorized_keys.len) {
+        0 => "",
+        1 => "1 given",
+        else => ui.fmt("{d} given", .{sh.authorized_keys.len}),
+    };
+    const gen: []const u8 = if (!sh.generate_key) "" else if (sh.key_backup) |b| ui.fmt("generated (backed up to {s})", .{b}) else "generated";
+    if (given.len == 0 and gen.len == 0) return "none";
+    if (given.len == 0) return gen;
+    if (gen.len == 0) return given;
+    return ui.fmt("{s}, {s}", .{ given, gen });
 }
 
 fn keyError(s: []const u8) ?[]const u8 {
@@ -2570,79 +2805,298 @@ fn keyError(s: []const u8) ?[]const u8 {
     return if (answers_mod.validPubKey(std.mem.trim(u8, s, " \t"))) null else "Not an OpenSSH public key line (ssh-ed25519 AAAA... comment).";
 }
 
-/// A key file from a mounted medium. Null: back; "" never.
-fn pickKeyFile(ui: *Ui, p: *Probe, d: *Draft) !?[]const u8 {
-    const io = ui.io orelse return null;
-    while (true) {
-        const found = try probe_mod.findPubFiles(ui.arena, io, &probe_mod.key_roots);
-        var items: std.ArrayList(Item) = .empty;
-        for (found) |f| try items.append(ui.arena, .{ .label = f });
-        try items.append(ui.arena, .{ .label = "Type a path...", .detail = "a key file on a medium that is already mounted" });
-        try items.append(ui.arena, .{ .label = "Mount a disc or USB stick...", .detail = "read-only at " ++ key_mount_point });
-        const pick = try menu(ui, "Key file", "Public key files found on mounted media (/mnt/cdrom, /media, ...).", items.items, 0) orelse return null;
-        var path: []const u8 = undefined;
-        if (pick < found.len) {
-            path = found[pick];
-        } else if (pick == found.len) {
-            path = try input(ui, "Key file", "Path of a public key file.", "", .{ .validate = nonEmpty }) orelse continue;
+/// One key offered on the key screen.
+const KeyChoice = struct {
+    line: []const u8,
+    /// The file it was read from; "" when pasted or chosen before.
+    from: []const u8,
+    label: []const u8,
+    /// Why ssh-keygen refuses it: such a key can't be ticked.
+    bad: ?[]const u8 = null,
+    on: bool = false,
+};
+
+/// Adds a key to the list, or ticks the same key when it is there already (duplicates are one row).
+fn addChoice(ui: *Ui, list: *std.ArrayList(KeyChoice), line: []const u8, from: []const u8, on: bool) !void {
+    for (list.items) |*c| if (answers_mod.sameKey(c.line, line)) {
+        if (on and c.bad == null) c.on = true;
+        return;
+    };
+    const k = describeKey(ui, line);
+    try list.append(ui.arena, .{ .line = std.mem.trim(u8, line, " \t"), .from = from, .label = k.label, .bad = k.bad, .on = on and k.bad == null });
+}
+
+/// Adds every key line of the file at `path`. Returns why nothing was added, or null.
+fn addKeyFile(ui: *Ui, list: *std.ArrayList(KeyChoice), path: []const u8, on: bool) !?[]const u8 {
+    const io = ui.io orelse return "can't read files here";
+    const text = Io.Dir.cwd().readFileAlloc(io, path, ui.arena, .limited(64 * 1024)) catch return ui.fmt("Can't read {s}.", .{path});
+    const lines = try answers_mod.pubKeyLines(ui.arena, text);
+    if (lines.len == 0) return ui.fmt("{s} has no OpenSSH public key line.", .{path});
+    for (lines) |l| try addChoice(ui, list, l, path, on);
+    return null;
+}
+
+/// Media the key screens mounted: let go of when the screens are left, except the one the generated key is to be
+/// backed up to (its folder is under the mount point).
+const KeyMedia = struct {
+    mounted: std.ArrayList([]const u8) = .empty,
+    /// The devices that were mounted to look for keys and had some, for the screen's text.
+    found_on: std.ArrayList([]const u8) = .empty,
+
+    fn release(self: *KeyMedia, ui: *Ui, keep: ?[]const u8) void {
+        const io = ui.io orelse return;
+        for (self.mounted.items) |mp| {
+            if (keep) |k| if (std.mem.startsWith(u8, k, mp) and (k.len == mp.len or k[mp.len] == '/')) continue;
+            _ = std.process.run(ui.arena, io, .{ .argv = &.{ "umount", mp } }) catch {};
+            Io.Dir.cwd().deleteDir(io, mp) catch {};
+        }
+        self.mounted.clearRetainingCapacity();
+    }
+
+    fn add(self: *KeyMedia, ui: *Ui, mp: []const u8) !void {
+        for (self.mounted.items) |m| if (std.mem.eql(u8, m, mp)) return;
+        try self.mounted.append(ui.arena, mp);
+    }
+};
+
+/// Where the key screens mount `dev`: /run/dkinstall-keys/<device name>.
+fn keyMountPoint(ui: *Ui, dev: []const u8) []const u8 {
+    const name = if (std.mem.lastIndexOfScalar(u8, dev, '/')) |i| dev[i + 1 ..] else dev;
+    return ui.fmt("{s}/{s}", .{ probe_mod.key_auto_root, name });
+}
+
+/// Mounts every unmounted USB stick, SD card and disc (never the target disk or the live medium) read-only and
+/// keeps those with key files at the top or in keys/; the others are let go of at once.
+fn mountKeyMedia(ui: *Ui, p: Probe, d: *const Draft, media: *KeyMedia) !void {
+    const io = ui.io orelse return;
+    const cands = try probe_mod.repoCandidates(ui.arena, p, if (d.disk) |dk| dk.name else "");
+    for (cands) |c| {
+        if (!probe_mod.removableTransport(c.transport, c.kind)) continue;
+        const mp = keyMountPoint(ui, c.path);
+        Io.Dir.cwd().createDirPath(io, mp) catch continue;
+        const argv = try probe_mod.mediumMountArgv(ui.arena, c.fstype, auto_mod.mountOptions(c.fstype), c.path, mp);
+        const r = std.process.run(ui.arena, io, .{ .argv = argv }) catch continue;
+        if (!r.term.success()) {
+            Io.Dir.cwd().deleteDir(io, mp) catch {};
+            continue;
+        }
+        if (try probe_mod.hasKeyFiles(ui.arena, io, mp)) {
+            try media.add(ui, mp);
+            try media.found_on.append(ui.arena, c.path);
         } else {
-            const cands = try probe_mod.repoCandidates(ui.arena, p.*, if (d.disk) |dk| dk.name else "");
-            var ci: std.ArrayList(Item) = .empty;
-            for (cands) |c| try ci.append(ui.arena, .{ .label = c.path, .detail = ui.fmt("{s}  {s}  {s}", .{ c.fstype, c.label orelse "", fmtSize(ui.arena, c.size) }) });
-            const cp = try menu(ui, "Mount", "Choose the device to mount read-only. The target disk is not offered.", ci.items, 0) orelse continue;
-            // One key medium at a time.
-            _ = std.process.run(ui.arena, io, .{ .argv = &.{ "umount", key_mount_point } }) catch {};
-            if (mountDevice(ui, cands[cp].path, key_mount_point)) |why| _ = try message(ui, "Mount", &.{why}, warn, "Enter: back");
-            continue;
+            _ = std.process.run(ui.arena, io, .{ .argv = &.{ "umount", mp } }) catch {};
+            Io.Dir.cwd().deleteDir(io, mp) catch {};
         }
-        const text = Io.Dir.cwd().readFileAlloc(io, path, ui.arena, .limited(64 * 1024)) catch {
-            _ = try message(ui, "Key file", &.{ui.fmt("Can't read {s}.", .{path})}, warn, "Enter: back");
-            continue;
-        };
-        const line = probe_mod.firstKeyLine(text) orelse {
-            _ = try message(ui, "Key file", &.{"The file has no key line."}, warn, "Enter: back");
-            continue;
-        };
-        const key = std.mem.trim(u8, line, " \t");
-        if (!answers_mod.validPubKey(key)) {
-            _ = try message(ui, "Key file", &.{"That is not an OpenSSH public key."}, warn, "Enter: back");
-            continue;
-        }
-        return key;
     }
 }
 
-/// The SSH screens, shown only when sshd is ticked in the services list: root
-/// login, password login, the user's key. Esc goes back a step; the first Esc
-/// leaves.
+/// Offers the unmounted devices (never the target disk) and mounts the chosen one read-only at `mp`. Returns the
+/// mount point, or null (Esc, or it did not mount: the user was told).
+fn mountChosen(ui: *Ui, p: Probe, d: *const Draft, media: *KeyMedia, fixed_mp: ?[]const u8) !?[]const u8 {
+    const io = ui.io orelse return null;
+    const cands = try probe_mod.repoCandidates(ui.arena, p, if (d.disk) |dk| dk.name else "");
+    if (cands.len == 0) {
+        _ = try message(ui, "Mount", &.{"No unmounted disc or USB stick was found. (One that is mounted already is looked at where it is mounted.)"}, warn, "Enter: back");
+        return null;
+    }
+    var ci: std.ArrayList(Item) = .empty;
+    for (cands) |c| try ci.append(ui.arena, .{ .label = c.path, .detail = ui.fmt("{s}  {s}  {s}", .{ c.fstype, c.label orelse "", fmtSize(ui.arena, c.size) }) });
+    const cp = try menu(ui, "Mount", "Choose the device to mount read-only. The target disk is not offered.", ci.items, 0) orelse return null;
+    const mp = fixed_mp orelse keyMountPoint(ui, cands[cp].path);
+    // One medium at the fixed mount point at a time.
+    if (fixed_mp != null) _ = std.process.run(ui.arena, io, .{ .argv = &.{ "umount", mp } }) catch {};
+    if (mountDevice(ui, cands[cp].path, cands[cp].fstype, mp)) |why| {
+        _ = try message(ui, "Mount", &.{why}, warn, "Enter: back");
+        return null;
+    }
+    try media.add(ui, mp);
+    return mp;
+}
+
+const keys_hint = "Up/Down: move   Space: tick   Enter: choose   f: browse   Esc: back";
+
+/// The keys for the new user: every key found on the media, one row per key line, to tick; keys pasted, typed
+/// or browsed to are added ticked. Also whether to generate a pair, and where to back it up. False: Esc.
+fn screenKeys(ui: *Ui, p: *Probe, d: *Draft, s: *answers_mod.Ssh) !bool {
+    var media: KeyMedia = .{};
+    var backup = s.key_backup;
+    defer media.release(ui, backup);
+    // A stick mounted for an earlier backup choice is let go of unless it is chosen again.
+    if (backup) |b| if (std.mem.startsWith(u8, b, probe_mod.key_auto_root ++ "/")) {
+        const rest = b[probe_mod.key_auto_root.len + 1 ..];
+        const name = rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len];
+        try media.add(ui, ui.fmt("{s}/{s}", .{ probe_mod.key_auto_root, name }));
+    };
+    try mountKeyMedia(ui, p.*, d, &media);
+    var list: std.ArrayList(KeyChoice) = .empty;
+    for (s.authorized_keys) |k| try addChoice(ui, &list, k, "", true);
+    if (ui.io) |io| for (try probe_mod.findPubFiles(ui.arena, io, &probe_mod.key_roots)) |f| {
+        _ = try addKeyFile(ui, &list, f, false);
+    };
+    var gen = s.generate_key;
+    var cur: usize = 0;
+    var top: usize = 0;
+    while (true) {
+        const n = list.items.len;
+        var items: std.ArrayList(Item) = .empty;
+        for (list.items) |c| try items.append(ui.arena, .{
+            .label = ui.fmt("[{c}] {s}", .{ @as(u8, if (c.on) 'x' else ' '), c.label }),
+            .sub = c.bad orelse if (c.from.len > 0) ui.fmt("from {s}", .{c.from}) else "chosen before",
+            .bad = c.bad != null,
+            .enabled = c.bad == null,
+        });
+        try items.append(ui.arena, .{
+            .label = ui.fmt("[{c}] Generate a key pair", .{@as(u8, if (gen) 'x' else ' ')}),
+            .detail = if (!gen) "ed25519, for the new user; the fingerprint is shown at the end" else if (backup) |b| ui.fmt("backed up to {s}", .{b}) else "no backup: it is only on the new system",
+        });
+        try items.append(ui.arena, .{ .label = "Paste a public key...", .detail = "one line: ssh-ed25519 AAAA... comment" });
+        try items.append(ui.arena, .{ .label = "Type a path...", .detail = "a key file, or a folder to browse" });
+        try items.append(ui.arena, .{ .label = "Browse for a key file...", .detail = "f" });
+        try items.append(ui.arena, .{ .label = "Mount a disc or USB stick...", .detail = "read-only at " ++ key_mount_point });
+        try items.append(ui.arena, .{ .label = "Done", .detail = "authorize the ticked keys" });
+        const looked: []const u8 = if (media.found_on.items.len > 0) ui.fmt(" Mounted read-only to look: {s}.", .{try std.mem.join(ui.arena, ", ", media.found_on.items)}) else "";
+        const intro = ui.fmt("Public keys let the user log in over ssh without a password. Space ticks a key (Enter works too); choose Done when finished. Keys are *.pub files at the top of a medium or in its keys/ folder, on media under /run/live/host, /media, /run/media and /mnt, and on USB sticks, SD cards and discs.{s} {d} found.", .{ looked, n });
+        const act = try menuEx(ui, "Keys for the new user", intro, items.items, cur, .{ .space_picks = true, .keep_top = &top, .cur_out = &cur, .hint = keys_hint, .keys = &.{'f'} }) orelse return false;
+        const pick: usize = switch (act) {
+            .pick, .tick => |i| i,
+            .key => n + 3,
+        };
+        if (pick < n) {
+            list.items[pick].on = !list.items[pick].on;
+            continue;
+        }
+        switch (pick - n) {
+            0 => if (gen) {
+                gen = false;
+                backup = null;
+            } else if (try chooseBackup(ui, p.*, d, &media)) |b| {
+                gen = true;
+                backup = b;
+            },
+            1 => {
+                const typed = try input(ui, "Public key", "Paste the public key (one line). It is added to the list, ticked; paste again for another.", "", .{ .validate = keyError }) orelse continue;
+                const k = std.mem.trim(u8, typed, " \t");
+                if (k.len == 0) continue;
+                const before = list.items.len;
+                try addChoice(ui, &list, k, "", true);
+                if (list.items.len > before) if (list.items[before].bad) |why| {
+                    _ = try message(ui, "Public key", &.{why}, warn, "Enter: back");
+                    _ = list.pop();
+                };
+            },
+            2 => {
+                const path = try input(ui, "Key file", "Path of a public key file, or of a folder to browse.", "", .{ .validate = nonEmpty }) orelse continue;
+                const io = ui.io orelse continue;
+                const st = Io.Dir.cwd().statFile(io, path, .{}) catch {
+                    _ = try message(ui, "Key file", &.{ui.fmt("There is no {s}.", .{path})}, warn, "Enter: back");
+                    continue;
+                };
+                const file = if (st.kind == .directory) (try browse(ui, "Choose a key file", path, false) orelse continue) else path;
+                if (try addKeyFile(ui, &list, file, true)) |why| _ = try message(ui, "Key file", &.{why}, warn, "Enter: back");
+            },
+            3 => {
+                const io = ui.io orelse continue;
+                const file = try browse(ui, "Choose a key file", browseStart(io), false) orelse continue;
+                if (try addKeyFile(ui, &list, file, true)) |why| _ = try message(ui, "Key file", &.{why}, warn, "Enter: back");
+            },
+            4 => if (try mountChosen(ui, p.*, d, &media, key_mount_point)) |mp| {
+                for (try probe_mod.findPubFiles(ui.arena, ui.io.?, &.{mp})) |f| _ = try addKeyFile(ui, &list, f, false);
+            },
+            else => {
+                var keys: std.ArrayList([]const u8) = .empty;
+                for (list.items) |c| if (c.on) {
+                    _ = try answers_mod.addKey(ui.arena, &keys, c.line);
+                };
+                s.authorized_keys = keys.items;
+                s.generate_key = gen;
+                s.key_backup = if (gen) backup else null;
+                return true;
+            },
+        }
+    }
+}
+
+/// Where to back the generated key pair up: a folder on a mounted medium, a device to mount, a folder browsed
+/// to, or no backup. The copy is made during the install (the medium is made writable for it). Null: Esc;
+/// "" never; the inner null: no backup.
+fn chooseBackup(ui: *Ui, p: Probe, d: *const Draft, media: *KeyMedia) !?(?[]const u8) {
+    while (true) {
+        var dirs: std.ArrayList([]const u8) = .empty;
+        if (ui.io) |io| try mediaFolders(ui, io, &dirs);
+        var items: std.ArrayList(Item) = .empty;
+        try items.append(ui.arena, .{ .label = "No backup", .detail = "the pair is only on the new system, in ~/.ssh" });
+        for (dirs.items) |dir| try items.append(ui.arena, .{ .label = dir });
+        try items.append(ui.arena, .{ .label = "Browse for a folder...", .detail = "f" });
+        try items.append(ui.arena, .{ .label = "Mount a disc or USB stick...", .detail = "then choose a folder on it" });
+        const act = try menuEx(ui, "Back up the generated key", "The generated key pair (private and public) can be copied to a USB stick as well, during the install, as <user>@<hostname>-id_ed25519 and .pub (nothing there is written over). A stick mounted read-only is made writable for the copy. If the copy fails, the install goes on and the end screen says so.", items.items, 0, .{ .hint = "Up/Down: move   Enter: choose   f: browse   Esc: back", .keys = &.{'f'} }) orelse return null;
+        const pick: usize = switch (act) {
+            .pick, .tick => |i| i,
+            .key => dirs.items.len + 1,
+        };
+        if (pick == 0) return @as(?[]const u8, null);
+        if (pick <= dirs.items.len) return dirs.items[pick - 1];
+        const io = ui.io orelse continue;
+        if (pick == dirs.items.len + 1) {
+            if (try browse(ui, "Folder for the key backup", browseStart(io), true)) |dir| return dir;
+            continue;
+        }
+        const mp = try mountChosen(ui, p, d, media, null) orelse continue;
+        if (try browse(ui, "Folder for the key backup", mp, true)) |dir| return dir;
+    }
+}
+
+/// The mounted media a backup can go to: each directory in /run/live/host, /media, /run/media/<user>, the key
+/// screens' own mounts and /mnt/usb; its keys/ folder when it has one.
+fn mediaFolders(ui: *Ui, io: Io, out: *std.ArrayList([]const u8)) !void {
+    for ([_][]const u8{ "/run/live/host", "/media", probe_mod.key_auto_root, key_mount_point, "/mnt/usb" }) |root| {
+        var d = Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch continue;
+        defer d.close(io);
+        // The manual mount point and /mnt/usb are a medium themselves.
+        const single = std.mem.eql(u8, root, key_mount_point) or std.mem.eql(u8, root, "/mnt/usb");
+        if (single) {
+            if (isMountedDir(ui, io, root)) try out.append(ui.arena, try keysOr(ui, io, root));
+            continue;
+        }
+        var it = d.iterate();
+        while (it.next(io) catch null) |e| {
+            if (e.kind != .directory) continue;
+            try out.append(ui.arena, try keysOr(ui, io, try joinPath(ui.arena, root, e.name)));
+        }
+    }
+}
+
+/// `dir`/keys when there is such a folder, else `dir`.
+fn keysOr(ui: *Ui, io: Io, dir: []const u8) ![]const u8 {
+    const k = try joinPath(ui.arena, dir, "keys");
+    const st = Io.Dir.cwd().statFile(io, k, .{}) catch return dir;
+    return if (st.kind == .directory) k else dir;
+}
+
+/// Something is mounted at `dir` (it has entries: an empty mount point has none).
+fn isMountedDir(ui: *Ui, io: Io, dir: []const u8) bool {
+    _ = ui;
+    var d = Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return false;
+    defer d.close(io);
+    var it = d.iterate();
+    return (it.next(io) catch null) != null;
+}
+
+/// The SSH screens, shown only when sshd is ticked in the services list (ticking it is the choice to have it):
+/// root login, password login, the user's keys. The sshd settings shown start at the defaults, or what was chosen
+/// before. Esc goes back a step; Esc on the first goes back to the services list.
 fn screenSsh(ui: *Ui, p: *Probe, d: *Draft) !bool {
     var s: answers_mod.Ssh = d.ssh orelse .{};
     s.enable = true;
-    var step: usize = 0;
+    var step: usize = 2;
     while (true) {
         switch (step) {
-            0 => {
-                const items = [_]Item{
-                    .{ .label = "Keep the image's SSH settings", .detail = "sshd starts at boot" },
-                    .{ .label = "Set up SSH", .detail = "root login, passwords, keys" },
-                };
-                const pick = try menu(ui, "SSH", "Remote login over ssh. The sshd settings go in a drop-in file in /etc/ssh/sshd_config.d/; sshd_config itself is not rewritten.", &items, if (d.ssh != null) 1 else 0) orelse return false;
-                if (pick == 0) {
-                    d.ssh = null;
-                    return true;
-                }
-                step = 2;
-            },
             2 => {
                 const items = [_]Item{
                     .{ .label = "no", .detail = "root can't log in over ssh (default)" },
                     .{ .label = "prohibit-password", .detail = "root with a key only" },
                     .{ .label = "yes", .detail = "root with a password too (not recommended)" },
                 };
-                const pick = try menu(ui, "Root login over ssh", "May root log in over ssh?", &items, @backingInt(s.root_login)) orelse {
-                    step = 0;
-                    continue;
-                };
+                const pick = try menu(ui, "Root login over ssh", "sshd starts at boot (ticked in the services list). Its settings go in a drop-in file, /etc/ssh/sshd_config.d/10-dkinstall.conf; sshd_config itself is not rewritten. May root log in over ssh?", &items, @backingInt(s.root_login)) orelse return false;
                 s.root_login = @fromBackingInt(@intCast(pick));
                 step = 3;
             },
@@ -2655,46 +3109,15 @@ fn screenSsh(ui: *Ui, p: *Probe, d: *Draft) !bool {
                 step = 4;
             },
             4 => {
-                const items = [_]Item{
-                    .{ .label = "No key", .detail = "no authorized_keys for the new user" },
-                    .{ .label = "Paste a public key", .detail = "one line: ssh-ed25519 AAAA... comment" },
-                    .{ .label = "Read a key file", .detail = "from a mounted disc or USB stick" },
-                    .{ .label = "Generate a key pair", .detail = "ed25519, for the new user; the fingerprint is shown at the end" },
-                };
-                const pick = try menu(ui, "Key for the new user", "A public key lets the user log in over ssh without a password.", &items, 0) orelse {
+                if (!try screenKeys(ui, p, d, &s)) {
                     step = 3;
                     continue;
-                };
-                s.authorized_key = null;
-                s.generate_key = false;
-                switch (pick) {
-                    0 => {},
-                    1 => {
-                        while (true) {
-                            const typed = try input(ui, "Public key", "Paste the public key (one line).", "", .{ .validate = keyError }) orelse break;
-                            const k = std.mem.trim(u8, typed, " \t");
-                            if (k.len == 0) break;
-                            if (checkKey(ui, k)) |why| {
-                                _ = try message(ui, "Public key", &.{why}, warn, "Enter: back");
-                                continue;
-                            }
-                            s.authorized_key = k;
-                            break;
-                        }
-                    },
-                    2 => if (try pickKeyFile(ui, p, d)) |k| {
-                        if (checkKey(ui, k)) |why| {
-                            _ = try message(ui, "Public key", &.{why}, warn, "Enter: back");
-                        } else s.authorized_key = k;
-                    },
-                    else => s.generate_key = true,
                 }
-                // Asked for a key and got none (Esc, nothing typed, refused): stay here.
-                if ((pick == 1 or pick == 2) and s.authorized_key == null) continue;
                 step = 5;
             },
             else => {
-                if (!s.password_auth and s.authorized_key == null) {
+                const backed_up = s.generate_key and s.key_backup != null;
+                if (!s.password_auth and s.authorized_keys.len == 0 and !backed_up) {
                     const why: []const u8 = if (s.generate_key)
                         "Passwords are off, and the generated private key exists only on the new system: nobody can log in over ssh until you copy ~/.ssh/id_ed25519 off it at the console. It has no passphrase. Go on?"
                     else
@@ -2922,8 +3345,8 @@ fn screenSummary(ui: *Ui, p: Probe, env: Env, d: *const Draft) !?Done {
         if (sh.enable) |e| (if (e) "on" else "off") else "as is",
         @tagName(sh.root_login),
         if (sh.password_auth) "allowed" else "off",
-        if (sh.authorized_key != null) "given" else if (sh.generate_key) "generated" else "none",
-    }), .attr = if (!sh.password_auth and sh.authorized_key == null) warn else normal });
+        keysSummary(ui, sh),
+    }), .attr = if (!sh.password_auth and sh.authorized_keys.len == 0 and !(sh.generate_key and sh.key_backup != null)) warn else normal });
     if (a.ntp) |v| try lines.append(ui.arena, .{ .text = ui.fmt("NTP: {s}", .{if (v) "on" else "off"}) });
     if (a.firewall) |v| try lines.append(ui.arena, .{ .text = ui.fmt("Firewall: {s}", .{if (v) "on" else "off"}) });
     if (a.selinux) |m| try lines.append(ui.arena, .{ .text = ui.fmt("SELinux mode: {s}", .{@tagName(m)}) });
@@ -3675,6 +4098,8 @@ test "the screen after the services: SSH only when sshd is ticked, then only SEL
     try std.testing.expect(next(&ui, p, &d, .ssh) != .other);
 }
 
+const test_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@host";
+
 test "full flow with services, ssh and network screens: manual network, key paste, confirm" {
     const gpa = std.testing.allocator;
     var st = std.heap.ArenaAllocator.init(gpa);
@@ -3685,7 +4110,9 @@ test "full flow with services, ssh and network screens: manual network, key past
     // network: Manual (nothing) = 3rd item (Guided, Copy, Manual), then the services list: the
     // cursor starts on dbus (the first that can be switched; the network services are greyed out), Down
     // goes to sshd, Enter ticks it, Done is last;
-    // ssh: Set up SSH, root no, password yes, no key; SELinux as the image has it; summary; confirm.
+    // ssh (straight to the settings, sshd being ticked): root no, password yes; keys: Paste (below Generate), a key,
+    // which comes back ticked at the top, then Done (five rows further down); SELinux as the image has it; summary;
+    // confirm.
     const keys = [_]Key{ .enter, .enter, .enter, .enter, .enter, .enter, .enter, .enter } ++ testKeys("lab.test") ++ [_]Key{.enter} ++
         testKeys("rootpw") ++ [_]Key{.enter} ++ testKeys("rootpw") ++ [_]Key{.enter} ++
         testKeys("dakota") ++ [_]Key{.enter} ++
@@ -3693,7 +4120,7 @@ test "full flow with services, ssh and network screens: manual network, key past
         [_]Key{ .enter, .enter } ++
         downs(2) ++ [_]Key{.enter} ++
         [_]Key{ .down, .enter } ++ downs(11) ++ [_]Key{.enter} ++
-        [_]Key{ .down, .enter, .enter, .enter, .enter } ++
+        [_]Key{ .enter, .enter, .down, .enter } ++ testKeys(test_key) ++ [_]Key{.enter} ++ downs(5) ++ [_]Key{.enter} ++
         [_]Key{.enter} ++
         [_]Key{.enter} ++
         testKeys("nvme0n1") ++ [_]Key{.enter};
@@ -3704,6 +4131,8 @@ test "full flow with services, ssh and network screens: manual network, key past
     try std.testing.expectEqual(answers_mod.NetMode.manual, done.answers.network.?.mode);
     try std.testing.expect(done.answers.ssh != null);
     try std.testing.expectEqual(answers_mod.RootLogin.no, done.answers.ssh.?.root_login);
+    try std.testing.expectEqual(@as(usize, 1), done.answers.ssh.?.authorized_keys.len);
+    try std.testing.expectEqualStrings(test_key, done.answers.ssh.?.authorized_keys[0]);
     try std.testing.expectEqual(@as(usize, 1), done.answers.services_enable.len);
     try std.testing.expectEqualStrings("sshd", done.answers.services_enable[0]);
     var w: Io.Writer.Allocating = .init(arena);
@@ -3980,4 +4409,76 @@ test "wrong confirmation is not accepted" {
     defer wrong.screen.deinit(gpa);
     try std.testing.expect((try screenSummary(&wrong, p, .{ .is_root = true, .dry_run = true, .ids = test_ids }, &d)) == null);
     try std.testing.expectEqual(wrong.script.len, wrong.script_i);
+}
+
+test "browser: folders, then key files, then the rest; the filter; going up" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    for ([_][]const u8{ "keys", "Backup" }) |d| try tmp.dir.createDirPath(io, d);
+    for ([_][]const u8{ "zeta.pub", "Alpha.txt", "authorized_keys", ".hidden.pub", "b.PUB" }) |f| try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "x" });
+    const e = try listDirectory(arena, io, root);
+    const want = [_][]const u8{ "Backup", "keys", ".hidden.pub", "authorized_keys", "zeta.pub", "Alpha.txt", "b.PUB" };
+    for (want, e) |w, got| try std.testing.expectEqualStrings(w, got.name);
+    // .hidden.pub is a key file too: it sorts with them, by name ('.' first).
+    try std.testing.expectEqual(want.len, e.len);
+    try std.testing.expect(e[0].dir and e[1].dir and !e[2].dir and e[2].key and e[3].key and !e[5].key);
+    try std.testing.expectEqualStrings(".hidden.pub", e[2].name);
+    try std.testing.expectEqualStrings("authorized_keys", e[3].name);
+    try std.testing.expectEqualStrings("zeta.pub", e[4].name);
+    try std.testing.expectEqualStrings("Alpha.txt", e[5].name);
+    // Hidden only when the filter starts with a dot; a part of the name, case ignored.
+    try std.testing.expect(!browseMatches(".hidden.pub", "") and browseMatches(".hidden.pub", ".h"));
+    try std.testing.expect(browseMatches("zeta.pub", "") and browseMatches("zeta.pub", "TA.P") and !browseMatches("zeta.pub", "alpha"));
+    try std.testing.expectEqualStrings("/run/live", parentDir("/run/live/host"));
+    try std.testing.expectEqualStrings("/", parentDir("/run"));
+    try std.testing.expectEqualStrings("/", parentDir("/"));
+    try std.testing.expectEqualStrings("/run/live", parentDir("/run/live/host/"));
+    try std.testing.expectEqualStrings("/a/b", try joinPath(arena, "/a", "b"));
+    try std.testing.expectEqualStrings("/b", try joinPath(arena, "/", "b"));
+
+    // The widget: it starts below "..", on Backup; Down to keys/, Enter goes in (onto me.pub), Enter takes it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys/me.pub", .data = "x" });
+    const gpa = std.testing.allocator;
+    var ui = try testUi(gpa, arena, &[_]Key{ .down, .enter, .enter });
+    defer ui.screen.deinit(gpa);
+    ui.io = io;
+    try std.testing.expectEqualStrings(try joinPath(arena, root, "keys/me.pub"), (try browse(&ui, "t", root, false)).?);
+    // Choosing a folder: typing narrows the list to Backup (below "./" and ".."), Right opens it, Enter on "./" takes it.
+    ui.script = &[_]Key{ .{ .char = 'b' }, .{ .char = 'A' }, .{ .char = 'c' }, .right, .enter };
+    ui.script_i = 0;
+    try std.testing.expectEqualStrings(try joinPath(arena, root, "Backup"), (try browse(&ui, "t", root, true)).?);
+    // Backspace with nothing typed goes up; Esc leaves.
+    ui.script = &[_]Key{ .backspace, .esc };
+    ui.script_i = 0;
+    try std.testing.expectEqual(@as(?[]const u8, null), try browse(&ui, "t", root, false));
+}
+
+test "key screen: pasted keys are ticked, duplicates collapse, unticked keys are not kept" {
+    const gpa = std.testing.allocator;
+    var st = std.heap.ArenaAllocator.init(gpa);
+    defer st.deinit();
+    const arena = st.allocator();
+    const p0 = try loadFixture(arena, "uefi-services.json");
+    var p = p0;
+    const k2 = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 other@host";
+    // Rows with no keys: Generate, Paste, Type a path, Browse, Mount, Done. Paste test_key: it comes back ticked as
+    // row 0, the cursor staying on row 1 (now Generate). Down to Paste, paste k2 (row 1); Down to Paste again, paste
+    // test_key's key with another comment (one row still). Up twice to k2, Space unticks it, Down six times to Done.
+    const keys = [_]Key{ .down, .enter } ++ testKeys(test_key) ++ [_]Key{ .enter, .down, .enter } ++ testKeys(k2) ++ [_]Key{ .enter, .down, .enter } ++
+        testKeys("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl again") ++ [_]Key{ .enter, .up, .up, .{ .char = ' ' } } ++ downs(6) ++ [_]Key{.enter};
+    var ui = try testUi(gpa, arena, &keys);
+    defer ui.screen.deinit(gpa);
+    var d: Draft = .{};
+    var s: answers_mod.Ssh = .{};
+    try std.testing.expect(try screenKeys(&ui, &p, &d, &s));
+    try std.testing.expectEqual(@as(usize, 1), s.authorized_keys.len);
+    try std.testing.expectEqualStrings(test_key, s.authorized_keys[0]);
+    try std.testing.expect(!s.generate_key);
+    try std.testing.expectEqualStrings("ssh-ed25519 me@host", try keyLabel(arena, test_key));
+    try std.testing.expectEqualStrings("ssh-ed25519", try keyLabel(arena, "ssh-ed25519 AAAA"));
 }
