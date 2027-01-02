@@ -24,8 +24,16 @@ run against a real ISO yet.
 import argparse, hashlib, os, pathlib, shutil, subprocess, sys, tempfile, time
 import pexpect
 
-OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
-OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
+# Debian's names, then FenrirOS's edk2-ovmf; OVMF_CODE / OVMF_VARS in the environment win.
+def _firmware(var, *paths):
+    for p in (os.environ.get(var),) + paths:
+        if p and os.path.exists(p):
+            return p
+    return paths[0]
+
+
+OVMF_CODE = _firmware("OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/edk2/x64/OVMF_CODE.fd")
+OVMF_VARS = _firmware("OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd", "/usr/share/edk2/x64/OVMF_VARS.fd")
 DISK = "vda"
 LOGIN_TIMEOUT = 300
 INSTALL_TIMEOUT = 1800
