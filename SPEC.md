@@ -469,8 +469,12 @@ package's `/usr/lib/kernel-keep/<package>.manifest`, which names its
 `vmlinuz-*` and its module directory, and looks for `extra/zfs.ko` there). A
 system that keeps ZFS boots the newest kernel ZFS's module is built for, and the
 kernel packages without the module are removed with the live disc's packages
-(they could not mount the pools). Any other system boots the newest kernel; the
-ZFS kernel goes with `zfs`, the only package that depends on it. dkinitramfs is
+(they could not mount the pools). Any other system boots the newest kernel ZFS's
+module is not built for (a ZFS kernel only when there is no other); the
+ZFS kernel goes with `zfs`, the only package that depends on it, and a plan that
+would boot it without ZFS is refused. "Newest" goes by the module directory's
+name (the release, `7.4.0-FenrirOS`), not the image's (`vmlinuz-7-FenrirOS`
+once named 7.4). dkinitramfs is
 given the chosen kernel's module directory (`--release`) when a manifest names
 it.
 

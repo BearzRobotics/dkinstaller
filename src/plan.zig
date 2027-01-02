@@ -729,10 +729,13 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     }
     // The kernel the new system boots. An image can carry two (FenrirOS's ZFS images: linux, the newest, and
     // linux-zfs, on the newest series OpenZFS supports): a system that uses ZFS gets the newest one ZFS's module is
-    // built for, any other the newest. The other one is removed below.
+    // built for, any other the newest one it is not built for. The other one is removed below. With manifests the
+    // choice goes by release (`newestKernel`); `newest`, from the image's file names, is for images without them.
     const zfs_kernel: ?probe_mod.Kernel = if (usesZfs(p, a, disk)) probe_mod.newestKernel(p.kernels, true) else null;
-    const kernel = if (zfs_kernel) |k| k.image else newest;
+    const kernel = if (zfs_kernel) |k| k.image else if (probe_mod.newestKernel(p.kernels, false)) |k| k.image else newest;
     const release: ?[]const u8 = if (probe_mod.kernelByImage(p.kernels, kernel)) |k| k.release else null;
+    if (zfsKernelWithoutZfs(p.kernels, kernel, zfs_kernel != null)) |other|
+        return b.refuse("the kernel chosen, {s}, is the one built for ZFS, which this system does not use and which is removed from it (with its modules: it would not boot); the image has {s} for it", .{ kernel, other });
     const fw: bl_mod.Firmware = if (p.firmware == .uefi) .uefi else .bios;
     switch (try bl_mod.availability(arena, loader, fw, p.tools, p.paths)) {
         .ok => {},
@@ -1712,6 +1715,16 @@ const key_backup_script =
     \\case $mp in "$ours"/*) umount "$mp" && rmdir "$mp" ;; esac
     \\exit $r
 ;
+
+/// A guard on the kernel choice: without ZFS, zfs is removed from the new system, and with it a ZFS kernel's modules.
+/// Returns the image of a kernel that is not built for ZFS when `kernel` is one and the system does not use ZFS.
+fn zfsKernelWithoutZfs(kernels: []const probe_mod.Kernel, kernel: []const u8, uses_zfs: bool) ?[]const u8 {
+    if (uses_zfs) return null;
+    const k = probe_mod.kernelByImage(kernels, kernel) orelse return null;
+    if (!k.zfs) return null;
+    for (kernels) |o| if (!o.zfs) return o.image;
+    return null;
+}
 
 fn sanitize(arena: Allocator, name: []const u8) ![]u8 {
     const out = try arena.dupe(u8, name);
@@ -3468,6 +3481,36 @@ test "two kernels: ZFS boots the one its module is built for and removes the oth
     try std.testing.expect(!contains(out, "vmlinuz-7.4"));
     try std.testing.expect(contains(out, "systemd-boot cryptsetup-initramfs linux\n"));
     try std.testing.expect(!contains(out, "del zfs"));
+}
+
+test "two kernels whose image names mislead: without ZFS the 7.4 one, never the ZFS one" {
+    var st = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer st.deinit();
+    const arena = st.allocator();
+    var p = try loadFixture(arena, "uefi-services.json");
+    // What the probe's name ordering picks from "vmlinuz-7-FenrirOS" and "vmlinuz-7.3-FenrirOS-zfs".
+    p.kernel = "vmlinuz-7.3-FenrirOS-zfs";
+    p.kernels = &.{
+        .{ .package = "linux", .image = "vmlinuz-7-FenrirOS", .release = "7.4.0-FenrirOS" },
+        .{ .package = "linux-zfs", .image = "vmlinuz-7.3-FenrirOS-zfs", .release = "7.3.11-FenrirOS-zfs", .zfs = true },
+    };
+    p.tools = &.{ "zpool", "zfs" };
+    p.zfs = true;
+    const svcs = try arena.alloc(probe_mod.Service, p.services.len + 1);
+    @memcpy(svcs[0..p.services.len], p.services);
+    svcs[p.services.len] = .{ .name = "zfs" };
+    p.services = svcs;
+    var a = svcAnswers();
+    const out = try dryRun(arena, (try build(arena, p, a, test_ids)).plan);
+    try std.testing.expect(contains(out, "dkinitramfs --release 7.4.0-FenrirOS --name 7-FenrirOS"));
+    try std.testing.expect(!contains(out, "vmlinuz-7.3-FenrirOS-zfs"));
+    a.root_fs = .zfs;
+    try std.testing.expect(contains(try dryRun(arena, (try build(arena, p, a, test_ids)).plan), "dkinitramfs --release 7.3.11-FenrirOS-zfs"));
+    // The guard: a ZFS kernel for a system without ZFS is refused when there is another.
+    try std.testing.expectEqualStrings("vmlinuz-7-FenrirOS", zfsKernelWithoutZfs(p.kernels, "vmlinuz-7.3-FenrirOS-zfs", false).?);
+    try std.testing.expect(zfsKernelWithoutZfs(p.kernels, "vmlinuz-7.3-FenrirOS-zfs", true) == null);
+    try std.testing.expect(zfsKernelWithoutZfs(p.kernels, "vmlinuz-7-FenrirOS", false) == null);
+    try std.testing.expect(zfsKernelWithoutZfs(p.kernels[1..], "vmlinuz-7.3-FenrirOS-zfs", false) == null);
 }
 
 test "unattended encryption: only the encrypted passphrase is written, before the disk is erased" {

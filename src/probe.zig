@@ -1875,14 +1875,30 @@ fn readKernels(arena: Allocator, io: Io, root: []const u8) ![]const Kernel {
     return out.items;
 }
 
-/// The newest of `kernels` by version (as `pickKernel`); with `zfs`, the newest that ZFS's module is built for.
+/// The newest of `kernels`. With `zfs`, the newest that ZFS's module is built for; without, the newest that it is
+/// not built for (a system without ZFS has zfs removed, and with it that kernel's modules), or any when every one is.
+/// Kernels are compared by release, their module directory (7.4.0-FenrirOS, 7.3.11-FenrirOS-zfs), which carries
+/// the whole version; the image's name may not (vmlinuz-7-FenrirOS was once made for 7.4), so it only decides when
+/// a release is missing.
 pub fn newestKernel(kernels: []const Kernel, zfs: bool) ?Kernel {
     var best: ?Kernel = null;
     for (kernels) |k| {
         if (zfs and !k.zfs) continue;
-        if (best == null or versionOrder(k.image, best.?.image) == .gt) best = k;
+        if (best == null or kernelOrder(k, best.?) == .gt) best = k;
     }
-    return best;
+    if (zfs) return best;
+    var plain: ?Kernel = null;
+    for (kernels) |k| {
+        if (k.zfs) continue;
+        if (plain == null or kernelOrder(k, plain.?) == .gt) plain = k;
+    }
+    return plain orelse best;
+}
+
+/// Newer or older: by release when both have one, else by image name.
+pub fn kernelOrder(a: Kernel, b: Kernel) std.math.Order {
+    if (a.release.len > 0 and b.release.len > 0) return versionOrder(a.release, b.release);
+    return versionOrder(a.image, b.image);
 }
 
 /// The kernel package whose image is `image`, if a manifest names it.
@@ -2109,6 +2125,22 @@ test "kernel-keep manifests: the kernel image and its module directory; the newe
     try std.testing.expectEqualStrings("linux-zfs", newestKernel(&ks, true).?.package);
     try std.testing.expect(newestKernel(&.{l}, true) == null);
     try std.testing.expectEqualStrings("7.10.0-FenrirOS", kernelByImage(&ks, "vmlinuz-7.10-FenrirOS").?.release);
+}
+
+test "kernels are ranked by release, not by image name" {
+    // linux 7.4-r1 once installed its image as vmlinuz-7-FenrirOS: by name it looks older than 7.3.
+    const l: Kernel = .{ .package = "linux", .image = "vmlinuz-7-FenrirOS", .release = "7.4.0-FenrirOS" };
+    const z: Kernel = .{ .package = "linux-zfs", .image = "vmlinuz-7.3-FenrirOS-zfs", .release = "7.3.11-FenrirOS-zfs", .zfs = true };
+    for ([_][2]Kernel{ .{ l, z }, .{ z, l } }) |ks| {
+        try std.testing.expectEqualStrings("linux", newestKernel(&ks, false).?.package);
+        try std.testing.expectEqualStrings("linux-zfs", newestKernel(&ks, true).?.package);
+    }
+    // Without ZFS a kernel built for it is taken only when there is no other, even if it is the newest.
+    const z8: Kernel = .{ .package = "linux-zfs", .image = "vmlinuz-7.8-FenrirOS-zfs", .release = "7.8.1-FenrirOS-zfs", .zfs = true };
+    try std.testing.expectEqualStrings("linux", newestKernel(&.{ z8, l }, false).?.package);
+    try std.testing.expectEqualStrings("linux-zfs", newestKernel(&.{z8}, false).?.package);
+    // No release: the image name decides.
+    try std.testing.expectEqual(std.math.Order.gt, kernelOrder(.{ .package = "a", .image = "vmlinuz-7.10", .release = "" }, .{ .package = "b", .image = "vmlinuz-7.9", .release = "7.9.0" }));
 }
 
 test "the newest kernel is picked by version, not by string order" {
