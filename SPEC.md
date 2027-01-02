@@ -545,7 +545,9 @@ area below a progress list. The steps, in order:
    linked from `/etc/dinit.d/boot.d/keymap`, because lfs-dinit
    (dkrescue-12.3) has none. `/etc/machine-id` is removed if present; the first
    boot creates one.
-6. **Users** (`/proc` is mounted in the target around `useradd`: the image's
+6. **Users** (`/proc` is mounted in the target from before the root password to
+   after `useradd`: under SELinux, libselinux gives the new `/etc/shadow` its label
+   through `/proc/self/attr/fscreate` there, else `chpasswd` fails; the image's
    libacl needs it to copy a file's permissions, and without it `useradd -m`
    copies nothing after the first file and still exits 0; unless the home
    directory may be a kept one, every file of `/etc/skel` is then compared with

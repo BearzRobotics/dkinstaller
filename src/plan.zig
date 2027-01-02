@@ -970,13 +970,15 @@ fn buildSteps(b: *Builder, p: Probe, answers: Answers, ids: files.Ids) BuildErro
     try planSelinuxEarly(b, a, layout.esp_dev != null, esp_at, b.mounts);
 
     // 6. Users
+    // The user tools need the new system's /proc. The image's libacl needs it to copy a file's permissions: without it
+    // `useradd -m` leaves the first default file empty, copies no more, and still reports success. Under SELinux,
+    // libselinux (set up before shadow's -R chroot, so it sees SELinux on) gives the new /etc/shadow its label through
+    // /proc/self/attr/fscreate in the target: without it chpasswd fails with "Authentication token manipulation error".
+    try b.cmd("Make the new system's /proc directory", &.{ "mkdir", "-p", target ++ "/proc" });
+    try b.cmd("Mount /proc for the user tools", &.{ "mount", "-t", "proc", "proc", target ++ "/proc" });
     try b.cmdStdin("Set the root password", chpasswdArgv(a.root_pw), try b.fmt("root:{s}\n", .{pwText(a.root_pw)}), true);
     // Before `useradd`: the chosen name may be the live user's.
     if (p.live_user.len > 0) try b.cmd("Remove the live disc's user", &.{ "userdel", "-R", target, "-r", p.live_user });
-    // The image's libacl needs /proc to copy a file's permissions. Without it `useradd -m`
-    // leaves the first default file empty, copies no more, and still reports success.
-    try b.cmd("Make the new system's /proc directory", &.{ "mkdir", "-p", target ++ "/proc" });
-    try b.cmd("Mount /proc for useradd", &.{ "mount", "-t", "proc", "proc", target ++ "/proc" });
     // useradd fails on a group that is not there (a custom image); -f makes groupadd succeed when it is.
     for (user_groups) |g| try b.cmd(try b.fmt("Make sure the group {s} exists", .{g}), &.{ "groupadd", "-R", target, "-r", "-f", g });
     // A home directory that was already there (a kept root or /home) is left as it is by useradd.
@@ -4613,6 +4615,8 @@ test "the user is made with /proc mounted, and the default files are checked" {
     const useradd = std.mem.indexOf(u8, out, "useradd -R").?;
     const umount = std.mem.indexOfPos(u8, out, useradd, "umount /run/dkrescue-install/target/proc\n").?;
     try std.testing.expect(mount < useradd and useradd < umount);
+    // chpasswd too: under SELinux it labels the new /etc/shadow through the target's /proc.
+    try std.testing.expect(mount < std.mem.indexOf(u8, out, "Set the root password").?);
     try std.testing.expect(contains(out, "/run/dkrescue-install/target/etc/skel /run/dkrescue-install/target/home/"));
 }
 
@@ -4626,6 +4630,8 @@ test "SELinux: the copy is labelled before the users are made, when the live sys
     const early = std.mem.indexOf(u8, out, "SELinux: label the copied system before the users are made").?;
     const root_pw = std.mem.indexOf(u8, out, "Set the root password").?;
     try std.testing.expect(early < root_pw);
+    const proc = std.mem.indexOf(u8, out, "mount -t proc proc /run/dkrescue-install/target/proc\n").?;
+    try std.testing.expect(early < proc and proc < root_pw);
     try std.testing.expect(contains(out, "/sys/fs/selinux/enforce"));
     // The final label step is still there, for the files made after the early one.
     try std.testing.expect(std.mem.lastIndexOf(u8, out, "setfiles").? > root_pw);
